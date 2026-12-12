@@ -16,6 +16,13 @@
 use crate::format::{MapEntry, QUEUE_MAIN, QUEUE_SMALL};
 use std::collections::{HashMap, VecDeque};
 
+/// The frequency a kept (prefetched) line starts with. Someone asked for
+/// this data to be on the SSD, so it must outrank data that was merely read
+/// again (frequency 1) when the main queue has to give up lines: the clock
+/// passes it twice before it can be evicted unless it is read. Lines read
+/// often (up to frequency 3) still outrank it.
+pub(crate) const KEEP_FREQ: u8 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Queue {
     Free,
@@ -199,6 +206,13 @@ impl Index {
     /// Gives `line` a slot with no valid blocks, evicting another line if
     /// needed. `None` if every slot is pinned.
     pub fn allocate(&mut self, line: u64) -> Option<u32> {
+        self.allocate_in(line, false)
+    }
+
+    /// Like [`Index::allocate`]; with `keep` the line goes straight to the
+    /// main queue with frequency [`KEEP_FREQ`]: data fetched ahead of use
+    /// (prefetch) must not leave with the next scan.
+    pub fn allocate_in(&mut self, line: u64, keep: bool) -> Option<u32> {
         debug_assert!(!self.map.contains_key(&line));
         let s = match self.free.pop() {
             Some(s) => s,
@@ -213,12 +227,12 @@ impl Index {
         slot.line = line;
         slot.valid = 0;
         slot.referenced = 0;
-        slot.freq = 0;
+        slot.freq = if keep { KEEP_FREQ } else { 0 };
         slot.pending = 0;
         slot.pending_tag = 0;
         slot.epoch = slot.epoch.wrapping_add(1);
         let e = (s, slot.epoch);
-        if to_main {
+        if to_main || keep {
             slot.queue = Queue::Main;
             self.main.push_back(e);
             self.main_live += 1;
@@ -332,8 +346,12 @@ impl Index {
         }
         self.drop_slot(s);
         self.free.push(s);
-        // Released slots leave stale queue entries; drop them before the
-        // queues grow much beyond the live lines.
+        self.compact();
+    }
+
+    /// Released and moved slots leave stale queue entries; drops them
+    /// before the queues grow much beyond the live lines.
+    fn compact(&mut self) {
         if self.small.len() > 2 * self.small_live + 1024 {
             let slots = &self.slots;
             self.small.retain(|&(s, ep)| slots[s as usize].epoch == ep && slots[s as usize].queue == Queue::Small);
@@ -355,6 +373,23 @@ impl Index {
         slot.pins -= 1;
         if slot.pins == 0 && slot.empty() {
             self.release(s);
+        }
+    }
+
+    /// Marks a cached line as one to keep (prefetch): a line still in the
+    /// small queue moves to the main queue, and its frequency becomes at
+    /// least [`KEEP_FREQ`].
+    pub fn keep(&mut self, s: u32) {
+        let slot = &mut self.slots[s as usize];
+        debug_assert_ne!(slot.queue, Queue::Free);
+        slot.freq = slot.freq.max(KEEP_FREQ);
+        if slot.queue == Queue::Small {
+            slot.queue = Queue::Main;
+            self.main.push_back((s, slot.epoch));
+            self.small_live -= 1;
+            self.main_live += 1;
+            self.promotions += 1;
+            self.compact();
         }
     }
 
@@ -602,6 +637,103 @@ mod tests {
         let st = ix.stats();
         assert_eq!((st.used, st.main, st.small), (100, 50, 50), "{st:?}");
         assert_eq!(st.evictions, 9_950);
+    }
+
+    /// Fetches a line ahead of use as prefetch does: into the main queue,
+    /// its blocks valid but not yet read.
+    fn prefetch(ix: &mut Index, line: u64) {
+        match ix.lookup(line) {
+            Some(s) => ix.keep(s),
+            None => {
+                let s = ix.allocate_in(line, true).expect("a slot");
+                ix.pin(s);
+                ix.add_valid(s, u64::MAX, 0);
+                ix.unpin(s);
+            }
+        }
+    }
+
+    /// A full cache: 9,000 lines read twice (main queue) and 1,000 read
+    /// once (small queue).
+    fn full_cache() -> Index {
+        let mut ix = Index::new(10_000, 10, 1);
+        for _ in 0..2 {
+            for l in 0..9_000 {
+                read(&mut ix, l);
+            }
+        }
+        for l in 100_000..110_000 {
+            read(&mut ix, l);
+        }
+        let st = ix.stats();
+        assert_eq!((st.used, st.main, st.small), (10_000, 9_000, 1_000), "{st:?}");
+        ix
+    }
+
+    #[test]
+    fn prefetched_lines_survive_a_scan() {
+        let mut ix = full_cache();
+        // Prefetch 30% of the cache, then read 20,000 new lines once.
+        for l in 50_000..53_000 {
+            prefetch(&mut ix, l);
+        }
+        for l in 200_000..220_000 {
+            read(&mut ix, l);
+        }
+        let kept = (50_000..53_000).filter(|&l| ix.lookup(l).is_some()).count();
+        assert_eq!(kept, 3_000, "{:?}", ix.stats());
+        // They make room by evicting the main queue's coldest lines; the scan
+        // only cycles through the small queue.
+        let st = ix.stats();
+        assert_eq!((st.used, st.main, st.small), (10_000, 9_000, 1_000), "{st:?}");
+    }
+
+    #[test]
+    fn data_read_once_leaves_with_a_scan() {
+        // Why prefetch needs the main queue: the same 3,000 lines read once
+        // keep only what the small queue holds, and a scan then takes that.
+        let mut ix = full_cache();
+        for l in 50_000..53_000 {
+            read(&mut ix, l);
+        }
+        let kept = (50_000..53_000).filter(|&l| ix.lookup(l).is_some()).count();
+        assert!(kept <= 1_000, "{kept}");
+        for l in 200_000..202_000 {
+            read(&mut ix, l);
+        }
+        let kept = (50_000..53_000).filter(|&l| ix.lookup(l).is_some()).count();
+        assert_eq!(kept, 0, "{:?}", ix.stats());
+    }
+
+    #[test]
+    fn keep_moves_a_line_to_main() {
+        let mut ix = Index::new(100, 10, 1);
+        read(&mut ix, 5);
+        let s = ix.lookup(5).unwrap();
+        assert_eq!((ix.slot(s).queue, ix.slot(s).freq), (Queue::Small, 0));
+        ix.keep(s);
+        assert_eq!((ix.slot(s).queue, ix.slot(s).freq), (Queue::Main, KEEP_FREQ));
+        assert_eq!((ix.stats().small, ix.stats().main, ix.stats().promotions), (0, 1, 1));
+        // Again: nothing changes; a hotter line keeps its frequency.
+        ix.keep(s);
+        assert_eq!((ix.stats().main, ix.stats().promotions), (1, 1));
+        read(&mut ix, 5);
+        read(&mut ix, 5);
+        ix.keep(s);
+        assert_eq!(ix.slot(s).freq, 3);
+        // The stale small-queue entry is skipped, and the map saves the line
+        // in the main queue.
+        let saved = ix.export();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].queue, QUEUE_MAIN);
+        // Many moves leave the small queue compact.
+        let mut ix = Index::new(10_000, 10, 1);
+        for l in 0..5_000 {
+            read(&mut ix, l);
+            let s = ix.lookup(l).unwrap();
+            ix.keep(s);
+        }
+        assert!(ix.small.len() < 2_000, "{}", ix.small.len());
     }
 
     #[test]
