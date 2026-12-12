@@ -15,7 +15,8 @@ First public release.
 - Prefetch: `nasdisk prefetch FOLDER` loads a game or folder into the SSD
   cache ahead of use; the service fetches it in the background at the
   NAS's lowest priority and keeps it like data used often. Ranges come
-  from NTFS on Windows; elsewhere the files are read through.
+  from NTFS on Windows and from ext4 and XFS on Linux; elsewhere the files
+  are read through.
 - Linux client (experimental): an iSCSI initiator built into nasdisk, the
   drive as `/dev/nbdN` through the kernel's NBD driver, and a systemd
   service; builds for x86_64 and arm64.

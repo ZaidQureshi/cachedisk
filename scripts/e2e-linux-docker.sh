@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Runs the end-to-end test (e2e-linux-nbd.sh) in a throwaway privileged
-# Docker container, for a Linux machine on which nothing should be
-# installed: the container brings Rust, e2fsprogs and iptables, and the
-# machine needs only Docker and an nbd module for its running kernel.
+# Runs the end-to-end test (e2e-linux-nbd.sh, or with SCRIPT=prefetch-linux.sh
+# the prefetch trial) in a throwaway privileged Docker container, for a
+# Linux machine on which nothing should be installed: the container brings
+# Rust, e2fsprogs, xfsprogs, sfdisk and iptables, and the machine needs
+# only Docker and an nbd module for its running kernel.
 #
 #   scripts/e2e-linux-docker.sh [results dir]
 #
@@ -27,7 +28,15 @@
 set -uo pipefail
 
 say() { echo "[$(date +%T)] $*"; }
-PASS_VARS="NAS_SETTINGS WIPE_NAS_VOLUME DATA_MIB BIG_MIB SMALL_FILES CACHE_SIZE LOG_SIZE OUTAGE_SECS OUTAGES BURST_MIB KILL_AFTER VERIFY_THREADS"
+PASS_VARS="NAS_SETTINGS WIPE_NAS_VOLUME DATA_MIB BIG_MIB SMALL_FILES CACHE_SIZE LOG_SIZE OUTAGE_SECS OUTAGES BURST_MIB KILL_AFTER VERIFY_THREADS SCRIPT"
+SCRIPT=${SCRIPT:-e2e-linux-nbd.sh}
+case "$SCRIPT" in
+  e2e-linux-nbd.sh | prefetch-linux.sh) ;;
+  *)
+    say "SCRIPT must be e2e-linux-nbd.sh or prefetch-linux.sh"
+    exit 1
+    ;;
+esac
 
 # --- Inside the container ----------------------------------------------------
 if [ "${1:-}" = --inside ]; then
@@ -36,7 +45,7 @@ if [ "${1:-}" = --inside ]; then
   say "installing the build and test tools in the container"
   apt-get update -qq > /dev/null &&
     apt-get install -y -qq --no-install-recommends ca-certificates curl gcc libc6-dev \
-      e2fsprogs kmod util-linux procps iptables > /dev/null || { say "apt-get failed"; exit 10; }
+      e2fsprogs xfsprogs fdisk kmod util-linux procps iptables > /dev/null || { say "apt-get failed"; exit 10; }
   if ! command -v cargo > /dev/null; then
     if [ ! -f "$HOME/.cargo/env" ]; then
       curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal > /dev/null 2>&1 ||
@@ -58,7 +67,7 @@ if [ "${1:-}" = --inside ]; then
     say "loaded the nbd module"
   fi
   rc=0
-  /work/scripts/e2e-linux-nbd.sh /build/release/nasdisk /out || rc=$?
+  "/work/scripts/$SCRIPT" /build/release/nasdisk /out || rc=$?
   if [ $loaded = yes ]; then
     sleep 2
     if rmmod nbd; then say "unloaded the nbd module"; else say "could not unload the nbd module"; fi

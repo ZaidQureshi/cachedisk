@@ -73,10 +73,10 @@ pub enum NasSource {
 
 /// The loopback connection's send buffer on Windows unless the
 /// configuration says otherwise (`tcp_send_buffer`).
-const DEFAULT_SEND_BUFFER: usize = 8 << 20;
+pub(crate) const DEFAULT_SEND_BUFFER: usize = 8 << 20;
 /// How long the writer waits to send responses together on Windows unless
 /// the configuration says otherwise (`tcp_coalesce_us`).
-const DEFAULT_COALESCE_US: u32 = 100;
+pub(crate) const DEFAULT_COALESCE_US: u32 = 100;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -150,7 +150,44 @@ pub struct Config {
     /// the time when a send carried megabytes, which made 1 MiB reads 3
     /// times slower.
     pub tcp_send_chunk: usize,
+    /// Replies that wait for the same connection go out together (NBD and
+    /// NFS).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub reply_batching: bool,
+    /// Our end's send buffer on each NBD connection; `None`: the system's
+    /// (208 KiB on most), which a 1 MiB reply crosses in about 7 rounds.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub nbd_send_buffer: Option<usize>,
+    /// Connections between the kernel and serve (NBD). More than one help
+    /// only programs that read with several threads at once; the request
+    /// timer then has to outlast the longest wait for the NAS.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub nbd_connections: usize,
+    /// What the CPUs are asked while requests are in flight (Linux PM QoS,
+    /// /dev/cpu_dma_latency).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub cpu_latency_us: CpuWake,
+    /// Connections per iSCSI session (MC/S): how many the target allows,
+    /// and on Windows how many the service opens for the drive. 1, the
+    /// default, keeps the one connection Windows makes.
+    pub iscsi_connections: u32,
 }
+
+/// How soon the CPUs are asked to wake from idle while the drive is busy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuWake {
+    /// No request: they sleep as usual.
+    Off,
+    /// As soon as their shallowest idle state that is not a busy loop
+    /// allows: they stay out of the deeper states, and do not spin.
+    Auto,
+    /// Within this many microseconds.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Within(u32),
+}
+
+/// The NBD connections' send buffer unless set.
+pub const DEFAULT_NBD_SEND_BUFFER: usize = 4 << 20;
 
 fn yes_no(key: &str, v: &str) -> Result<bool, String> {
     match v.to_ascii_lowercase().as_str() {
@@ -184,7 +221,7 @@ impl Config {
         let mut chap_secret_file = None;
         let mut allowed_pids = if cfg!(windows) { Some(vec![4]) } else { None };
         let mut allowed_services = if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { Vec::new() };
-        let mut workers = 8usize;
+        let mut workers = None;
         let mut handles = None;
         let mut overlapped = None;
         let mut fetch_unit = 64u32 << 10;
@@ -205,6 +242,14 @@ impl Config {
         let mut tcp_send_buffer = cfg!(windows).then_some(DEFAULT_SEND_BUFFER);
         let mut tcp_coalesce_us = if cfg!(windows) { DEFAULT_COALESCE_US } else { 0 };
         let mut tcp_send_chunk = 256usize << 10;
+        let mut reply_batching = true;
+        let mut nbd_send_buffer = Some(DEFAULT_NBD_SEND_BUFFER);
+        let mut nbd_connections = 1usize;
+        // Waking from the deeper idle states took most of a read's time on
+        // the test machine: without them 4 KiB reads at queue depth 4 were
+        // 2.6 times as fast, 1 MiB reads 1.9 times.
+        let mut cpu_latency_us = CpuWake::Auto;
+        let mut iscsi_connections = 1u32;
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -252,7 +297,7 @@ impl Config {
                         .map(str::to_string)
                         .collect()
                 }
-                "workers" => workers = number(k, v).map_err(at)?,
+                "workers" => workers = Some(number(k, v).map_err(at)?),
                 "handles" => handles = Some(number(k, v).map_err(at)?),
                 "io" => {
                     overlapped = Some(match v.to_ascii_lowercase().as_str() {
@@ -310,6 +355,38 @@ impl Config {
                     }
                     tcp_send_chunk = b as usize;
                 }
+                "reply_batching" => reply_batching = yes_no(k, v).map_err(at)?,
+                "nbd_send_buffer" => {
+                    nbd_send_buffer = if v.eq_ignore_ascii_case("auto") {
+                        None
+                    } else {
+                        let b = parse_size(v).map_err(at)?;
+                        if !(64 << 10..=64 << 20).contains(&b) {
+                            return Err(at("nbd_send_buffer must be auto, or 64K to 64M".into()));
+                        }
+                        Some(b as usize)
+                    }
+                }
+                "nbd_connections" => {
+                    nbd_connections = number(k, v).map_err(at)?;
+                    if !(1..=16).contains(&nbd_connections) {
+                        return Err(at("nbd_connections must be 1 to 16".into()));
+                    }
+                }
+                "cpu_latency_us" => {
+                    cpu_latency_us = if v.eq_ignore_ascii_case("off") {
+                        CpuWake::Off
+                    } else if v.eq_ignore_ascii_case("auto") {
+                        CpuWake::Auto
+                    } else {
+                        let us: u32 = number(k, v)
+                            .map_err(|_| at("cpu_latency_us must be auto, off, or 0 to 10000 microseconds".into()))?;
+                        if us > 10_000 {
+                            return Err(at("cpu_latency_us must be auto, off, or 0 to 10000 microseconds".into()));
+                        }
+                        CpuWake::Within(us)
+                    }
+                }
                 "tcp_send_buffer" => {
                     tcp_send_buffer = if v.eq_ignore_ascii_case("auto") {
                         None
@@ -319,6 +396,12 @@ impl Config {
                             return Err(at("tcp_send_buffer must be auto, or 64K to 64M".into()));
                         }
                         Some(b as usize)
+                    }
+                }
+                "iscsi_connections" => {
+                    iscsi_connections = number(k, v).map_err(at)?;
+                    if !(1..=8).contains(&iscsi_connections) {
+                        return Err(at("iscsi_connections must be 1 to 8".into()));
                     }
                 }
                 _ => return Err(at(format!("unknown setting {k:?}"))),
@@ -344,6 +427,10 @@ impl Config {
                  computer (set listen_anywhere = yes to override)"
             ));
         }
+        // 32 for the kernel's NBD driver: on the test machine 4 KiB reads at
+        // queue depth 32 were 1.5 times as fast as with 8 (2 with batched
+        // replies). Windows' initiator was slower with 16.
+        let workers = workers.unwrap_or(if frontend == Frontend::Nbd { 32 } else { 8 });
         if !(1..=256).contains(&workers) {
             return Err("workers must be between 1 and 256".into());
         }
@@ -402,6 +489,11 @@ impl Config {
             tcp_send_buffer,
             tcp_coalesce_us,
             tcp_send_chunk,
+            reply_batching,
+            nbd_send_buffer,
+            nbd_connections,
+            cpu_latency_us,
+            iscsi_connections,
         })
     }
 }
@@ -545,9 +637,43 @@ mod tests {
         assert!(parse(&format!("{base}tcp_send_buffer = 0")).unwrap_err().contains("64K"));
         assert!(parse(&format!("{base}tcp_send_buffer = 1G")).is_err());
         assert!(parse(&format!("{base}tcp_coalesce_us = 10001")).unwrap_err().contains("10000"));
+        assert_eq!(c.iscsi_connections, 1);
+        assert_eq!(parse(&format!("{base}iscsi_connections = 4")).unwrap().iscsi_connections, 4);
+        for bad in ["0", "9", "two"] {
+            assert!(parse(&format!("{base}iscsi_connections = {bad}")).is_err(), "{bad}");
+        }
         // The switches of the speed tests that did not help are gone.
         assert!(parse(&format!("{base}tcp_quick_ack = yes")).is_err());
         assert!(parse(&format!("{base}priority = high")).is_err());
+        assert!(parse(&format!("{base}worker_wake = oldest")).is_err());
+        assert!(parse(&format!("{base}worker_spin_us = 50")).is_err());
+    }
+
+    #[test]
+    fn worker_and_reply_settings() {
+        let base = "nas_serial = a\ncache_path = x\n";
+        let c = parse(base).unwrap();
+        assert!(c.reply_batching);
+        assert_eq!((c.nbd_send_buffer, c.nbd_connections, c.cpu_latency_us), (Some(4 << 20), 1, CpuWake::Auto));
+        // More threads for the kernel's NBD driver (Linux's frontend).
+        assert_eq!(c.workers, if cfg!(target_os = "linux") { 32 } else { 8 });
+        assert_eq!(parse(&format!("{base}frontend = iscsi")).unwrap().workers, 8);
+        assert_eq!(parse(&format!("{base}workers = 12")).unwrap().workers, 12);
+        let c = parse(&format!(
+            "{base}reply_batching = no\nnbd_send_buffer = auto\n\
+             nbd_connections = 4\ncpu_latency_us = 0"
+        ))
+        .unwrap();
+        assert!(!c.reply_batching);
+        assert_eq!((c.nbd_send_buffer, c.nbd_connections, c.cpu_latency_us), (None, 4, CpuWake::Within(0)));
+        let c = parse(&format!("{base}nbd_send_buffer = 16M\ncpu_latency_us = off")).unwrap();
+        assert_eq!((c.nbd_send_buffer, c.cpu_latency_us), (Some(16 << 20), CpuWake::Off));
+        assert_eq!(parse(&format!("{base}cpu_latency_us = Auto")).unwrap().cpu_latency_us, CpuWake::Auto);
+        assert!(parse(&format!("{base}cpu_latency_us = soon")).unwrap_err().contains("auto, off"));
+        assert!(parse(&format!("{base}nbd_connections = 0")).unwrap_err().contains("1 to 16"));
+        assert!(parse(&format!("{base}nbd_connections = 17")).is_err());
+        assert!(parse(&format!("{base}nbd_send_buffer = 1K")).unwrap_err().contains("64K"));
+        assert!(parse(&format!("{base}cpu_latency_us = 20000")).unwrap_err().contains("10000"));
     }
 
     #[test]

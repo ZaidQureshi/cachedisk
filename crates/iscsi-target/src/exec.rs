@@ -2,44 +2,46 @@
 //! does not hold up the connection that received it.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
+use work_queue::WorkQueue;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 pub struct Pool {
-    tx: Sender<Job>,
+    queue: Arc<WorkQueue<Job>>,
 }
 
 impl Pool {
     pub fn new(threads: usize, name: &str) -> Pool {
-        let (tx, rx) = mpsc::channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
+        let queue = Arc::new(WorkQueue::<Job>::new());
         for i in 0..threads.max(1) {
-            let rx = rx.clone();
+            let queue = queue.clone();
             thread::Builder::new()
                 .name(format!("{}-{}", name, i))
-                .spawn(move || loop {
-                    // The guard is dropped at the end of this statement, so
-                    // other workers can take jobs while this one runs.
-                    let job = match rx.lock().unwrap_or_else(|e| e.into_inner()).recv() {
-                        Ok(job) => job,
-                        Err(_) => return, // the pool was dropped
-                    };
-                    if catch_unwind(AssertUnwindSafe(job)).is_err() {
-                        crate::error!("a worker job panicked");
+                .spawn(move || {
+                    let mut w = queue.worker();
+                    // None once the pool is dropped and the jobs queued
+                    // before have run.
+                    while let Some(job) = w.pop() {
+                        if catch_unwind(AssertUnwindSafe(job)).is_err() {
+                            crate::error!("a worker job panicked");
+                        }
                     }
                 })
                 .expect("cannot start a worker thread");
         }
-        Pool { tx }
+        Pool { queue }
     }
 
     pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
-        // Workers only stop when the pool is dropped, so this cannot fail
-        // while `self` exists.
-        let _ = self.tx.send(Box::new(job));
+        self.queue.push(Box::new(job));
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.queue.close();
     }
 }
 
@@ -47,6 +49,7 @@ impl Pool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     #[test]
     fn runs_every_job_and_survives_panics() {
@@ -69,5 +72,27 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         }
         assert_eq!(done.load(Ordering::SeqCst), 99);
+    }
+
+    #[test]
+    fn jobs_queued_before_the_pool_is_dropped_still_run() {
+        let (tx, rx) = mpsc::channel();
+        {
+            let pool = Pool::new(1, "test");
+            let (gate_tx, gate_rx) = mpsc::channel::<()>();
+            // The only worker waits for the gate, so the other jobs are
+            // still queued when the pool goes.
+            pool.spawn(move || {
+                let _ = gate_rx.recv();
+            });
+            for i in 0..10 {
+                let tx = tx.clone();
+                pool.spawn(move || tx.send(i).unwrap());
+            }
+            drop(pool);
+            gate_tx.send(()).unwrap();
+        }
+        let got: Vec<i32> = (0..10).map(|_| rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()).collect();
+        assert_eq!(got, (0..10).collect::<Vec<_>>());
     }
 }

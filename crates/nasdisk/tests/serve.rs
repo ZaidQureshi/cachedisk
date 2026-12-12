@@ -1094,9 +1094,10 @@ fn prefetch_needs_a_served_drive() {
     assert!(!out.status.success());
 }
 
-/// Without a way to find files' blocks on the disk (not done on Linux and
-/// macOS yet), the command reads the files through the file system while
-/// serve keeps what those reads bring in.
+/// Without a way to find files' blocks on the disk (on macOS), the command
+/// reads the files through the file system while serve keeps what those
+/// reads bring in. On Linux it can tell that these files are on this
+/// machine's own disk, not on the drive, and refuses.
 #[test]
 fn prefetch_reads_files_through_where_it_cannot_map_them() {
     let env = Env::new("prefetch-read");
@@ -1107,6 +1108,24 @@ fn prefetch_reads_files_through_where_it_cannot_map_them() {
     fs::write(files.join("sub/b.bin"), vec![8u8; 5000]).unwrap();
     let server = env.start();
     server.wait_for("control channel: ");
+    if cfg!(target_os = "linux") {
+        // Refused without -c, whether the folder is on this machine's disk
+        // or (a temporary folder in memory) on no disk at all.
+        let out = nasdisk(&["prefetch", files.to_str().unwrap()]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("not on a drive nasdisk serves") || err.contains("name the drive with -c FILE"), "{err}");
+        // With -c: refused on a disk, read through on no disk.
+        let out = nasdisk(&["prefetch", files.to_str().unwrap(), "-c", c]);
+        let (text, err) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if out.status.success() {
+            assert!(text.contains("done: read 0.3 MiB through the file system"), "{text}");
+        } else {
+            assert!(err.contains("not on a drive nasdisk serves"), "{err}");
+        }
+        server.stop();
+        return;
+    }
     let plan = nasdisk_ok(&["prefetch", files.to_str().unwrap(), "-c", c, "--plan", "--json"]);
     let plan = plan.lines().find(|l| l.contains("\"event\":\"plan\"")).unwrap_or_else(|| panic!("{plan}"));
     assert!(

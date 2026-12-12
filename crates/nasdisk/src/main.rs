@@ -34,6 +34,9 @@ mod nbd;
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod nfs;
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+mod outbox;
 mod prefetch;
 mod probe;
 mod ramdisk;
@@ -152,26 +155,27 @@ configuration file. Example:
   chap_secret_file = C:\\ProgramData\\nasdisk\\loopback-chap.txt  # Windows only
 
 Other settings: nas_path and nas_sector (a file instead of a disk, for
-tests), listen (default 127.0.0.1:3260), iqn, chap_user (default nasdisk),
-allowed_pids (default 4 on Windows; any turns the connection check off),
-allowed_services (default MSiSCSI on Windows: the initiator's service,
-whose process opens its connections), workers (8 threads for reads and 8
-for the other disk commands), io (overlapped, or handles: how the NAS disk
+tests), listen (default 127.0.0.1:3260), iqn, chap_user (default
+nasdisk), allowed_pids (default 4 on Windows; any turns the connection
+check off), allowed_services (default MSiSCSI on Windows: the
+initiator's service, whose process opens its connections), workers
+(threads for reads, and as many for the other disk commands: 32 with
+frontend nbd, 8 otherwise), io (overlapped, or handles: how the NAS disk
 and the cache file are read and written on Windows), handles (16, only
 with io = handles), fetch_unit (64K), stats_interval (60 seconds),
-warm_start (yes), log_size (0: the size of
-the write log cache-create makes; 0 makes a write-through cache, where
-writes go straight to the NAS), nas_wait (15: seconds a request that
-needs the NAS waits for it before Windows is told to retry, at most 20),
-nas_fail_fast (120: seconds without the NAS after which such requests
-fail at once), status_path and log_path (default NAME.status and
-NAME.log beside the configuration file: the status file, and the
-service's log), and nas_target, nas_portal (address[:port]),
-nas_chap_user and nas_chap_secret_file: the NAS login the service makes
-when Windows has no session to the NAS. On Linux and macOS nasdisk logs
-in to the NAS itself with these, as nas_initiator_name (default
-iqn.2026-12.local.nasdisk.client:HOSTNAME; the NAS target must allow it).
-frontend: how this computer gets the disk: nbd (Linux, the default
+warm_start (yes), log_size (0: the size of the write log cache-create
+makes; 0 makes a write-through cache, where writes go straight to the
+NAS), nas_wait (15: seconds a request that needs the NAS waits for it
+before Windows is told to retry, at most 20), nas_fail_fast (120:
+seconds without the NAS after which such requests fail at once),
+status_path and log_path (default NAME.status and NAME.log beside the
+configuration file: the status file, and the service's log), and
+nas_target, nas_portal (address[:port]), nas_chap_user and
+nas_chap_secret_file: the NAS login the service makes when Windows has
+no session to the NAS. On Linux and macOS nasdisk logs in to the NAS
+itself with these, as nas_initiator_name (default
+iqn.2026-12.local.nasdisk.client:HOSTNAME; the NAS target must allow
+it). frontend: how this computer gets the disk: nbd (Linux, the default
 there: /dev/nbdN, needs root), nfs (macOS, the default there: a disk
 image /dev/diskN that macOS attaches from serve's own NFS server on a
 Unix socket, needs root) or iscsi (the iSCSI target on listen; the
@@ -183,8 +187,25 @@ Windows, auto elsewhere; auto lets the system size it, or 64K to 64M),
 tcp_coalesce_us (100 on Windows, 0 elsewhere; up to 10000: wait that
 many microseconds for the responses of the commands running and send
 them together, as Windows' initiator stalls when responses arrive
-microseconds apart) and tcp_send_chunk (256K; 4K to 64M: the most one
-send call carries, in whole PDUs).
+microseconds apart), tcp_send_chunk (256K; 4K to 64M: the most one
+send call carries, in whole PDUs) and iscsi_connections (1; up to 8:
+connections per session, which the target allows and the Windows
+service opens for the drive).
+
+Replies (nbd and nfs): reply_batching (yes: replies of up to 64 KiB of
+data that are ready while another one is being sent go out together, in
+one call; larger ones are sent by the thread that read them, in turn).
+The kernel's NBD driver (nbd): nbd_connections (1; up to 16 connections,
+each received by its own kernel thread; with more than one, requests in
+flight when serve restarts, after a crash, an upgrade or service
+restart, come back only after nas_fail_fast + nas_wait + 30 seconds
+instead of 5), nbd_send_buffer (4M; auto, or 64K to 64M: serve's side of
+each connection) and cpu_latency_us (auto; off, or 0 to 10000: while
+requests are in flight, ask the CPUs to wake from idle within that many
+microseconds, through /dev/cpu_dma_latency, until 1 s after the last;
+auto asks for the wake-up time of their shallowest idle state that is
+not a busy loop, which keeps them out of the deeper ones without
+spinning).
 
 serve options:
   --login               Log the initiator in to the disk once it is
@@ -259,7 +280,7 @@ image-format options:
 image-format and image-info also take --any-bus, which allows a disk that
 is not an iSCSI disk.
 
-ram-target options:
+ram-target options (the connection uses serve's tcp_ defaults):
   --listen ADDR         Address to listen on (default 127.0.0.1:3260)
   --size SIZE           RAM disk size, e.g. 8G (default 8G; memory is used
                         only as blocks are written)
@@ -277,6 +298,11 @@ ram-target options:
   --vendor TEXT         The disk's vendor, up to 8 characters (default
                         NASDISK; Windows takes disks of that vendor for
                         nasdisk's own drives)
+  --stats SECONDS       Log what the TCP stack reports about each connection
+                        this often (Windows; default 0, never)
+  --max-connections N   Connections a session may have, 1 to 16 (default 1).
+                        Above 1, an initiator may add connections to a
+                        session (MC/S), as with serve's iscsi_connections
   --chap-user NAME      With --chap-secret-file: logins need CHAP (by
                         default they need no authentication)
   --chap-secret-file F  The CHAP secret, as chap-create writes it
@@ -441,6 +467,7 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     let mut chap_secret_file = None;
     let mut resize_file = None;
     let mut max_size = None;
+    let mut stats: u64 = 0;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -477,6 +504,16 @@ fn ram_target(args: &[String]) -> Result<(), String> {
                     return Err("--vendor must be 1 to 8 printable characters without spaces".into());
                 }
                 vendor = Some(v.to_string());
+            }
+            "--stats" => {
+                stats = value(&mut it, a)?.parse().map_err(|_| "--stats needs a number of seconds".to_string())?;
+            }
+            "--max-connections" => {
+                prefs.max_connections =
+                    value(&mut it, a)?.parse().map_err(|_| "--max-connections needs a number".to_string())?;
+                if !(1..=16).contains(&prefs.max_connections) {
+                    return Err("--max-connections must be between 1 and 16".into());
+                }
             }
             "--chap-user" => chap_user = Some(value(&mut it, a)?.to_string()),
             "--chap-secret-file" => chap_secret_file = Some(value(&mut it, a)?.to_string()),
@@ -526,6 +563,11 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     cfg.prefs = prefs;
     cfg.cmd_window = window;
     cfg.workers = workers;
+    // The loopback settings the service uses on Windows.
+    if cfg!(windows) {
+        cfg.send_buffer = Some(config::DEFAULT_SEND_BUFFER);
+        cfg.coalesce = Some(std::time::Duration::from_micros(config::DEFAULT_COALESCE_US.into()));
+    }
     let target = Target::new(cfg, dev);
 
     let listener = TcpListener::bind(&listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
@@ -539,6 +581,15 @@ fn ram_target(args: &[String]) -> Result<(), String> {
         listen,
         if target.config.chap.is_some() { " with CHAP" } else { "" }
     );
+    if stats > 0 {
+        let t = target.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(stats));
+            for line in t.tcp_report() {
+                info!("connection {}", line);
+            }
+        });
+    }
     iscsi_target::serve(listener, target).map_err(|e| e.to_string())
 }
 

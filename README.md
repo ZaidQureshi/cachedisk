@@ -124,11 +124,15 @@ nasdisk prefetch --status                            # jobs of the drives being 
 The drive's service fetches what is not on the SSD yet from the NAS in the
 background, at the NAS's lowest priority (reads of the drive and writes
 waiting for the NAS go first), and keeps it in the cache like data that is
-used often. On Windows the command finds where the files lie on the disk
-(NTFS); elsewhere, and for files Windows keeps compressed, it reads them
-through the file system instead (on Linux and macOS name the drive with
-`-c`). Administrators may use it, and accounts allowed to start the
-drive's service.
+used often. The command finds where the files lie on the disk: NTFS on
+Windows, ext4 and XFS on Linux (on the drive or a partition of it). It
+reads files through the file system instead where it cannot (files Windows
+keeps compressed, small files kept inside their inode, other file systems,
+LVM or LUKS on the drive, and macOS). It finds the drive from the paths
+(on macOS, and on Linux for a drive whose configuration is not in
+/etc/nasdisk, name the drive with `-c`). On Windows administrators may
+use it, and accounts allowed to start the drive's service; on Linux and
+macOS, root.
 
 ## Code
 

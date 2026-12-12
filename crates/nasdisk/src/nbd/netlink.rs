@@ -224,7 +224,8 @@ pub(crate) struct Connect<'a> {
     pub dead_timeout: u64,
     pub server_flags: u64,
     pub backend: &'a str,
-    pub fd: RawFd,
+    /// One socket per connection.
+    pub fds: &'a [RawFd],
 }
 
 /// The nbd family, loading the module if the kernel has it but has not
@@ -256,11 +257,13 @@ fn open() -> io::Result<(Socket, u16)> {
     ))
 }
 
-fn put_socket(m: &mut Msg, fd: RawFd) {
+fn put_sockets(m: &mut Msg, fds: &[RawFd]) {
     let socks = m.begin_nest(ATTR_SOCKETS);
-    let item = m.begin_nest(SOCK_ITEM);
-    m.put_u32(SOCK_FD, fd as u32);
-    m.end_nest(item);
+    for &fd in fds {
+        let item = m.begin_nest(SOCK_ITEM);
+        m.put_u32(SOCK_FD, fd as u32);
+        m.end_nest(item);
+    }
     m.end_nest(socks);
 }
 
@@ -284,7 +287,7 @@ pub(crate) fn connect(c: &Connect) -> io::Result<u32> {
         .put_u64(ATTR_SERVER_FLAGS, c.server_flags)
         .put_u64(ATTR_CLIENT_FLAGS, 0)
         .put_str(ATTR_BACKEND_IDENTIFIER, c.backend);
-    put_socket(&mut m, c.fd);
+    put_sockets(&mut m, c.fds);
     for attrs in s.request(m).map_err(|e| denied(e, "attaching an NBD device"))? {
         for (ty, data) in attrs {
             if ty == ATTR_INDEX && data.len() >= 4 {
@@ -295,15 +298,16 @@ pub(crate) fn connect(c: &Connect) -> io::Result<u32> {
     Err(io::Error::new(io::ErrorKind::InvalidData, "the kernel did not say which NBD device it bound"))
 }
 
-/// Gives a device whose connection died a new one. The kernel answers
-/// success also when it found no dead connection to replace (another
-/// process still serves the device); it then lets go of the socket, which
-/// the caller sees as the other end closing.
-pub(crate) fn reconfigure(index: u32, backend: &str, fd: RawFd) -> io::Result<()> {
+/// Gives a device whose connections died new ones: each socket takes the
+/// place of the first dead connection. The kernel answers success also
+/// when it found no dead connection to replace (another process still
+/// serves the device); it then lets go of the socket, which the caller sees
+/// as the other end closing.
+pub(crate) fn reconfigure(index: u32, backend: &str, fds: &[RawFd]) -> io::Result<()> {
     let (mut s, family) = open()?;
     let mut m = Msg::new(family, CMD_RECONFIGURE, VERSION);
     m.put_u32(ATTR_INDEX, index).put_str(ATTR_BACKEND_IDENTIFIER, backend);
-    put_socket(&mut m, fd);
+    put_sockets(&mut m, fds);
     s.request(m).map(|_| ()).map_err(|e| denied(e, &format!("re-attaching /dev/nbd{index}")))
 }
 
@@ -324,15 +328,19 @@ mod tests {
     fn attributes_nest_and_parse() {
         let mut m = Msg::new(30, CMD_CONNECT, VERSION);
         m.put_u64(ATTR_SIZE_BYTES, 1 << 30).put_str(ATTR_BACKEND_IDENTIFIER, "nasdisk:x");
-        put_socket(&mut m, 7);
+        put_sockets(&mut m, &[7, 9, 11]);
         let attrs = parse_attrs(&m.buf[20..]);
         assert_eq!(attrs.len(), 3);
         assert_eq!(attrs[0], (ATTR_SIZE_BYTES, (1u64 << 30).to_ne_bytes().to_vec()));
         assert_eq!(attrs[1], (ATTR_BACKEND_IDENTIFIER, b"nasdisk:x\0".to_vec()));
         let (ty, nested) = &attrs[2];
         assert_eq!(*ty, ATTR_SOCKETS);
+        // One item per connection, in order.
         let items = parse_attrs(nested);
-        assert_eq!(items.len(), 1);
-        assert_eq!(parse_attrs(&items[0].1), vec![(SOCK_FD, 7u32.to_ne_bytes().to_vec())]);
+        assert_eq!(items.len(), 3);
+        for (item, fd) in items.iter().zip([7u32, 9, 11]) {
+            assert_eq!(item.0, SOCK_ITEM);
+            assert_eq!(parse_attrs(&item.1), vec![(SOCK_FD, fd.to_ne_bytes().to_vec())]);
+        }
     }
 }

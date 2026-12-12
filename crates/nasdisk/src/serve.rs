@@ -412,6 +412,7 @@ impl Served {
                 tc.send_buffer = cfg.tcp_send_buffer;
                 tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
                 tc.send_chunk = cfg.tcp_send_chunk;
+                tc.prefs.max_connections = cfg.iscsi_connections;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;
                 info!(
@@ -433,7 +434,7 @@ impl Served {
             }
             #[cfg(target_os = "linux")]
             Frontend::Nbd => {
-                let nbd = crate::nbd::Nbd::attach(engine.clone(), &cfg.name, cfg.workers)?;
+                let nbd = crate::nbd::Nbd::attach(engine.clone(), cfg)?;
                 info!("serving the disk as {} (backend {})", nbd.device(), nbd.backend());
                 Ok(Served::Nbd(nbd))
             }
@@ -582,6 +583,15 @@ impl Served {
     }
 }
 
+/// The serial number the drive's disk is served with, from its volume's
+/// UUID (as text, with or without dashes): what Windows shows as the disk's
+/// serial, and what prefetch matches a path's disk with.
+pub(crate) fn disk_serial(volume: &str) -> Option<String> {
+    let hex: String = volume.chars().filter(|c| *c != '-').collect();
+    (hex.len() >= 16 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| format!("NASDISK{}", hex[..16].to_ascii_uppercase()))
+}
+
 /// Serves the disk until a stop is requested or serving ends by itself;
 /// returns the frontend's final counters, and whether the serve ended in a
 /// finished detach.
@@ -592,8 +602,7 @@ fn serve_disk(
     host: &mut dyn Host,
     status: &mut StatusFile,
 ) -> Result<(TargetStats, bool), String> {
-    let uuid: String = engine.image().image_uuid.to_string().chars().filter(|c| *c != '-').collect();
-    let serial = format!("NASDISK{}", uuid[..16].to_ascii_uppercase());
+    let serial = disk_serial(&engine.image().image_uuid.to_string()).expect("a UUID has 32 hex digits");
     let mut served = Served::start(cfg, engine, chap, &serial)?;
     // Prefetch and its control channel; the disk is served without them
     // if they cannot start.
