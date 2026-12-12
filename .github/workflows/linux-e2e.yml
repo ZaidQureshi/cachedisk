@@ -15,6 +15,7 @@ on:
       - 'crates/**'
       - 'Cargo.lock'
       - 'scripts/e2e-linux-nbd.sh'
+      - 'scripts/prefetch-linux.sh'
       - 'scripts/e2e-linux-docker.sh'
       - 'scripts/e2e-linux-service.sh'
       - 'scripts/e2e-linux-reboot.sh'
@@ -26,6 +27,7 @@ on:
       - 'crates/**'
       - 'Cargo.lock'
       - 'scripts/e2e-linux-nbd.sh'
+      - 'scripts/prefetch-linux.sh'
       - 'scripts/e2e-linux-docker.sh'
       - 'scripts/e2e-linux-service.sh'
       - 'scripts/e2e-linux-reboot.sh'
@@ -72,13 +74,25 @@ jobs:
           modinfo nbd | grep -E '^(filename|vermagic)'
       - name: End to end
         run: sudo scripts/e2e-linux-nbd.sh target/release/nasdisk "$RUNNER_TEMP/nbd-e2e"
+      - name: Prefetch end to end (ext4 and XFS on partitions)
+        if: always()
+        run: |
+          if ! PATH="$PATH:/usr/sbin:/sbin" command -v mkfs.xfs > /dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q xfsprogs
+          fi
+          sudo scripts/prefetch-linux.sh target/release/nasdisk "$RUNNER_TEMP/prefetch-linux"
       - name: Summary and logs
         if: always()
         run: |
           cat "$RUNNER_TEMP/nbd-e2e/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
           cat "$RUNNER_TEMP/nbd-e2e/summary.md" || true
-          for f in "$RUNNER_TEMP"/nbd-e2e/serve-*.log; do echo "== $f"; grep -vE 'INFO  last [0-9]+ s:' "$f" | tail -n 40; done || true
-          sudo dmesg | grep -iE 'nbd|ext4|I/O error' | tail -n 60 || true
+          cat "$RUNNER_TEMP/prefetch-linux/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          cat "$RUNNER_TEMP/prefetch-linux/summary.md" || true
+          for f in "$RUNNER_TEMP"/nbd-e2e/serve-*.log "$RUNNER_TEMP"/prefetch-linux/serve-*.log; do
+            echo "== $f"; grep -vE 'INFO  last [0-9]+ s:' "$f" | tail -n 40
+          done || true
+          sudo dmesg | grep -iE 'nbd|ext4|xfs|I/O error' | tail -n 60 || true
 
   mapping:
     name: Prefetch's file mapping as root (${{ matrix.os }})

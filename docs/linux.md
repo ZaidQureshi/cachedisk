@@ -204,7 +204,10 @@ every file checked by hash and the speeds reported. By default `nasdisk ram-targ
 with `NAS_SETTINGS` (a file of `nas_*` lines) and `WIPE_NAS_VOLUME=yes` it
 uses a real NAS volume, and refuses one that holds anything but a blank
 disk or an earlier run of the test. The script's header lists its
-settings.
+settings. `scripts/prefetch-linux.sh` takes the same settings and times
+prefetch on ext4 and XFS partitions of the drive: a cold read from the NAS,
+the prefetch, and the read after it. `scripts/e2e-linux-docker.sh` runs
+either (`SCRIPT=prefetch-linux.sh`) in a throwaway container.
 
 `scripts/e2e-linux-docker.sh` runs the same test in a throwaway
 privileged Docker container that builds nasdisk itself, for a machine on
