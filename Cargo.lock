@@ -4,18 +4,18 @@ version = 3
 
 [[package]]
 name = "aligned-buf"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "iscsi-initiator"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "iscsi-target",
 ]
 
 [[package]]
 name = "iscsi-target"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aligned-buf",
  "work-queue",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "nasdisk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "iscsi-initiator",
  "iscsi-target",
@@ -33,11 +33,11 @@ dependencies = [
 
 [[package]]
 name = "nasdisk-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aligned-buf",
 ]
 
 [[package]]
 name = "work-queue"
-version = "0.1.0"
+version = "0.2.0"

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 300" width="760" height="300" role="img" aria-labelledby="t-linux-small d-linux-small" font-family="Inter, system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title id="t-linux-small">Linux: small random reads, cached vs local SSD</title>
+<desc id="d-linux-small">4 KiB, QD 4: $disk 0.1.0 9,298, $disk 0.2.0 (SSD cache) 53,699, Local SSD (ext4 file) 82,525 IOPS; 4 KiB, QD 32: $disk 0.1.0 119,339, $disk 0.2.0 (SSD cache) 254,106, Local SSD (ext4 file) 313,922 IOPS; 4 KiB, QD 32: $disk 0.1.0 123,649, $disk 0.2.0 (SSD cache) 307,466, Local SSD (ext4 file) 843,737 IOPS.</desc>
+<style>.bg{fill:#FFFFFF}.ink{fill:#14171C}.mu{fill:#5B6472}.gr{stroke:#E3E6EB}.s-nas{fill:#C2410C}.s-disk{fill:#15803D}.s-local{fill:#2563EB}@media (prefers-color-scheme: dark){.bg{fill:#181C22}.ink{fill:#ECEEF2}.mu{fill:#9AA3B2}.gr{stroke:#2E343E}.s-nas{fill:#EA580C}.s-disk{fill:#22A355}.s-local{fill:#3B82F6}}</style>
+<rect class="bg" x="0" y="0" width="760" height="300" rx="8"/>
+<text class="ink" x="16" y="28" font-size="16" font-weight="600">Linux: small random reads, cached vs local SSD</text>
+<text class="mu" x="16" y="48" font-size="12.5">fio, 4 KiB random reads, direct I/O; average of 3 rounds. Higher is better.</text>
+<rect class="s-nas" x="150" y="58" width="10" height="10" rx="2"/>
+<text class="ink" x="165" y="67" font-size="12">$disk 0.1.0</text>
+<rect class="s-disk" x="248.6" y="58" width="10" height="10" rx="2"/>
+<text class="ink" x="263.6" y="67" font-size="12">$disk 0.2.0 (SSD cache)</text>
+<rect class="s-local" x="426.4" y="58" width="10" height="10" rx="2"/>
+<text class="ink" x="441.4" y="67" font-size="12">Local SSD (ext4 file)</text>
+<line class="gr" x1="150.0" y1="72" x2="150.0" y2="270" stroke-width="1"/>
+<text class="mu" x="150.0" y="286" font-size="11" text-anchor="middle">0</text>
+<line class="gr" x1="285.0" y1="72" x2="285.0" y2="270" stroke-width="1"/>
+<text class="mu" x="285.0" y="286" font-size="11" text-anchor="middle">250k</text>
+<line class="gr" x1="420.0" y1="72" x2="420.0" y2="270" stroke-width="1"/>
+<text class="mu" x="420.0" y="286" font-size="11" text-anchor="middle">500k</text>
+<line class="gr" x1="555.0" y1="72" x2="555.0" y2="270" stroke-width="1"/>
+<text class="mu" x="555.0" y="286" font-size="11" text-anchor="middle">750k</text>
+<line class="gr" x1="690.0" y1="72" x2="690.0" y2="270" stroke-width="1"/>
+<text class="mu" x="690.0" y="286" font-size="11" text-anchor="middle">1M</text>
+<text class="mu" x="140" y="286" font-size="11" text-anchor="end">IOPS</text>
+<text class="ink" x="140" y="97.5" font-size="12.5" text-anchor="end">4 KiB, QD 4</text>
+<text class="mu" x="140" y="112.5" font-size="11" text-anchor="end">1 job</text>
+<path class="s-nas" d="M150,78 h5.0 a0,0 0 0 1 0,0 v14 a0,0 0 0 1 -0,0 h-5.0 z"><title>4 KiB, QD 4, $disk 0.1.0: 9,298 IOPS</title></path>
+<text class="ink" x="161.0" y="89" font-size="11.5">9.3k</text>
+<path class="s-disk" d="M150,94 h25.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-25.0 z"><title>4 KiB, QD 4, $disk 0.2.0 (SSD cache): 53,699 IOPS</title></path>
+<text class="ink" x="185.0" y="105" font-size="11.5">54k</text>
+<path class="s-local" d="M150,110 h40.6 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-40.6 z"><title>4 KiB, QD 4, Local SSD (ext4 file): 82,525 IOPS</title></path>
+<text class="ink" x="200.6" y="121" font-size="11.5">83k</text>
+<text class="ink" x="140" y="161.5" font-size="12.5" text-anchor="end">4 KiB, QD 32</text>
+<text class="mu" x="140" y="176.5" font-size="11" text-anchor="end">1 job</text>
+<path class="s-nas" d="M150,142 h60.4 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-60.4 z"><title>4 KiB, QD 32, $disk 0.1.0: 119,339 IOPS</title></path>
+<text class="ink" x="220.4" y="153" font-size="11.5">119k</text>
+<path class="s-disk" d="M150,158 h133.2 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-133.2 z"><title>4 KiB, QD 32, $disk 0.2.0 (SSD cache): 254,106 IOPS</title></path>
+<text class="ink" x="293.2" y="169" font-size="11.5">254k</text>
+<path class="s-local" d="M150,174 h165.5 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-165.5 z"><title>4 KiB, QD 32, Local SSD (ext4 file): 313,922 IOPS</title></path>
+<text class="ink" x="325.5" y="185" font-size="11.5">314k</text>
+<text class="ink" x="140" y="225.5" font-size="12.5" text-anchor="end">4 KiB, QD 32</text>
+<text class="mu" x="140" y="240.5" font-size="11" text-anchor="end">4 jobs</text>
+<path class="s-nas" d="M150,206 h62.8 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-62.8 z"><title>4 KiB, QD 32, $disk 0.1.0: 123,649 IOPS</title></path>
+<text class="ink" x="222.8" y="217" font-size="11.5">124k</text>
+<path class="s-disk" d="M150,222 h162.0 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-162.0 z"><title>4 KiB, QD 32, $disk 0.2.0 (SSD cache): 307,466 IOPS</title></path>
+<text class="ink" x="322.0" y="233" font-size="11.5">307k</text>
+<path class="s-local" d="M150,238 h451.6 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-451.6 z"><title>4 KiB, QD 32, Local SSD (ext4 file): 843,737 IOPS</title></path>
+<text class="ink" x="611.6" y="249" font-size="11.5">844k</text>
+</svg>

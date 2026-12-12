@@ -1,0 +1,36 @@
+{
+  "charts": [
+    {
+      "name": "linux-small",
+      "title": "Linux: small random reads, cached vs local SSD",
+      "subtitle": "fio, 4 KiB random reads, direct I/O; average of 3 rounds. Higher is better.",
+      "unit": "IOPS",
+      "series": [
+        {"key": "nas", "label": "$disk 0.1.0"},
+        {"key": "disk", "label": "$disk 0.2.0 (SSD cache)"},
+        {"key": "local", "label": "Local SSD (ext4 file)"}
+      ],
+      "groups": [
+        {"label": "4 KiB, QD 4\n1 job", "values": {"nas": 9298, "disk": 53699, "local": 82525}},
+        {"label": "4 KiB, QD 32\n1 job", "values": {"nas": 119339, "disk": 254106, "local": 313922}},
+        {"label": "4 KiB, QD 32\n4 jobs", "values": {"nas": 123649, "disk": 307466, "local": 843737}}
+      ]
+    },
+    {
+      "name": "linux-large",
+      "title": "Linux: large sequential reads, cached vs local SSD",
+      "subtitle": "fio, 1 MiB sequential reads; average of 3 rounds. Higher is better.",
+      "unit": "MiB/s",
+      "series": [
+        {"key": "nas", "label": "$disk 0.1.0"},
+        {"key": "disk", "label": "$disk 0.2.0 (SSD cache)"},
+        {"key": "local", "label": "Local SSD (ext4 file)"}
+      ],
+      "groups": [
+        {"label": "1 MiB, QD 8\n1 job, direct", "values": {"nas": 2484, "disk": 4831, "local": 7038}},
+        {"label": "1 MiB, QD 8\n4 jobs, direct", "values": {"nas": 1922, "disk": 5019, "local": 6499}},
+        {"label": "1 MiB\nbuffered", "values": {"nas": 1005, "disk": 2316, "local": 2908}}
+      ]
+    }
+  ]
+}

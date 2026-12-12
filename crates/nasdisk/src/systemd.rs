@@ -31,6 +31,21 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Where `service install` puts the program the unit runs.
 const BIN: &str = "/usr/local/bin/nasdisk";
+/// Where the .deb, .rpm and Arch packages put it: the unit runs that copy
+/// itself, so the package manager's upgrades reach the service (at its
+/// next `nasdisk service restart` or boot).
+const PACKAGED: &str = "/usr/bin/nasdisk";
+
+/// The program the unit runs: the packaged one when this is it, otherwise
+/// a copy in [`BIN`].
+fn program() -> &'static Path {
+    let this = std::env::current_exe().and_then(fs::canonicalize);
+    if this.is_ok_and(|p| p == Path::new(PACKAGED)) {
+        Path::new(PACKAGED)
+    } else {
+        Path::new(BIN)
+    }
+}
 const UNIT_DIR: &str = "/etc/systemd/system";
 const RULES_DIR: &str = "/etc/udev/rules.d";
 /// The first line of every file `service install` writes.
@@ -382,7 +397,7 @@ fn install(args: &[String]) -> Result<(), String> {
     };
     // The program, where only root can change it. A running service keeps
     // the one it started with until `nasdisk service restart`.
-    let bin = Path::new(BIN);
+    let bin = program();
     let copied = install_program(bin)?;
     let unit_path = Path::new(UNIT_DIR).join(&unit);
     let had = unit_path.exists();
@@ -471,7 +486,11 @@ fn uninstall(args: &[String]) -> Result<(), String> {
     run_tool("systemctl", &["daemon-reload"])?;
     let _ = run_tool("systemctl", &["reset-failed", &unit]);
     let _ = run_tool("udevadm", &["control", "--reload"]);
-    println!("Uninstalled {}. The program stays in {BIN}; the cache and the volume are untouched.", unit);
+    println!(
+        "Uninstalled {}. The program stays in {}; the cache and the volume are untouched.",
+        unit,
+        program().display()
+    );
     Ok(())
 }
 
