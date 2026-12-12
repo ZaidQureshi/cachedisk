@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}}</title>
+<meta name="description" content="{{description}}">
+<link rel="icon" href="{{root}}favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="{{root}}style.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<header class="site-header">
+<div class="wrap">
+<a class="navlink wordmark" href="{{root}}" aria-label="$disk home"><span><span class="dollar">$</span>disk</span></a>
+<nav class="main-nav" aria-label="Main">
+<a class="navlink" href="{{root}}#how">How it works</a>
+<a class="navlink" href="{{root}}#platforms">Platforms</a>
+<a class="navlink" href="{{root}}#install">Install</a>
+<a class="navlink" href="{{root}}docs/"{{docs_current}}>Docs</a>
+<a class="navlink" href="{{repo_url}}">GitHub</a>
+<a class="navlink nav-download" href="{{releases_url}}">Download</a>
+</nav>
+</div>
+</header>
+{{body}}
+<div class="bottom">
+{{band}}
+<footer class="site-footer">
+<div class="wrap">
+<pre aria-label="echo $disk prints cachedisk"><span class="p">$</span> echo $disk
+cachedisk</pre>
+<nav class="footer-nav" aria-label="Project">
+<a class="navlink" href="{{repo_url}}">GitHub</a>
+<a class="navlink" href="{{releases_url}}">Releases</a>
+<a class="navlink" href="{{repo_url}}/issues">Issues</a>
+<a class="navlink" href="{{root}}docs/">Docs</a>
+<a class="navlink" href="{{root}}docs/security/">Security</a>
+</nav>
+<p class="footer-note">Free and open source under MIT or Apache-2.0. This site sets no cookies and loads nothing from other sites.</p>
+</div>
+</footer>
+</div>
+</body>
+</html>

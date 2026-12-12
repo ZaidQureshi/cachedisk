@@ -1,0 +1,198 @@
+<main id="content">
+<section class="wrap hero">
+<div class="hero-copy">
+<p class="hero-say"><strong><span class="dollar">$</span>disk</strong> is said “cache disk”</p>
+<h1>The capacity of your NAS, at the speed of your SSD.</h1>
+<p class="hero-lede">$disk gives your computer one ordinary local disk that is really stored on your NAS. A local SSD sits in front of it as a transparent read and write cache, so whatever you use most runs at local speed.</p>
+<div class="actions">
+<a class="btn btn-primary" href="{{releases_url}}">{{download_icon}}<span>Download</span></a>
+<a class="navlink underlined" href="{{root}}docs/">Read the install guide</a>
+</div>
+<p class="hero-platforms">Windows 10 and 11 · Linux 5.15+ · macOS 15+ · free and open source</p>
+</div>
+<figure class="hero-shot">
+<div class="app" role="img" aria-label="The $disk app showing a mounted drive of 8 TiB with a 1 TiB cache on the SSD">
+<div class="app-bar"><span class="app-title">$disk</span><span class="app-btn blue">Add a drive</span></div>
+<div class="app-body">
+<div class="app-card">
+<div class="app-row">
+<div class="app-name"><span>Games (G:)</span><span class="app-pill">Mounted</span></div>
+<div class="app-btns"><span class="app-btn">Unmount</span><span class="app-btn">Manage</span></div>
+</div>
+<div class="app-muted">NAS connected</div>
+<div class="app-row app-gap"><span>Space on the drive</span><span class="app-muted">1.1 TiB used of 8 TiB</span></div>
+<div class="bar"><span style="width: 14%; background: #2563EB"></span></div>
+<div class="app-gap">Cache on C:, 1 TiB: 88% filled</div>
+<div class="bar"><span style="width: 88%; background: #15803D"></span></div>
+<div class="app-muted app-gap">96% of reads came from the SSD in the last minute</div>
+<div class="app-muted">Not yet on the NAS: 1.2 GiB, being sent at 310 MiB/s</div>
+</div>
+</div>
+</div>
+<figcaption>The $disk app, showing its built-in demo drive. The numbers are made up.</figcaption>
+</figure>
+</section>
+
+<section class="glance" aria-label="At a glance">
+<div class="wrap">
+<div class="glance-item"><span class="eyebrow">Capacity</span><span class="glance-value">Your NAS's</span><span class="glance-note">The NAS volume holds all of it.</span></div>
+<div class="glance-item"><span class="eyebrow">Speed</span><span class="glance-value">Your SSD's</span><span class="glance-note">For whatever you use most.</span></div>
+<div class="glance-item"><span class="eyebrow">Kernel drivers added</span><span class="glance-value">None</span><span class="glance-note">It runs in user mode, on drivers your system already has.</span></div>
+<div class="glance-item"><span class="eyebrow">Price</span><span class="glance-value">Free</span><span class="glance-note">Open source, MIT or Apache-2.0.</span></div>
+</div>
+</section>
+
+<section id="how" class="wrap section">
+<div class="section-head">
+<p class="eyebrow">How it works</p>
+<h2>An SSD in front, your NAS behind.</h2>
+</div>
+<div class="split">
+<div class="layers" role="img" aria-label="Your apps use an ordinary local disk. $disk serves it from a read cache and a write log on your SSD, and keeps all of it on a NAS volume reached over iSCSI.">
+<div class="layer layer-apps"><span class="layer-title">Your apps and games</span><span class="layer-text">They see an ordinary local disk.</span></div>
+<div class="link"><span>G: · /dev/nbd0 · /dev/disk4</span></div>
+<div class="layer layer-disk">
+<div class="layer-head"><span class="mono"><span class="dollar">$</span>disk</span><span class="small-mono">runs in user mode</span></div>
+<div class="layer-parts">
+<div class="layer-part"><span class="layer-title">Read cache</span><span>What you use most.</span></div>
+<div class="layer-part"><span class="layer-title">Write log</span><span>Writes land here first.</span></div>
+</div>
+<span class="layer-text">Both live on your SSD, in a file or on a partition.</span>
+</div>
+<div class="link"><span>iSCSI over your network</span></div>
+<div class="layer layer-nas"><span class="layer-title">NAS volume</span><span class="layer-text">Keeps all of it. A sparse zvol on TrueNAS.</span></div>
+</div>
+<div class="stack">
+<div>
+<p class="eyebrow">Reads</p>
+<h3>What you use most stays on the SSD</h3>
+<p class="body2">A read the cache holds is served from the SSD. A miss is fetched from the NAS once and kept. A clean shutdown saves the cache map, so the next start is warm.</p>
+</div>
+<div>
+<p class="eyebrow">Writes</p>
+<h3>A write is done when the SSD has it</h3>
+<p class="body2">With write-back on, a write completes once the SSD's write log holds it. $disk then copies it to the NAS in the background, in an order that keeps the NAS volume a valid crash state at all times.</p>
+<p class="body2">Would you rather wait for the NAS? Set the log size to 0 and the cache is write-through: the SSD never holds data the NAS lacks.</p>
+</div>
+<div>
+<p class="eyebrow">Deletes</p>
+<h3>Deleting a file frees space on the NAS</h3>
+<p class="body2">TRIM goes all the way to the NAS, so deleted files give their space back to the pool.</p>
+</div>
+</div>
+</div>
+</section>
+
+<section id="questions" class="wrap section">
+<div class="section-head">
+<p class="eyebrow">Before you trust it</p>
+<h2>The questions worth asking of a disk.</h2>
+</div>
+<div class="cards">
+<div class="card"><h3>Does it add a kernel driver?</h3><p class="body2">No. All of it runs in user mode, and each system gets the disk through a driver it already has. On Windows, Secure Boot, Memory Integrity (HVCI) and anti-cheat software are unaffected.</p></div>
+<div class="card"><h3>What if the NAS reboots or the network drops?</h3><p class="body2">The drive stays up. With write-back on, cached reads and all writes keep working. A read that needs the NAS fails with “not ready” instead of hanging, and $disk picks the NAS up again when it returns.</p></div>
+<div class="card"><h3>What if the power goes out mid-write?</h3><p class="body2">Every crash leaves a usable disk. A flush is kept on the SSD's write log, and the NAS volume is a valid crash state at every moment. A crash simulator checks this across power cuts at any I/O, NAS crashes and loss of the SSD.</p></div>
+<div class="card"><h3>What if the SSD dies?</h3><p class="body2">The NAS volume mounts like a disk after a power cut. You lose only the writes that had not reached the NAS yet. With a write-through cache, the SSD never holds anything the NAS lacks.</p></div>
+<div class="card"><h3>Does it open anything on my network?</h3><p class="body2">No. On Linux and macOS nothing listens on a network port. On Windows the local iSCSI target listens on 127.0.0.1 only. The login to the NAS uses CHAP.</p></div>
+<div class="card"><h3>Can it attach the wrong disk?</h3><p class="body2">$disk finds the NAS volume by its serial number and refuses anything else. Formatting shows what is on the volume first and writes nothing until you tell it to destroy the data.</p></div>
+</div>
+</section>
+
+<section id="platforms" class="wrap section">
+<div class="section-head">
+<p class="eyebrow">Platforms</p>
+<h2>Windows, Linux and macOS, each through a driver it already has.</h2>
+</div>
+<div class="table-box">
+<table class="t platforms">
+<thead>
+<tr><th scope="col"><span class="skip">Platform</span></th><th scope="col">Windows</th><th scope="col">Linux</th><th scope="col">macOS</th></tr>
+</thead>
+<tbody>
+<tr><th scope="row">Versions</th><td>10 and 11, x64</td><td>Kernel 5.15 or newer, x86-64 and ARM64</td><td>15 or newer, Apple silicon and Intel</td></tr>
+<tr><th scope="row">The drive is</th><td>An iSCSI disk from Windows' own initiator, over 127.0.0.1</td><td><span class="inline-code">/dev/nbdN</span>, through the kernel's NBD driver</td><td><span class="inline-code">/dev/diskN</span>, a disk image that macOS attaches from $disk's own NFS server</td></tr>
+<tr><th scope="row">Runs as</th><td>A Windows service</td><td>A systemd unit, with a mount unit</td><td>A LaunchDaemon</td></tr>
+<tr><th scope="row">State</th><td><span class="tag good">Daily use</span><br>Used every day by its author.</td><td><span class="tag">Experimental</span><br>Tested in CI and on a real ARM64 machine with a TrueNAS volume.</td><td><span class="tag">Experimental</span><br>Tested in CI on virtual Macs, not yet on a real one.</td></tr>
+<tr><th scope="row">Guide</th><td><a class="underlined" href="{{root}}docs/install/">Install on Windows</a></td><td><a class="underlined" href="{{root}}docs/linux/">Install on Linux</a></td><td><a class="underlined" href="{{root}}docs/macos/">Install on macOS</a></td></tr>
+</tbody>
+</table>
+</div>
+<p class="body2">Only TrueNAS has been tested as the NAS. Any iSCSI target that serves a thin, TRIM-capable disk should work.</p>
+</section>
+
+<section id="install" class="wrap section">
+<div class="section-head">
+<p class="eyebrow">Install</p>
+<h2>One drive, about half an hour.</h2>
+</div>
+<div class="steps">
+<div class="step">
+<span class="step-n">1</span>
+<h3>Make a volume on the NAS</h3>
+<p class="body2">In TrueNAS, add a sparse zvol as large as you want the drive to be. Share it over iSCSI with a CHAP login, to this one computer only.</p>
+</div>
+<div class="step">
+<span class="step-n">2</span>
+<h3>Download $disk</h3>
+<p class="body2">One program per system. The Windows program is signed, and every download is listed in SHA256SUMS.txt with a GitHub build provenance attestation.</p>
+<div class="actions">
+<a class="btn btn-ghost" href="{{releases_url}}">Windows</a>
+<a class="btn btn-ghost" href="{{releases_url}}">Linux</a>
+<a class="btn btn-ghost" href="{{releases_url}}">macOS</a>
+</div>
+</div>
+<div class="step">
+<span class="step-n">3</span>
+<h3>Add the drive</h3>
+<p class="body2">Write one configuration file and run a few commands. From then on a service serves the drive from boot.</p>
+</div>
+</div>
+<div class="codes">
+<div class="code">
+<div class="code-title">games.conf</div>
+<pre>name = games
+nas_target = iqn.2005-10.org.freenas.ctl:games
+nas_portal = 192.0.2.10
+cache_path = games-cache.bin
+cache_size = 64G
+log_size = 8G  <span class="c"># 0 for a write-through cache</span></pre>
+</div>
+<div class="code">
+<div class="code-title">Terminal</div>
+<pre><span class="p">$</span> {{cmd}} cache-create -c games.conf
+<span class="p">$</span> {{cmd}} service install -c games.conf --start
+<span class="p">$</span> {{cmd}} status -c games.conf</pre>
+</div>
+</div>
+<p class="body2">The full steps for each system are in the guides: <a class="underlined" href="{{root}}docs/install/">Windows</a>, <a class="underlined" href="{{root}}docs/linux/">Linux</a> and <a class="underlined" href="{{root}}docs/macos/">macOS</a>.</p>
+</section>
+
+<section id="open" class="wrap section split">
+<div class="section-head">
+<p class="eyebrow">Open source</p>
+<h2>Built so you can check it.</h2>
+<a class="navlink underlined" href="{{repo_url}}">Read the code on GitHub</a>
+</div>
+<table class="t facts">
+<tbody>
+<tr><th scope="row">Source</th><td>Rust. The command-line tool and the service use nothing outside the standard library.</td></tr>
+<tr><th scope="row">Tests</th><td>CI runs on Windows, Linux (x86-64 and ARM64) and macOS, and restarts a Linux virtual machine with the drive in use.</td></tr>
+<tr><th scope="row">Releases</th><td>Built, signed and published by GitHub Actions, with SHA-256 sums and build provenance attestations.</td></tr>
+<tr><th scope="row">Licence</th><td>MIT or Apache-2.0, whichever you prefer.</td></tr>
+</tbody>
+</table>
+</section>
+
+<section id="limits" class="wrap section section-last">
+<div class="section-head">
+<p class="eyebrow">Know first</p>
+<h2>What it is not, yet.</h2>
+</div>
+<div class="limits">
+<div><h3>It is early software</h3><p class="body2">Version {{version}}, in daily use by its author on Windows. Keep a backup of anything on the drive that you cannot download again.</p></div>
+<div><h3>One computer per volume</h3><p class="body2">Share each NAS volume with one computer only. Two computers using the same volume destroy its contents.</p></div>
+<div><h3>TrueNAS only, so far</h3><p class="body2">No other NAS has been tested yet.</p></div>
+<div><h3>Linux and macOS are experimental</h3><p class="body2">Both pass their tests, and neither has the daily use that Windows has.</p></div>
+</div>
+</section>
+</main>
