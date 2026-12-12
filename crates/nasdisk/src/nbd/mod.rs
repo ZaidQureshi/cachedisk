@@ -482,7 +482,7 @@ fn mount_points(index: u32) -> Vec<String> {
 }
 
 /// Mount points in mountinfo escape space, tab, newline and backslash.
-fn unescape(s: &str) -> String {
+pub(crate) fn unescape(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
