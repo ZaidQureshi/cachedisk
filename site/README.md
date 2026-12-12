@@ -9,7 +9,10 @@ GitHub Pages publishes it from `main` with `.github/workflows/pages.yml`.
   one place only. The list of docs pages is `DOCS` in `build.py`.
 - `templates/`: the page frame (`base.html`), the home page, the docs page
   and the download band. `{{name}}` marks a value that `build.py` fills in.
-- `static/`: copied as it is: the stylesheet, the icon and the fonts.
+- `static/`: copied as it is: the stylesheet, the icon and the fonts. The
+  icon is the app's (`docs/icon.svg`, drawn by the app's code; the build
+  uses that file when it exists); `favicon-32.png` and
+  `apple-touch-icon.png` are the app's whole-pixel drawings of it.
 
 The pages use no JavaScript, set no cookies and load nothing from other
 sites. They follow the system's light or dark setting.

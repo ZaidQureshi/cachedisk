@@ -198,6 +198,12 @@ class Site:
         if self.out.exists():
             shutil.rmtree(self.out)
         shutil.copytree(SITE / "static", self.out)
+        # The icon's source is docs/icon.svg, which the app's code writes; the
+        # copy in static/ stands in for it until then. The PNGs are the app's
+        # own whole-pixel drawings at 32 and 180 px.
+        icon = ROOT / "docs" / "icon.svg"
+        if icon.exists():
+            shutil.copyfile(icon, self.out / "icon.svg")
 
         self.page(
             "index.html",

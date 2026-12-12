@@ -125,7 +125,7 @@ code, pre, kbd { font-family: var(--mono); }
   padding-top: 12px; padding-bottom: 12px;
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 24px;
 }
-.wordmark { font-family: var(--mono); font-weight: 700; font-size: 24px; text-decoration: none; }
+.wordmark { gap: 10px; font-family: var(--mono); font-weight: 700; font-size: 24px; text-decoration: none; }
 .wordmark:hover { color: var(--ink); }
 .main-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0 28px; font-size: 15px; font-weight: 500; }
 .main-nav [aria-current="page"] { font-weight: 700; text-decoration: underline; text-underline-offset: 6px; }
