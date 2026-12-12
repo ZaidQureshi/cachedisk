@@ -12,10 +12,12 @@
 mod admin;
 mod bench;
 mod config;
+mod control;
 mod device;
 #[cfg(windows)]
 mod drive;
 mod events;
+mod fsmap;
 #[cfg(target_os = "macos")]
 mod launchd;
 mod lock;
@@ -27,6 +29,7 @@ mod nbd;
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod nfs;
+mod prefetch;
 mod probe;
 mod ramdisk;
 mod readtree;
@@ -87,9 +90,12 @@ Commands:
                  serve reaches it (only reads; not while serve runs)
   read-tree      Time reading every file under a folder with several
                  threads, as a game loads its files (only reads)
+  prefetch       Load folders or files of a served drive into its SSD
+                 cache ahead of use (see nasdisk prefetch --help)
 
-All commands but list-disks, ram-target, probe-flush, bench-read and
-read-tree need --config FILE (or -c FILE), the configuration file. Example:
+All commands but list-disks, ram-target, probe-flush, bench-read,
+read-tree and prefetch need --config FILE (or -c FILE), the configuration
+file. Example:
 
   nas_serial = 0123456789abcdef    # the NAS volume's SCSI serial number
   cache_path = C:\\ProgramData\\nasdisk\\cache.bin
@@ -274,6 +280,7 @@ fn main() -> ExitCode {
         Some("bench-read") => bench::bench_read(&args[1..]),
         Some("bench-nas") => bench::bench_nas(&args[1..]),
         Some("read-tree") => readtree::read_tree(&args[1..]),
+        Some("prefetch") => prefetch::prefetch(&args[1..]),
         Some("-V") | Some("--version") => {
             println!("nasdisk {}", env!("CARGO_PKG_VERSION"));
             Ok(())

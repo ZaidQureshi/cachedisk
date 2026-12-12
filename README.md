@@ -111,6 +111,23 @@ nasdisk detach -c games.conf                         # write everything back, re
 `nasdisk serve -c games.conf` serves the disk in a console instead of as a
 service, until Ctrl+C or `nasdisk stop`.
 
+To load a game or a folder into the SSD cache before you use it, so that
+even its first start reads at SSD speed:
+
+```
+nasdisk prefetch "G:\SteamLibrary\steamapps\common\Some Game"
+nasdisk prefetch --status                            # jobs of the drives being served
+```
+
+The drive's service fetches what is not on the SSD yet from the NAS in the
+background, at the NAS's lowest priority (reads of the drive and writes
+waiting for the NAS go first), and keeps it in the cache like data that is
+used often. On Windows the command finds where the files lie on the disk
+(NTFS); elsewhere, and for files Windows keeps compressed, it reads them
+through the file system instead (on Linux and macOS name the drive with
+`-c`). Administrators may use it, and accounts allowed to start the
+drive's service.
+
 ## Code
 
 - `crates/iscsi-target`: a small iSCSI target (RFC 7143) that serves one block
