@@ -43,12 +43,14 @@ use crate::log::{self, Entry, Header, Kind, Ring, LOG_ALIGN, MAX_RECORD_DATA, RE
 use crate::storage::Storage;
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod prefetch;
 mod writeback;
+pub use prefetch::{CacheCount, Prefetched, MAX_PREFETCH};
 #[cfg(test)]
 pub(crate) use writeback::SimAction;
 pub use writeback::Step;
@@ -295,6 +297,10 @@ counters! {
     /// back, and bytes of such copies dropped instead of becoming valid.
     wb_cache_bytes,
     wb_cache_dropped,
+    /// Prefetch: bytes read from the NAS (also in `nas_read_bytes`) and
+    /// written to the SSD (also in `fill_bytes`).
+    prefetch_nas_bytes,
+    prefetch_fill_bytes,
 }
 
 /// The write log's state (all zero for a write-through cache).
@@ -540,6 +546,9 @@ pub struct Engine {
     /// Foreground NAS reads in progress: writeback holds back while there
     /// are some.
     nas_readers: AtomicU64,
+    /// Reads keep what they bring in like prefetched data (see
+    /// [`Engine::set_keep_reads`]).
+    keep_reads: AtomicBool,
     opts: Options,
 }
 
@@ -886,6 +895,7 @@ impl Engine {
             wb_work: Condvar::new(),
             wb_bufs: BufPool::new(4, 64 * MIB as usize),
             nas_readers: AtomicU64::new(0),
+            keep_reads: AtomicBool::new(false),
             opts,
         };
         Ok((engine, report))
@@ -1140,6 +1150,7 @@ impl Engine {
             }
         }
         let idx = &mut st.index;
+        let keep = self.keep_reads.load(Relaxed);
         let mut plan = Vec::with_capacity((last - first + 1) as usize);
         for line in first..=last {
             let (full, _) = dirty_masks(line, &dirty);
@@ -1156,7 +1167,7 @@ impl Engine {
             if need & !valid != 0 {
                 fetch = expand(need & !valid, self.unit_blocks);
                 if slot.is_none() {
-                    slot = idx.allocate(line);
+                    slot = idx.allocate_in(line, keep);
                 }
                 if slot.is_some() {
                     let b = idx.busy_mut(line);
@@ -1175,6 +1186,9 @@ impl Engine {
                 idx.pin(s);
                 if hits != 0 {
                     idx.touch(s, hits);
+                }
+                if keep {
+                    idx.keep(s);
                 }
             }
             plan.push(PlanLine { line, slot, need, hits, fetch, fill, gen });

@@ -2,7 +2,8 @@
 //! second through a temporary file, for `nasdisk status`, `nasdisk stop`
 //! and scripts. One `key = value` per line; numbers also appear raw (keys
 //! ending in `_bytes`, `_unix` for Unix seconds and `_unix_ms` for Unix
-//! milliseconds) beside the text meant for people.
+//! milliseconds) beside the text meant for people, and so do the details of
+//! the prefetch job (`prefetch_*`) beside its `prefetch` line.
 
 use crate::admin::parse_args;
 use crate::config::Config;
@@ -51,7 +52,7 @@ pub fn unix_ms(t: SystemTime) -> u64 {
 /// Whether a status line is one of the raw numbers for scripts.
 fn is_raw(line: &str) -> bool {
     let key = line.split(" = ").next().unwrap_or("").trim();
-    key.ends_with("_bytes") || key.ends_with("_unix") || key.ends_with("_unix_ms")
+    key.ends_with("_bytes") || key.ends_with("_unix") || key.ends_with("_unix_ms") || key.starts_with("prefetch_")
 }
 
 /// `2026-12-11 14:40:12 UTC`.
@@ -117,6 +118,8 @@ pub struct StatusFile {
     detached: Option<SystemTime>,
     error: Option<String>,
     drive: String,
+    /// More `key = value` lines (prefetch).
+    extra: Vec<(String, String)>,
     last_write: Option<Instant>,
     warned: bool,
 }
@@ -134,6 +137,7 @@ impl StatusFile {
             detached: None,
             error: None,
             drive: "-".into(),
+            extra: Vec::new(),
             last_write: None,
             warned: false,
         };
@@ -157,6 +161,12 @@ impl StatusFile {
     /// What the host says about the drive ("logged in, disk 5", "-").
     pub fn set_drive(&mut self, drive: &str) {
         self.drive = drive.to_string();
+    }
+
+    /// More lines for the file (prefetch progress); written with the next
+    /// tick or state.
+    pub fn set_extra(&mut self, lines: Vec<(String, String)>) {
+        self.extra = lines;
     }
 
     /// A stop or detach was refused; written with the next tick or state.
@@ -277,6 +287,9 @@ impl StatusFile {
                 kv("detach_left", &mib(log.used));
                 kv("detach_left_bytes", &log.used.to_string());
             }
+        }
+        for (k, v) in &self.extra {
+            kv(k, v);
         }
         if let Some((t, p)) = last_problem() {
             kv("last_problem", &format!("{}: {p}", fmt_time(t)));
@@ -450,6 +463,7 @@ mod tests {
         assert!(st["detached_unix_ms"].parse::<u64>().unwrap() >= refused);
         assert!(is_raw("detached_unix_ms = 5") && is_raw("log_used_bytes = 0") && is_raw("updated_unix = 1"));
         assert!(!is_raw("detached = x") && !is_raw("drive = logged in, disk 5"));
+        assert!(is_raw("prefetch_state = done") && !is_raw("prefetch = done: Some Game, 1.0 GiB fetched"));
         assert!(st["last_problem"].ends_with("WARN  the NAS did not answer in time"), "{}", st["last_problem"]);
         assert_eq!(st["error"], "cannot attach");
         assert!(!st.contains_key("log"));

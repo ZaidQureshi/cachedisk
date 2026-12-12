@@ -595,6 +595,18 @@ fn serve_disk(
     let uuid: String = engine.image().image_uuid.to_string().chars().filter(|c| *c != '-').collect();
     let serial = format!("NASDISK{}", uuid[..16].to_ascii_uppercase());
     let mut served = Served::start(cfg, engine, chap, &serial)?;
+    // Prefetch and its control channel; the disk is served without them
+    // if they cannot start.
+    let mut control = match crate::control::Control::start(cfg, engine, &serial) {
+        Ok(c) => {
+            info!("control channel: {}", c.describe());
+            Some(c)
+        }
+        Err(e) => {
+            warn!("prefetch is not available: {e}");
+            None
+        }
+    };
 
     let cx = Cx { cfg, engine, serial: &serial };
     status.set_state(State::Serving, Some((&engine.stats(), &engine.link_status())));
@@ -648,6 +660,9 @@ fn serve_disk(
                     shutdown::clear(Reason::Detach);
                     if !detaching {
                         detaching = true;
+                        if let Some(c) = &control {
+                            c.stop_jobs();
+                        }
                         info!(
                             "detaching: the drive is logged out; writing back the {} left in the log, then releasing \
                              the volume",
@@ -673,6 +688,9 @@ fn serve_disk(
         status.set_drive(&drive(host, &served));
         let at = Instant::now();
         let (now, link) = (engine.stats(), engine.link_status());
+        if let Some(c) = &control {
+            status.set_extra(c.tick());
+        }
         status.tick(&now, &link);
         if !interval.is_zero() && at >= next {
             let now_target = served.stats();
@@ -715,6 +733,10 @@ fn serve_disk(
                 next += interval;
             }
         }
+    }
+    if let Some(c) = control.take() {
+        c.stop();
+        status.set_extra(Vec::new());
     }
     let stats = served.close(cfg)?;
     Ok((stats, finished_detach))

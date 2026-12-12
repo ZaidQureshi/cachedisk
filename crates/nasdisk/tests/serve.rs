@@ -824,3 +824,257 @@ fn serve_logs_in_to_the_nas_itself() {
     drop(nas);
     let _ = fs::remove_dir_all(&env_dir);
 }
+
+/// A client of serve's control channel, the Unix socket beside the status
+/// file, speaking its text lines (see the `control` module).
+struct Control {
+    r: std::io::BufReader<std::os::unix::net::UnixStream>,
+    w: std::os::unix::net::UnixStream,
+    hello: String,
+}
+
+impl Control {
+    fn open(env: &Env) -> Result<Control, String> {
+        Control::open_with(env, "nasdisk-control 1")
+    }
+
+    fn open_with(env: &Env, first: &str) -> Result<Control, String> {
+        use std::os::unix::net::UnixStream;
+        let s = UnixStream::connect(env.dir.join("e2e.control")).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let mut c = Control { r: std::io::BufReader::new(s.try_clone().unwrap()), w: s, hello: String::new() };
+        c.hello = c.ask(first);
+        if c.hello.starts_with("ok ") {
+            Ok(c)
+        } else {
+            Err(c.hello)
+        }
+    }
+
+    fn connect(env: &Env) -> Control {
+        Control::open(env).unwrap_or_else(|e| panic!("cannot use the control channel: {e}"))
+    }
+
+    fn send(&mut self, line: &str) {
+        use std::io::Write;
+        self.w.write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+
+    /// The next line; empty when serve closed the connection.
+    fn recv(&mut self) -> String {
+        use std::io::BufRead;
+        let mut l = String::new();
+        self.r.read_line(&mut l).unwrap();
+        l.trim_end().to_string()
+    }
+
+    fn ask(&mut self, line: &str) -> String {
+        self.send(line);
+        self.recv()
+    }
+
+    fn ask_ranges(&mut self, req: &str, ranges: &[(u64, u64)]) -> String {
+        let mut t = format!("{req}\n");
+        for (off, len) in ranges {
+            t += &format!("{off:x} {len:x}\n");
+        }
+        t += "end";
+        self.ask(&t)
+    }
+
+    /// Watches a job until it ends; returns its `done` line.
+    fn watch(&mut self, job: u64) -> String {
+        self.send(&format!("watch job={job}"));
+        loop {
+            let l = self.recv();
+            if l.starts_with("done ") {
+                return l;
+            }
+            assert!(l.starts_with("progress "), "{l}");
+        }
+    }
+}
+
+fn field<'a>(line: &'a str, key: &str) -> &'a str {
+    line.split(' ')
+        .skip(1)
+        .find_map(|f| f.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+        .unwrap_or_else(|| panic!("no {key} in {line:?}"))
+}
+
+fn num(line: &str, key: &str) -> u64 {
+    field(line, key).parse().unwrap_or_else(|_| panic!("{key} is not a number in {line:?}"))
+}
+
+/// The status file once `key` shows `value` (it is rewritten every second).
+fn status_shows(env: &Env, key: &str, value: &str) -> std::collections::BTreeMap<String, String> {
+    let t = Instant::now();
+    loop {
+        let st = status_of(env);
+        if st.get(key).map(String::as_str) == Some(value) {
+            return st;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "the status file never showed {key} = {value}: {st:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn prefetch_brings_nas_data_into_the_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new("prefetch");
+    let c = env.conf.to_str().unwrap();
+    let sock = env.dir.join("e2e.control");
+    // Data the cache has never seen, written to the NAS volume itself (the
+    // virtual disk starts 1 MiB into the file).
+    let mut model = Model::new();
+    Rng(0x0bad_cafe).fill(&mut model.data);
+    fs::OpenOptions::new().write(true).open(&env.nas).unwrap().write_all_at(&model.data, 1 << 20).unwrap();
+
+    let server = env.start();
+    server.wait_for("control channel: ");
+    assert_eq!(fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600, "the socket is not private");
+    let mut ctl = Control::connect(&env);
+    let hello = ctl.hello.clone();
+    assert_eq!(field(&hello, "name"), "e2e");
+    assert_eq!(num(&hello, "size"), DISK as u64);
+    assert_eq!(num(&hello, "used"), 0);
+    assert_eq!(num(&hello, "jobs"), 0);
+    assert!(field(&hello, "serial").starts_with("NASDISK"), "{hello}");
+    assert!(server.log().contains(&format!("(serial {})", field(&hello, "serial"))), "{}", server.log());
+    let line = num(&hello, "line");
+
+    // Count, then fetch two ranges; a range past the end is refused.
+    let ranges = [(0u64, 8u64 << 20), (16 << 20, 4 << 20)];
+    let count = ctl.ask_ranges("count", &ranges);
+    assert_eq!((num(&count, "bytes"), num(&count, "on_ssd")), (12 << 20, 0), "{count}");
+    assert_eq!(num(&count, "new_lines"), (12 << 20) / line, "{count}");
+    let bad = ctl.ask_ranges("prefetch label=bad", &[(DISK as u64 - 4096, 8192)]);
+    assert!(bad.starts_with("error ") && bad.contains("not%20inside%20the%20disk"), "{bad}");
+    let ok = ctl.ask_ranges("prefetch label=e2e%20test parallel=2", &ranges);
+    assert_eq!(num(&ok, "total"), 12 << 20, "{ok}");
+    let job = num(&ok, "job");
+    let done = ctl.watch(job);
+    assert_eq!((field(&done, "state"), num(&done, "fetched"), num(&done, "skipped")), ("done", 12 << 20, 0), "{done}");
+    let count = ctl.ask_ranges("count", &ranges);
+    assert_eq!((num(&count, "on_ssd"), num(&count, "new_lines")), (12 << 20, 0), "{count}");
+
+    // Again: everything is there already.
+    let ok = ctl.ask_ranges("prefetch label=again", &ranges[..1]);
+    let done = ctl.watch(num(&ok, "job"));
+    assert_eq!((field(&done, "state"), num(&done, "fetched"), num(&done, "skipped")), ("done", 0, 8 << 20), "{done}");
+    ctl.send("jobs");
+    let (newest, oldest, end) = (ctl.recv(), ctl.recv(), ctl.recv());
+    assert!(newest.starts_with("job ") && field(&newest, "label") == "again", "{newest}");
+    assert_eq!((num(&oldest, "id"), field(&oldest, "label"), field(&oldest, "state")), (job, "e2e%20test", "done"));
+    assert_eq!(end, "ok jobs=2");
+
+    // The status file, the log and the command line show the jobs.
+    let st = status_shows(&env, "prefetch_label", "again");
+    assert_eq!((st["prefetch_state"].as_str(), st["prefetch_skipped_bytes"].as_str()), ("done", "8388608"), "{st:?}");
+    assert!(st["prefetch"].starts_with("done: again, 0.0 MiB fetched, 8.0 MiB already on the SSD"), "{st:?}");
+    let shown = nasdisk_ok(&["status", "-c", c]);
+    assert!(shown.contains("prefetch = done: again") && !shown.contains("prefetch_"), "{shown}");
+    server.wait_for(&format!("prefetch job {job} queued: e2e test, 12 MiB in 2 ranges"));
+    server.wait_for(&format!("prefetch job {job}: done: e2e test, 12 MiB fetched, 0.0 MiB already on the SSD"));
+    let jobs = nasdisk_ok(&["prefetch", "--status", "-c", c]);
+    assert!(jobs.contains(&format!("e2e: job {job} done: e2e test (12 MiB of 12 MiB)")), "{jobs}");
+    let json = nasdisk_ok(&["prefetch", "--status", "--json", "-c", c]);
+    assert!(json.lines().any(|l| l.contains("\"label\":\"e2e test\"") && l.contains("\"fetched\":12582912")), "{json}");
+    assert_eq!(nasdisk_ok(&["prefetch", "--cancel", "all", "-c", c]).trim(), "cancelled 0 jobs");
+
+    // The protocol's other answers.
+    assert_eq!(ctl.ask("keep on"), "ok");
+    assert_eq!(ctl.ask("keep off"), "ok");
+    assert!(ctl.ask("keep maybe").starts_with("error "));
+    assert!(ctl.ask("format c:").starts_with("error unknown%20command"));
+    assert!(ctl.ask_ranges("count", &[(0, 4096)]).starts_with("ok "));
+    assert!(ctl.ask("count\nzz 10\nend").starts_with("error bad%20range"));
+    assert_eq!(ctl.ask(&format!("cancel job={}", job + 99)), "ok cancelled=0");
+    assert!(ctl.ask(&"x".repeat(300)).is_empty(), "a long line must end the connection");
+    let mut wrong = Control::connect(&env);
+    assert_eq!(wrong.ask("hello"), wrong.hello, "hello repeats the greeting");
+    drop(wrong);
+    let wrong = Control::open_with(&env, "nasdisk-control 2");
+    assert_eq!(wrong.err().as_deref(), Some("error unknown%20protocol"));
+    // At most 8 connections at once.
+    let mut open: Vec<Control> = (0..8).map(|_| Control::connect(&env)).collect();
+    assert_eq!(Control::open(&env).err().as_deref(), Some("error too%20many%20connections"));
+    open.pop();
+    let t = Instant::now();
+    while Control::open(&env).is_err() {
+        assert!(t.elapsed() < Duration::from_secs(5), "a closed connection did not free its place");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(open);
+
+    // The prefetched data reads back right, from the SSD.
+    let mut ini = env.login();
+    let per = (256 << 10) / BLOCK;
+    for &(off, len) in &ranges {
+        let (first, last) = (off as usize / BLOCK, (off + len) as usize / BLOCK);
+        for lba in (first..last).step_by(per) {
+            let got = ini.read(lba as u64, per as u32).unwrap();
+            model.check(lba as u64, &got, "prefetched data");
+        }
+    }
+    ini.logout().unwrap();
+    let log = server.stop();
+    let hits = total_hit_percent(&log);
+    assert!(hits > 99.0, "only {hits}% of the reads of prefetched data came from the SSD:\n{log}");
+    assert!(!log.contains("ERRORS"), "{log}");
+    assert!(!sock.exists(), "the socket was left behind");
+    let st = status_of(&env);
+    assert!(!st.contains_key("prefetch"), "{st:?}");
+
+    // A clean restart keeps what was prefetched; after a kill the cache
+    // starts empty, and the socket the kill left behind is replaced.
+    let server = env.start();
+    server.wait_for("control channel: ");
+    let count = Control::connect(&env).ask_ranges("count", &ranges);
+    assert_eq!(num(&count, "on_ssd"), 12 << 20, "{count}");
+    server.kill();
+    assert!(sock.exists());
+    let server = env.start();
+    server.wait_for("control channel: ");
+    let count = Control::connect(&env).ask_ranges("count", &ranges);
+    assert_eq!(num(&count, "on_ssd"), 0, "{count}");
+    server.stop();
+}
+
+#[test]
+fn prefetch_needs_a_served_drive() {
+    let env = Env::new("prefetch-off");
+    let c = env.conf.to_str().unwrap();
+    let out = nasdisk(&["prefetch", "--status", "-c", c]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("the drive is not being served"), "{err}");
+    let out = nasdisk(&["prefetch", env.dir.to_str().unwrap(), "-c", c]);
+    assert!(!out.status.success());
+}
+
+/// Without a way to find files' blocks on the disk (not done on Linux and
+/// macOS yet), the command reads the files through the file system while
+/// serve keeps what those reads bring in.
+#[test]
+fn prefetch_reads_files_through_where_it_cannot_map_them() {
+    let env = Env::new("prefetch-read");
+    let c = env.conf.to_str().unwrap();
+    let files = env.dir.join("files");
+    fs::create_dir_all(files.join("sub")).unwrap();
+    fs::write(files.join("a.bin"), vec![7u8; 300_000]).unwrap();
+    fs::write(files.join("sub/b.bin"), vec![8u8; 5000]).unwrap();
+    let server = env.start();
+    server.wait_for("control channel: ");
+    let plan = nasdisk_ok(&["prefetch", files.to_str().unwrap(), "-c", c, "--plan", "--json"]);
+    let plan = plan.lines().find(|l| l.contains("\"event\":\"plan\"")).unwrap_or_else(|| panic!("{plan}"));
+    assert!(
+        plan.contains("\"files\":2") && plan.contains("\"read_files\":2") && plan.contains("\"to_fetch\":0"),
+        "{plan}"
+    );
+    let out = nasdisk_ok(&["prefetch", files.to_str().unwrap(), "-c", c]);
+    assert!(out.contains("2 files (0.3 MiB) to read through the file system"), "{out}");
+    assert!(out.contains("done: read 0.3 MiB through the file system"), "{out}");
+    server.stop();
+}
