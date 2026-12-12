@@ -637,7 +637,11 @@ pub fn run(backend: Arc<dyn Backend>, opts: Options) -> Result<(), String> {
         backend: backend.clone(),
         demo: opts.demo,
         added: false,
-        view: TrayView { icon: Icon::Off, tooltip: "nasdisk: looking for drives\u{2026}".into(), drives: Vec::new() },
+        // Windows keeps the first tooltip it sees with the icon (as
+        // InitialTooltip, under HKCU\Control Panel\NotifyIconSettings): the
+        // program's name alone. The first look, a moment later, fills in
+        // the drives.
+        view: TrayView { icon: Icon::Off, tooltip: "nasdisk".into(), drives: Vec::new() },
         drives: Vec::new(),
         settings: Settings::load(),
         busy: BTreeMap::new(),
