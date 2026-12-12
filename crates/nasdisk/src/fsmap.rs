@@ -312,15 +312,17 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
 
     /// Reads mapped ranges straight from the disk and compares them with
-    /// the files. Needs an elevated run (CI runs elevated); skipped
-    /// otherwise.
+    /// the files. Needs an elevated run; skipped otherwise, but not in CI,
+    /// which runs elevated with its temporary folder on NTFS.
     #[test]
     fn mapped_ranges_hold_the_files_data() {
+        let in_ci = std::env::var_os("CI").is_some();
         let dir = std::env::temp_dir().join(format!("nasdisk-fsmap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let v = volume_of(&dir).unwrap();
         if let Some(why) = &v.unmappable {
+            assert!(!in_ci, "{} cannot be mapped in CI: {why}", dir.display());
             eprintln!("skipped: {why}");
             return;
         }
@@ -361,6 +363,7 @@ mod tests {
         for f in ["plain.bin", "sub/frag-a.bin", "sub/frag-b.bin"] {
             OpenOptions::new().write(true).open(dir.join(f)).unwrap().sync_all().unwrap();
         }
+        let compared = std::cell::Cell::new(0u64);
         let check = |name: &str, want: &[u8]| {
             let mut ranges = Vec::new();
             let mapped = v.map(&dir.join(name), &mut ranges).unwrap();
@@ -370,6 +373,7 @@ mod tests {
             let mut d = match OpenOptions::new().read(true).share_mode(7).custom_flags(0x2000_0000).open(disk) {
                 Ok(d) => d,
                 Err(e) => {
+                    assert!(!in_ci, "cannot open {disk} in CI: {e}");
                     eprintln!("not comparing {name}: cannot open {disk}: {e}");
                     return ranges;
                 }
@@ -382,6 +386,7 @@ mod tests {
                 let n = (len as usize).min(want.len().saturating_sub(at));
                 assert!(buf[..n] == want[at..at + n], "{name}: the range at {off} differs at file offset {at}");
                 at += len as usize;
+                compared.set(compared.get() + n as u64);
             }
             ranges
         };
@@ -389,7 +394,11 @@ mod tests {
         assert_eq!(check("link.bin", &plain), p);
         let fa = check("sub/frag-a.bin", &da);
         check("sub/frag-b.bin", &db);
-        eprintln!("plain.bin: {} ranges, frag-a.bin: {} ranges", p.len(), fa.len());
+        eprintln!("plain.bin: {} ranges, frag-a.bin: {} ranges; {} bytes compared", p.len(), fa.len(), compared.get());
+        // plain.bin (twice, through the hard link) and both fragmented files.
+        if in_ci {
+            assert_eq!(compared.get(), 2 * plain.len() as u64 + da.len() as u64 + db.len() as u64);
+        }
         let mut r = Vec::new();
         assert!(v.map(&dir.join("tiny.txt"), &mut r).unwrap() < 4096 * 2);
         // Folders map too (their index, if it is not in the record).

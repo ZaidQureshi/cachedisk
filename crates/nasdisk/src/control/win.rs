@@ -532,28 +532,36 @@ fn listen(inst: Instances, first: Pipe, shared: Arc<Shared>, service: String) {
     }
 }
 
-/// Connects to a drive's channel (a pipe name).
-pub(crate) fn connect(channel: &str) -> Result<Client, String> {
+/// Opens the client end of a pipe, at identification level, waiting a
+/// while for a free instance when all are busy.
+fn open_pipe(channel: &str) -> io::Result<std::fs::File> {
     let mut tries = 0;
-    let f = loop {
+    loop {
         let r = OpenOptions::new()
             .access_mode(CLIENT_ACCESS)
             .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
             .open(channel);
         match r {
-            Ok(f) => break f,
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && tries < 5 => {
                 tries += 1;
                 let w = wide(channel);
                 // SAFETY: valid name.
                 unsafe { WaitNamedPipeW(w.as_ptr(), 2000) };
             }
-            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => {
-                return Err(format!("the drive is not being served (no pipe {channel})"))
-            }
-            Err(e) => return Err(format!("cannot connect to {channel}: {e}")),
+            other => return other,
         }
-    };
+    }
+}
+
+/// Connects to a drive's channel (a pipe name).
+pub(crate) fn connect(channel: &str) -> Result<Client, String> {
+    let f = open_pipe(channel).map_err(|e| {
+        if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) {
+            format!("the drive is not being served (no pipe {channel})")
+        } else {
+            format!("cannot connect to {channel}: {e}")
+        }
+    })?;
     Client::over(Box::new(f))
 }
 
@@ -602,11 +610,7 @@ mod tests {
     /// Sends one line on a new connection and returns everything the serve
     /// wrote before it closed the pipe.
     fn raw(ch: &str, line: &str) -> String {
-        let mut f = OpenOptions::new()
-            .access_mode(CLIENT_ACCESS)
-            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
-            .open(ch)
-            .unwrap();
+        let mut f = open_pipe(ch).unwrap();
         f.write_all(format!("{line}\n").as_bytes()).unwrap();
         let mut out = String::new();
         let _ = f.read_to_string(&mut out);
@@ -628,7 +632,8 @@ mod tests {
         assert!(again.contains("exists already"), "{again}");
         match connect(&ch) {
             Ok(mut client) => {
-                assert!(client.hello.starts_with(&format!("ok name={} ", c.name)), "{}", client.hello);
+                // The greeting names the drive the serve was started for.
+                assert!(client.hello.starts_with("ok name=test serial=NASDISKTEST "), "{}", client.hello);
                 let a = client.ask_ranges("count", &[(0, 1 << 20)]).unwrap();
                 assert!(a.starts_with("ok bytes=1048576 on_ssd=0 "), "{a}");
                 assert_eq!(client.ask("keep on").unwrap(), "ok");
