@@ -22,10 +22,14 @@
 #   4K random reads at queue depth 4, then 32, one job (as on Windows)
 #   1 MiB sequential reads at queue depth 8, one job (as on Windows)
 #   4K random reads, 4 jobs at queue depth 32 each
+#   1 MiB sequential reads, 4 jobs at queue depth 8 each, each job on its
+#   own quarter of SPAN
 #
 # with fio (libaio, direct I/O), RAMP seconds of warm-up and RUNTIME
-# seconds measured. serve restarts (a warm start: the cache stays) before
-# each round's runs on the drive.
+# seconds measured; and last, one read of up to 8 GiB in 1 MiB reads
+# through the page cache, as most programs read (buffered, emptied of the
+# file before and after). serve restarts (a warm start: the cache stays)
+# before each round's runs on the drive.
 #
 # VARIANTS compares settings of the drive in one run, on the same data:
 # "name:setting, setting; name:setting", for example
@@ -35,10 +39,12 @@
 #
 # At the end it trims what it wrote (TRIM_AT_END=no keeps it on the
 # volume), detaches the drive and removes the cache and the file. Results:
-# summary.md (averages, each variant's speed as a share of the file's, p99
-# and the CPU serve used), results.csv (every run), the fio output and
-# serve's logs. Needs root, the nbd module, fio and jq. The last line
-# printed is "speed-linux: done, exit code N".
+# summary.md (averages, each variant's speed as a share of the file's, p99,
+# the CPU serve used, how often CPUs woke from deep idle states, and how
+# many replies serve sent per write and on which connections),
+# results.csv (every run), cpuidle.csv (each run's CPU idle states), the
+# fio output and serve's logs. Needs root, the nbd module, fio and jq. The
+# last line printed is "speed-linux: done, exit code N".
 set -uo pipefail
 
 BIN=$(readlink -f "${1:-target/release/nasdisk}")
@@ -62,17 +68,25 @@ CACHE="$OUT/cache.bin"
 LOCAL="$OUT/local.bin"
 SUMMARY="$OUT/summary.md"
 CSV="$OUT/results.csv"
+IDLE_CSV="$OUT/cpuidle.csv"
+SERVES_CSV="$OUT/serves.csv"
+# CPU idle states this slow to wake from (in us) count as deep.
+DEEP_IDLE_US=20
 LOG="$OUT/log.txt"
 NAS_PORT=${NAS_PORT:-3272}
 NAS_IQN=iqn.2026-12.local.nasdisk:speed-nas
 NAS_SERIAL=NASDISKSPEED001
 
-# id|name|fio options|what to compare (iops or mibs)
+# id|name|fio options|what to compare (iops or mibs). @QUARTER@ is a
+# quarter of SPAN, @BUFFERED@ SPAN up to 8 GiB. The options come after the
+# common ones (direct I/O, libaio, timed), so they can change them.
 TESTS=(
   "4k-qd4|4K random QD4|--rw=randread --bs=4k --iodepth=4 --numjobs=1|iops"
   "4k-qd32|4K random QD32|--rw=randread --bs=4k --iodepth=32 --numjobs=1|iops"
   "1m-seq-qd8|1M sequential QD8|--rw=read --bs=1m --iodepth=8 --numjobs=1|mibs"
   "4k-qd32x4|4K random QD32, 4 jobs|--rw=randread --bs=4k --iodepth=32 --numjobs=4|iops"
+  "1m-seq-qd8x4|1M sequential QD8, 4 jobs|--rw=read --bs=1m --iodepth=8 --numjobs=4 --size=@QUARTER@ --offset_increment=@QUARTER@|mibs"
+  "1m-buffered|1M sequential, buffered|--rw=read --bs=1m --numjobs=1 --ioengine=psync --direct=0 --size=@BUFFERED@ --time_based=0 --ramp_time=0|mibs"
 )
 
 NAS_PID=
@@ -159,6 +173,7 @@ serve_start() {
     DEV=$(sed -n 's/.*serving the disk as \(\/dev\/nbd[0-9]*\).*/\1/p' "$SERVE_LOG" | head -1)
     if [ -n "$DEV" ]; then
       udevadm settle 2> /dev/null || sleep 0.5
+      log_connections
       return 0
     fi
     kill -0 "$SERVE_PID" 2> /dev/null || break
@@ -166,6 +181,15 @@ serve_start() {
   done
   tail -n 20 "$SERVE_LOG" | tee -a "$LOG"
   return 1
+}
+
+# With more than one connection: which CPUs send on which.
+log_connections() {
+  local qs q map=
+  qs=(/sys/block/"${DEV#/dev/}"/mq/*/)
+  [ ${#qs[@]} -gt 1 ] || return 0
+  for q in "${qs[@]}"; do map="$map; $(basename "$q"): CPUs $(cat "$q/cpu_list" 2> /dev/null)"; done
+  log "serve $SERVES: ${#qs[@]} connections${map/;/:}"
 }
 
 # The NBD devices a serve of this test has attached.
@@ -216,6 +240,38 @@ serve_ticks() {
   awk '{ print $14 + $15 }' "/proc/$SERVE_PID/stat" 2> /dev/null || echo 0
 }
 
+# The CPU idle states, summed over all CPUs, one per line: "state,name,exit
+# latency in us,entries,time in us". Nothing where the kernel has no idle
+# driver (as in most virtual machines).
+idle_snapshot() {
+  grep -H . /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state[0-9]*/{name,latency,usage,time} 2> /dev/null |
+    awk '{
+      i = index($0, ":"); path = substr($0, 1, i - 1); v = substr($0, i + 1)
+      n = split(path, p, "/"); s = substr(p[n - 1], 6); f = p[n]
+      if (f == "name") { gsub(/[ ,]/, "_", v); name[s] = v }
+      else if (f == "latency") lat[s] = v
+      else sum[s, f] += v
+    }
+    END { for (s in name) print s "," name[s] "," lat[s] "," sum[s, "usage"] + 0 "," sum[s, "time"] + 0 }' | sort -n
+}
+
+# idle_delta ROUND WHERE TEST SECONDS BEFORE AFTER: adds each idle state's
+# entries per second and share of the CPUs' time to cpuidle.csv.
+idle_delta() {
+  [ -n "$5" ] && [ -n "$6" ] || return 0
+  { echo "$5"; echo "--"; echo "$6"; } | awk -F, -v r="$1" -v w="$2" -v t="$3" -v s="$4" -v cpus="$IDLE_CPUS" '
+    $0 == "--" { after = 1; next }
+    !after { u[$1] = $4; tm[$1] = $5; next }
+    s > 0 && ($1 in u) {
+      printf "%s,%s,%s,%s,%s,%s,%.0f,%.1f\n", r, w, t, $1, $2, $3, ($4 - u[$1]) / s, ($5 - tm[$1]) / (s * 1e6 * cpus) * 100
+    }' >> "$IDLE_CSV"
+}
+
+# drop_cached FILE: empties the page cache of FILE (a file or a device).
+drop_cached() {
+  dd if="$1" iflag=nocache count=0 status=none 2>> "$LOG" || true
+}
+
 # fill WHERE FILE: writes SPAN of random data from the start of FILE and
 # prints the rate in MiB/s.
 fill() {
@@ -230,9 +286,12 @@ fill() {
 
 # run_test ROUND WHERE FILE TEST: one fio run; adds a line to the CSV.
 run_test() {
-  local round=$1 where=$2 file=$3 id name opts json t0 t1 c0 c1 cpu line
+  local round=$1 where=$2 file=$3 id name opts json t0 t1 c0 c1 cpu line i0 i1
   IFS='|' read -r id name opts _ <<< "$4"
+  opts=${opts//@QUARTER@/$((SPAN_BYTES / 4))}
+  opts=${opts//@BUFFERED@/$BUFFERED_BYTES}
   json="$OUT/fio/$round-$where-$id.json"
+  i0=$(idle_snapshot)
   c0=$(serve_ticks)
   t0=$(now)
   # shellcheck disable=SC2086
@@ -245,6 +304,9 @@ run_test() {
   fi
   t1=$(now)
   c1=$(serve_ticks)
+  i1=$(idle_snapshot)
+  idle_delta "$round" "$where" "$id" "$(secs "$t0" "$t1")" "$i0" "$i1"
+  [[ "$opts" == *--direct=0* ]] && drop_cached "$file"
   cpu=0
   if [ "$where" != local ]; then
     cpu=$(awk -v a="$c0" -v b="$c1" -v t="$CLK_TCK" -v s="$(secs "$t0" "$t1")" \
@@ -274,6 +336,7 @@ run_block() {
     FAILED=$((FAILED + 1))
     return
   fi
+  echo "$SERVES,$1,${VNAMES[$2]}" >> "$SERVES_CSV"
   for test in "${TESTS[@]}"; do run_test "$1" "${VNAMES[$2]}" "$DEV" "$test"; done
 }
 
@@ -308,6 +371,8 @@ for tool in fio jq; do
 done
 modprobe nbd 2> /dev/null || true
 SPAN_BYTES=$(numfmt --from=iec "$SPAN")
+BUFFERED_BYTES=$((SPAN_BYTES < 8 << 30 ? SPAN_BYTES : 8 << 30))
+IDLE_CPUS=$(compgen -G '/sys/devices/system/cpu/cpu[0-9]*/cpuidle' | wc -l)
 NAS_SIZE=$(((SPAN_BYTES >> 20) + 64))M
 
 # What it runs on.
@@ -331,6 +396,8 @@ model=$([ -n "$disk" ] && tr -s ' ' < "/sys/block/$disk/device/model" 2> /dev/nu
   fi
 } > "$SUMMARY"
 echo "round,where,test,iops,mib_s,mean_ms,p99_ms,serve_cpu_pct" > "$CSV"
+echo "round,where,test,state,name,exit_latency_us,entries_per_s,residency_pct" > "$IDLE_CSV"
+echo "serve,round,variant" > "$SERVES_CSV"
 log "nasdisk read speed test: $BIN, results in $OUT; variants: ${VNAMES[*]}"
 
 # The NAS (or its stand-in), the configuration, the cache and the volume.
@@ -498,6 +565,31 @@ cols="${VNAMES[*]} local"
         print line " |"
       }' "$CSV"
   done
+  if [ "$(wc -l < "$IDLE_CSV")" -gt 1 ]; then
+    echo
+    echo "Wake-ups per second from CPU idle states that take $DEEP_IDLE_US us or more to wake from (all CPUs together; average of the rounds):"
+    echo
+    printf '| Test |'
+    for c in $cols; do printf ' %s |' "$([ "$c" = local ] && echo "Local file" || echo "$c")"; done
+    echo
+    printf '|---|'
+    for _ in $cols; do printf -- '---|'; done
+    echo
+    for test in "${TESTS[@]}"; do
+      IFS='|' read -r id name _ _ <<< "$test"
+      awk -F, -v id="$id" -v name="$name" -v cols="$cols" -v deep="$DEEP_IDLE_US" '
+        $3 == id { if (!(($1, $2) in seen)) { seen[$1, $2] = 1; n[$2]++ } if ($6 >= deep) e[$2] += $7 }
+        END {
+          k = split(cols, c, " ")
+          line = "| " name
+          for (i = 1; i <= k; i++) {
+            w = c[i]
+            line = line " | " (n[w] ? sprintf("%.0f", e[w] / n[w]) : "-")
+          }
+          print line " |"
+        }' "$IDLE_CSV"
+    done
+  fi
   echo
   echo "Writing $SPAN: to the drive $drive_fill MiB/s, to the file $local_fill MiB/s. NAS read directly: ${nas_speed:-failed}."
   for s in $(seq "$FIRST_TEST_SERVE" "$SERVES"); do cat "$OUT/serve-$s.log"; done 2> /dev/null | awk '
@@ -523,8 +615,47 @@ else
 fi
 grep -h "totals:" "$OUT"/serve-*.log >> "$LOG"
 rm -f "$CACHE" "$LOCAL"
-echo >> "$SUMMARY"
-echo "Failed runs or steps: $FAILED." >> "$SUMMARY"
+# serve logs how many replies it sent in how many writes, and the requests
+# on each connection, when it stops: all have stopped now.
+{
+  echo
+  echo "Replies per write (more means fewer system calls), and each connection's share of the requests:"
+  echo
+  echo "| Variant | Replies per write | Requests on each connection |"
+  echo "|---|---|---|"
+  for v in "${VNAMES[@]}"; do
+    awk -F, -v v="$v" 'NR > 1 && $3 == v { print $1 }' "$SERVES_CSV" | while read -r s; do
+      grep -h "NBD: [0-9]* requests" "$OUT/serve-$s.log" 2> /dev/null
+    done | awk -v v="$v" '
+      {
+        if (match($0, /\([0-9, ]+ on each connection\)/)) {
+          list = substr($0, RSTART + 1, RLENGTH - 2)
+          sub(/ on each connection/, "", list)
+          k = split(list, c, ", ")
+          for (j = 1; j <= k; j++) per[j] += c[j]
+          if (k > nc) nc = k
+        }
+        if (match($0, /[0-9]+ replies in [0-9]+ sends/)) {
+          split(substr($0, RSTART, RLENGTH), a, " ")
+          r += a[1]
+          w += a[4]
+        }
+      }
+      END {
+        if (!w) { print "| " v " | - | - |"; exit }
+        share = "all on one"
+        if (nc > 1) {
+          tot = 0
+          for (j = 1; j <= nc; j++) tot += per[j]
+          share = ""
+          for (j = 1; j <= nc; j++) share = share (j > 1 ? ", " : "") sprintf("%.0f%%", tot ? per[j] / tot * 100 : 0)
+        }
+        printf "| %s | %.2f | %s |\n", v, r / w, share
+      }'
+  done
+  echo
+  echo "Failed runs or steps: $FAILED."
+} >> "$SUMMARY"
 cat "$SUMMARY"
 [ "$FAILED" = 0 ] && done_with 0
 done_with 1

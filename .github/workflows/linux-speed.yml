@@ -32,13 +32,20 @@ jobs:
           ROUNDS: 2
           RUNTIME: 3
           RAMP: 1
-          VARIANTS: 'base:; w2:workers = 2'
+          # The second variant tries the settings that change how serve
+          # runs: two connections, a spinning worker, CPUs kept awake.
+          VARIANTS: 'base:worker_wake = oldest, reply_batching = no, nbd_send_buffer = auto; new:nbd_connections = 2, worker_spin_us = 50, cpu_latency_us = 0'
         run: |
           scripts/speed-linux-docker.sh "$RUNNER_TEMP/speed" | tee "$RUNNER_TEMP/speed.log"
           tail -n 1 "$RUNNER_TEMP/speed.log" | grep -q 'exit code 0$'
           # Every test ran on the file and on both variants, in every round.
-          test "$(tail -n +2 "$RUNNER_TEMP/speed/results.csv" | wc -l)" = 24
+          test "$(tail -n +2 "$RUNNER_TEMP/speed/results.csv" | wc -l)" = 36
           grep -q '^| 4K random QD4 | .* IOPS (.*x) | .* IOPS (.*x) | .* IOPS |$' "$RUNNER_TEMP/speed/summary.md"
+          grep -q '^| 1M sequential, buffered | .* MiB/s (.*x) | .* MiB/s (.*x) | .* MiB/s |$' "$RUNNER_TEMP/speed/summary.md"
+          # Without batching every reply is a write of its own; the other
+          # variant's requests came on two connections.
+          grep -q '^| base | 1.00 | all on one |$' "$RUNNER_TEMP/speed/summary.md"
+          grep -qE '^\| new \| [0-9.]+ \| [0-9]+%, [0-9]+% \|$' "$RUNNER_TEMP/speed/summary.md"
           test ! -e "$RUNNER_TEMP/speed/cache.bin" && test ! -e "$RUNNER_TEMP/speed/local.bin"
       - name: Summary and logs
         if: always()
