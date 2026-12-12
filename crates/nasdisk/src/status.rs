@@ -2,9 +2,11 @@
 //! second through a temporary file, for `nasdisk status`, `nasdisk stop`,
 //! the nasdisk app and scripts. One `key = value` per line; numbers also
 //! appear raw (keys ending in `_bytes`, `_unix` for Unix seconds and
-//! `_unix_ms` for Unix milliseconds) beside the text meant for people. It
-//! holds no secrets, and every user of the computer may read it (on Windows
-//! too, where the folder it is in is for administrators only).
+//! `_unix_ms` for Unix milliseconds) beside the text meant for people, and
+//! so do the details of the prefetch job (`prefetch_*`) beside its
+//! `prefetch` line. It holds no secrets, and every user of the computer may
+//! read it (on Windows too, where the folder it is in is for administrators
+//! only).
 
 use crate::admin::{fmt_size, parse_args};
 use crate::config::{Config, NasSource};
@@ -52,9 +54,11 @@ pub fn unix_ms(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Whether a status line is one of the raw numbers for scripts.
+/// Whether a status line is only for scripts: one of the raw numbers, or a
+/// detail of the prefetch job.
 fn is_raw(line: &str) -> bool {
-    is_raw_key(line.split(" = ").next().unwrap_or("").trim())
+    let key = line.split(" = ").next().unwrap_or("").trim();
+    is_raw_key(key) || key.starts_with("prefetch_")
 }
 
 /// Whether a status key is one of the raw numbers for scripts.
@@ -133,6 +137,8 @@ pub struct StatusFile {
     detached: Option<SystemTime>,
     error: Option<String>,
     drive: String,
+    /// More `key = value` lines (prefetch).
+    extra: Vec<(String, String)>,
     last_write: Option<Instant>,
     warned: bool,
 }
@@ -157,6 +163,7 @@ impl StatusFile {
             detached: None,
             error: None,
             drive: "-".into(),
+            extra: Vec::new(),
             last_write: None,
             warned: false,
         };
@@ -180,6 +187,12 @@ impl StatusFile {
     /// What the host says about the drive ("logged in, disk 5", "-").
     pub fn set_drive(&mut self, drive: &str) {
         self.drive = drive.to_string();
+    }
+
+    /// More lines for the file (prefetch progress); written with the next
+    /// tick or state.
+    pub fn set_extra(&mut self, lines: Vec<(String, String)>) {
+        self.extra = lines;
     }
 
     /// A stop or detach was refused; written with the next tick or state.
@@ -317,6 +330,9 @@ impl StatusFile {
                 kv("detach_left", &mib(log.used));
                 kv("detach_left_bytes", &log.used.to_string());
             }
+        }
+        for (k, v) in &self.extra {
+            kv(k, v);
         }
         if let Some((t, p)) = last_problem() {
             kv("last_problem", &format!("{}: {p}", fmt_time(t)));
@@ -524,6 +540,7 @@ mod tests {
         assert!(st["detached_unix_ms"].parse::<u64>().unwrap() >= refused);
         assert!(is_raw("detached_unix_ms = 5") && is_raw("log_used_bytes = 0") && is_raw("updated_unix = 1"));
         assert!(!is_raw("detached = x") && !is_raw("drive = logged in, disk 5"));
+        assert!(is_raw("prefetch_state = done") && !is_raw("prefetch = done: Some Game, 1.0 GiB fetched"));
         assert!(st["last_problem"].ends_with("WARN  the NAS did not answer in time"), "{}", st["last_problem"]);
         assert_eq!(st["error"], "cannot attach");
         assert!(!st.contains_key("log"));

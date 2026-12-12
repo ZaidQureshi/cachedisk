@@ -163,12 +163,13 @@ fn string(out: &mut String, s: &str) {
 }
 
 /// A status file's keys as an object: the raw numbers (keys ending in
-/// `_bytes`, `_unix` or `_unix_ms`, and `pid`) as numbers, the rest as
-/// text.
+/// `_bytes`, `_unix` or `_unix_ms`, and `pid`, `nas_outages` and the
+/// prefetch job's number and queue) as numbers, the rest as text.
 pub fn status_object(st: &BTreeMap<String, String>) -> Json {
     let mut o = obj();
     for (k, v) in st {
-        let numeric = k == "pid" || k == "nas_outages" || crate::status::is_raw_key(k);
+        let numeric = matches!(k.as_str(), "pid" | "nas_outages" | "prefetch_job" | "prefetch_queued")
+            || crate::status::is_raw_key(k);
         o = match v.parse::<u64>() {
             Ok(n) if numeric => o.add(k, n),
             _ => o.add(k, v.as_str()),
@@ -229,7 +230,9 @@ mod tests {
     fn status_numbers_stay_numbers() {
         let st = crate::status::parse_status(
             "# x\nname = games\npid = 42\nlog_used_bytes = 1024\nupdated_unix = 5\nlog = 1.0 MiB of 4.0 MiB used\n\
-             detached_unix_ms = 7\nnas_outages = 3\nversion = 0.1.0\n",
+             detached_unix_ms = 7\nnas_outages = 3\nversion = 0.1.0\nprefetch = done: 2077, 1.0 GiB fetched\n\
+             prefetch_job = 9\nprefetch_state = done\nprefetch_label = 2077\nprefetch_queued = 0\n\
+             prefetch_fetched_bytes = 1073741824\n",
         );
         let j = status_object(&st).pretty();
         for want in [
@@ -240,6 +243,12 @@ mod tests {
             "\"nas_outages\": 3",
             "\"version\": \"0.1.0\"",
             "\"log\": \"1.0 MiB of 4.0 MiB used\"",
+            "\"prefetch\": \"done: 2077, 1.0 GiB fetched\"",
+            "\"prefetch_job\": 9",
+            "\"prefetch_state\": \"done\"",
+            "\"prefetch_label\": \"2077\"",
+            "\"prefetch_queued\": 0",
+            "\"prefetch_fetched_bytes\": 1073741824",
         ] {
             assert!(j.contains(want), "{want} in {j}");
         }
