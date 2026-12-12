@@ -137,6 +137,10 @@ pub(crate) enum Class {
     /// May be skipped (TRIMs): fails at once when the link is not up, and
     /// its errors do not take the link down.
     Advisory,
+    /// Reads ahead of use (prefetch): like `Advisory`, it fails at once
+    /// when the link is not up, never probes it, and its errors do not take
+    /// it down (the monitor's header checks notice a dead connection).
+    Prefetch,
 }
 
 /// A class and the time by which the request must be answered. One
@@ -457,7 +461,7 @@ impl NasLink {
     pub(crate) fn due(&self, class: Class) -> Due {
         let o = &self.inner.opts;
         let wait = match class {
-            Class::Foreground | Class::Advisory => o.wait,
+            Class::Foreground | Class::Advisory | Class::Prefetch => o.wait,
             Class::Writeback => o.writeback_wait,
         };
         Due { class, deadline: Instant::now() + wait, epoch: None }
@@ -684,7 +688,7 @@ impl Inner {
             match self.run(make(), dev, due.deadline, changes) {
                 Outcome::Done(Ok(r)) => return Ok(r),
                 Outcome::Done(Err(e)) => {
-                    if due.class == Class::Advisory {
+                    if matches!(due.class, Class::Advisory | Class::Prefetch) {
                         return Err(e);
                     }
                     self.go_down(format!("a NAS request failed: {e}"));
@@ -741,7 +745,7 @@ impl Inner {
                 ));
             }
             let now = Instant::now();
-            let may_probe = due.class != Class::Advisory && (self.pool.is_some() || !probed);
+            let may_probe = !matches!(due.class, Class::Advisory | Class::Prefetch) && (self.pool.is_some() || !probed);
             if may_probe && !st.probing && st.abandoned_writes == 0 && now >= st.next_probe {
                 drop(st);
                 self.probe();
@@ -1324,6 +1328,34 @@ mod tests {
         assert_eq!(link.state(), LinkState::Up);
         assert_eq!(device.opens.load(Relaxed), 1, "the same disk serves on");
         link.read(IMAGE_DATA_OFFSET + 4096, &mut b, link.due(Class::Foreground)).unwrap();
+    }
+
+    #[test]
+    fn prefetch_reads_never_wait_for_probe_or_take_down_the_link() {
+        let nas = Nas::new();
+        *lock(&nas.bad) = Some((IMAGE_DATA_OFFSET, IMAGE_DATA_OFFSET + 4096));
+        let (link, device) = link_over(vec![nas.clone()], opts());
+        let mut b = vec![0u8; 4096];
+        // A failed prefetch read leaves the link up and the disk as it was.
+        let e = link.read(IMAGE_DATA_OFFSET, &mut b, link.due(Class::Prefetch)).unwrap_err();
+        assert!(fault_of(&e).is_none() && e.to_string().contains("bad block"), "{e}");
+        nas.fail.store(true, Relaxed);
+        assert!(link.read(IMAGE_DATA_OFFSET + 4096, &mut b, link.due(Class::Prefetch)).is_err());
+        assert_eq!((link.state(), link.status().outages), (LinkState::Up, 0));
+        // Once the link is down, prefetch fails at once and does not probe.
+        assert!(link.read(IMAGE_DATA_OFFSET + 4096, &mut b, link.due(Class::Foreground)).is_err());
+        assert_eq!(link.state(), LinkState::Down);
+        nas.fail.store(false, Relaxed);
+        let (opens, probes) = (device.opens.load(Relaxed), link.inner.probes.load(Relaxed));
+        std::thread::sleep(20 * MS);
+        let t0 = Instant::now();
+        let e = link.read(IMAGE_DATA_OFFSET + 4096, &mut b, link.due(Class::Prefetch)).unwrap_err();
+        assert_eq!(fault_of(&e), Some(Fault::NasWaiting));
+        assert!(t0.elapsed() < 50 * MS);
+        assert_eq!((device.opens.load(Relaxed), link.inner.probes.load(Relaxed)), (opens, probes));
+        // A foreground request brings it back; prefetch reads then work.
+        link.read(IMAGE_DATA_OFFSET + 4096, &mut b, link.due(Class::Foreground)).unwrap();
+        link.read(IMAGE_DATA_OFFSET + 4096, &mut b, link.due(Class::Prefetch)).unwrap();
     }
 
     #[test]

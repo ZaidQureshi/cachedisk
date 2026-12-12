@@ -412,6 +412,7 @@ impl Served {
                 tc.send_buffer = cfg.tcp_send_buffer;
                 tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
                 tc.send_chunk = cfg.tcp_send_chunk;
+                tc.prefs.max_connections = cfg.iscsi_connections;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;
                 info!(
@@ -582,6 +583,15 @@ impl Served {
     }
 }
 
+/// The serial number the drive's disk is served with, from its volume's
+/// UUID (as text, with or without dashes): what Windows shows as the disk's
+/// serial, and what prefetch matches a path's disk with.
+pub(crate) fn disk_serial(volume: &str) -> Option<String> {
+    let hex: String = volume.chars().filter(|c| *c != '-').collect();
+    (hex.len() >= 16 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| format!("NASDISK{}", hex[..16].to_ascii_uppercase()))
+}
+
 /// Serves the disk until a stop is requested or serving ends by itself;
 /// returns the frontend's final counters, and whether the serve ended in a
 /// finished detach.
@@ -592,9 +602,20 @@ fn serve_disk(
     host: &mut dyn Host,
     status: &mut StatusFile,
 ) -> Result<(TargetStats, bool), String> {
-    let uuid: String = engine.image().image_uuid.to_string().chars().filter(|c| *c != '-').collect();
-    let serial = format!("NASDISK{}", uuid[..16].to_ascii_uppercase());
+    let serial = disk_serial(&engine.image().image_uuid.to_string()).expect("a UUID has 32 hex digits");
     let mut served = Served::start(cfg, engine, chap, &serial)?;
+    // Prefetch and its control channel; the disk is served without them
+    // if they cannot start.
+    let mut control = match crate::control::Control::start(cfg, engine, &serial) {
+        Ok(c) => {
+            info!("control channel: {}", c.describe());
+            Some(c)
+        }
+        Err(e) => {
+            warn!("prefetch is not available: {e}");
+            None
+        }
+    };
 
     let cx = Cx { cfg, engine, serial: &serial };
     status.set_state(State::Serving, Some((&engine.stats(), &engine.link_status())));
@@ -648,6 +669,9 @@ fn serve_disk(
                     shutdown::clear(Reason::Detach);
                     if !detaching {
                         detaching = true;
+                        if let Some(c) = &control {
+                            c.stop_jobs();
+                        }
                         info!(
                             "detaching: the drive is logged out; writing back the {} left in the log, then releasing \
                              the volume",
@@ -673,6 +697,9 @@ fn serve_disk(
         status.set_drive(&drive(host, &served));
         let at = Instant::now();
         let (now, link) = (engine.stats(), engine.link_status());
+        if let Some(c) = &control {
+            status.set_extra(c.tick());
+        }
         status.tick(&now, &link);
         if !interval.is_zero() && at >= next {
             let now_target = served.stats();
@@ -715,6 +742,10 @@ fn serve_disk(
                 next += interval;
             }
         }
+    }
+    if let Some(c) = control.take() {
+        c.stop();
+        status.set_extra(Vec::new());
     }
     let stats = served.close(cfg)?;
     Ok((stats, finished_detach))

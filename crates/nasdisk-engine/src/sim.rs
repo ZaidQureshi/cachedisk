@@ -419,6 +419,7 @@ struct Counts {
     nas_image_skips: u32,
     clean_restarts: u32,
     reads: u32,
+    prefetches: u32,
     writes: u32,
     overlap_verifies: u64,
     batches: u64,
@@ -663,6 +664,20 @@ impl Sim {
             }
             Err(_) if self.power.is_cut() || nas_down => {}
             Err(e) => unexpected("a read", e),
+        }
+    }
+
+    /// Fetches a range ahead of use. A prefetch never waits for or probes
+    /// the NAS and its errors leave the link as it was, so it may fail
+    /// whenever the NAS is or was away; what matters is that it never
+    /// leaves data in the cache that a read must not see.
+    fn prefetch(&mut self) {
+        let (first, n) = self.random_range();
+        match self.e().prefetch(first * SECTOR, n * SECTOR) {
+            Ok(_) => self.counts.prefetches += 1,
+            Err(_) if self.power.is_cut() => {}
+            Err(e) if e.kind() != io::ErrorKind::InvalidInput => {}
+            Err(e) => unexpected("a prefetch", e),
         }
     }
 
@@ -1008,7 +1023,8 @@ impl Sim {
         self.step_no += 1;
         match self.rng.below(1000) {
             0..=299 => self.write(),
-            300..=549 => self.read(false),
+            300..=519 => self.read(false),
+            520..=549 => self.prefetch(),
             550..=619 => self.flush(),
             620..=889 => self.writeback(),
             890..=919 => self.check_nas_image(),
@@ -1113,6 +1129,7 @@ fn run_seeds(seeds: std::ops::Range<u64>, steps: u32) {
         total.nas_image_skips += c.nas_image_skips;
         total.clean_restarts += c.clean_restarts;
         total.reads += c.reads;
+        total.prefetches += c.prefetches;
         total.writes += c.writes;
         total.overlap_verifies += c.overlap_verifies;
         total.batches += c.batches;

@@ -73,10 +73,10 @@ pub enum NasSource {
 
 /// The loopback connection's send buffer on Windows unless the
 /// configuration says otherwise (`tcp_send_buffer`).
-const DEFAULT_SEND_BUFFER: usize = 8 << 20;
+pub(crate) const DEFAULT_SEND_BUFFER: usize = 8 << 20;
 /// How long the writer waits to send responses together on Windows unless
 /// the configuration says otherwise (`tcp_coalesce_us`).
-const DEFAULT_COALESCE_US: u32 = 100;
+pub(crate) const DEFAULT_COALESCE_US: u32 = 100;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -167,6 +167,10 @@ pub struct Config {
     /// /dev/cpu_dma_latency).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub cpu_latency_us: CpuWake,
+    /// Connections per iSCSI session (MC/S): how many the target allows,
+    /// and on Windows how many the service opens for the drive. 1, the
+    /// default, keeps the one connection Windows makes.
+    pub iscsi_connections: u32,
 }
 
 /// How soon the CPUs are asked to wake from idle while the drive is busy.
@@ -245,6 +249,7 @@ impl Config {
         // the test machine: without them 4 KiB reads at queue depth 4 were
         // 2.6 times as fast, 1 MiB reads 1.9 times.
         let mut cpu_latency_us = CpuWake::Auto;
+        let mut iscsi_connections = 1u32;
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -393,6 +398,12 @@ impl Config {
                         Some(b as usize)
                     }
                 }
+                "iscsi_connections" => {
+                    iscsi_connections = number(k, v).map_err(at)?;
+                    if !(1..=8).contains(&iscsi_connections) {
+                        return Err(at("iscsi_connections must be 1 to 8".into()));
+                    }
+                }
                 _ => return Err(at(format!("unknown setting {k:?}"))),
             }
         }
@@ -482,6 +493,7 @@ impl Config {
             nbd_send_buffer,
             nbd_connections,
             cpu_latency_us,
+            iscsi_connections,
         })
     }
 }
@@ -625,6 +637,11 @@ mod tests {
         assert!(parse(&format!("{base}tcp_send_buffer = 0")).unwrap_err().contains("64K"));
         assert!(parse(&format!("{base}tcp_send_buffer = 1G")).is_err());
         assert!(parse(&format!("{base}tcp_coalesce_us = 10001")).unwrap_err().contains("10000"));
+        assert_eq!(c.iscsi_connections, 1);
+        assert_eq!(parse(&format!("{base}iscsi_connections = 4")).unwrap().iscsi_connections, 4);
+        for bad in ["0", "9", "two"] {
+            assert!(parse(&format!("{base}iscsi_connections = {bad}")).is_err(), "{bad}");
+        }
         // The switches of the speed tests that did not help are gone.
         assert!(parse(&format!("{base}tcp_quick_ack = yes")).is_err());
         assert!(parse(&format!("{base}priority = high")).is_err());

@@ -27,6 +27,9 @@
 #      verifies (read from the NAS), and again from the SSD cache
 #   H  speeds: the NAS read directly (bench-nas), reads through serve from
 #      the NAS and from the SSD cache, a burst of direct writes
+#   P  prefetch into an empty cache: nasdisk prefetch finds the files'
+#      blocks on the drive with FIEMAP and serve fetches them; read back
+#      after a restart, every file verifies and comes from the SSD cache
 #
 # Every check reads the files back with VERIFY_THREADS readers at once,
 # on a fresh mount, so nothing comes from the page cache; the script never
@@ -480,12 +483,61 @@ remount
 verify_timed "D verify warm" "and again, from the SSD cache" "${dirs[@]}"
 warm=$RATE
 result PASS "H speeds" "reading and hashing every file, $VERIFY_THREADS at once: from the NAS $cold, from the SSD cache $warm (and $warm_restart after a restart); a $BURST_MIB MiB burst of direct writes $burst"
+
+# P: prefetch into an empty cache, then read back after a restart, so that
+# what the last serve counts is the read-back alone.
+jnum() { echo "$1" | grep -o "\"$2\":[0-9]*" | head -1 | cut -d: -f2; }
+stop_released() {
+  timeout -k 5 300 umount "$MNT"
+  udevadm settle 2> /dev/null
+  "$BIN" stop -c "$CONF" >> "$LOG" 2>&1 && wait_gone "$SERVE_PID" 30 && wait_released 10
+}
+if stop_released && "$BIN" cache-discard -c "$CONF" --yes >> "$LOG" 2>&1 && serve_start &&
+  timeout -k 5 60 mount "$DEV" "$MNT"; then
+  result PASS "P cold start" "$(serve_log | grep -o 'cold start.*' | head -1)"
+else
+  result FAIL "P cold start" "$(serve_log | tail -n 1)"
+fi
+plan=$("$BIN" prefetch -c "$CONF" --plan --json "$MNT/a" 2>> "$LOG" | grep '"event":"plan"')
+echo "$plan" >> "$LOG"
+on_disk=$(jnum "$plan" on_disk)
+if [ "$(jnum "$plan" bytes)" = "$DATA_BYTES" ] && [ "$(jnum "$plan" read_files)" = 0 ] &&
+  [ "${on_disk:-0}" -ge "$DATA_BYTES" ]; then
+  result PASS "P plan" "$((on_disk >> 20)) MiB of disk ranges for $((DATA_BYTES >> 20)) MiB of files, none read through"
+else
+  result FAIL "P plan" "$plan"
+fi
+t0=$(now)
+out=$(timeout -k 5 1800 "$BIN" prefetch -c "$CONF" --json "$MNT/a" 2>> "$LOG")
+done_line=$(echo "$out" | grep '"event":"done"')
+echo "$done_line" >> "$LOG"
+fetched=$(jnum "$done_line" fetched)
+skipped=$(jnum "$done_line" skipped)
+if echo "$done_line" | grep -q '"state":"done"' &&
+  [ $((${fetched:-0} + ${skipped:-0})) -ge "$DATA_BYTES" ] && [ "$(jnum "$done_line" missed)" = 0 ]; then
+  result PASS "P prefetch" "$((fetched >> 20)) MiB fetched from the NAS in $(secs "$t0" "$(now)") s"
+else
+  result FAIL "P prefetch" "$(echo "$out" | tail -n 2 | tr '\n' ' ')"
+fi
+if stop_released && serve_start && timeout -k 5 60 mount "$DEV" "$MNT"; then
+  verify_timed "P verify" "every file reads back intact after the prefetch" a
+else
+  result FAIL "P verify" "serve did not start again"
+fi
+
 timeout -k 5 300 umount "$MNT"
 udevadm settle 2> /dev/null
 if out=$("$BIN" stop -c "$CONF" 2>&1) && wait_gone "$SERVE_PID" 30; then
   result PASS "end" "stopped: $out"
 else
   result FAIL "end" "$out"
+fi
+# The read-back's share from the SSD, from the last serve's totals.
+hit=$(grep -h "totals:" "$OUT/serve-$SERVES.log" | grep -o "[0-9.]*% from the SSD" | head -1 | cut -d% -f1)
+if [ -n "$hit" ] && awk -v h="$hit" 'BEGIN { exit !(h >= 99.0) }'; then
+  result PASS "P from the SSD" "$hit% of the read-back came from the SSD cache"
+else
+  result FAIL "P from the SSD" "${hit:-no}% of the read-back came from the SSD cache"
 fi
 grep -h "totals:" "$OUT"/serve-*.log >> "$LOG"
 errs=$(io_errors_since "$MARK0")
