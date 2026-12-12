@@ -406,6 +406,7 @@ impl Served {
                 let mut tc = TargetConfig::new(cfg.iqn.clone(), serial.to_string());
                 tc.alias = Some(format!("nasdisk {}", cfg.name));
                 tc.workers = cfg.workers;
+                tc.queue = cfg.queue;
                 tc.chap = chap;
                 tc.allowed_peer_pids = cfg.allowed_pids.clone();
                 tc.allowed_peer_services = cfg.allowed_services.clone();
@@ -433,7 +434,7 @@ impl Served {
             }
             #[cfg(target_os = "linux")]
             Frontend::Nbd => {
-                let nbd = crate::nbd::Nbd::attach(engine.clone(), &cfg.name, cfg.workers)?;
+                let nbd = crate::nbd::Nbd::attach(engine.clone(), cfg)?;
                 info!("serving the disk as {} (backend {})", nbd.device(), nbd.backend());
                 Ok(Served::Nbd(nbd))
             }

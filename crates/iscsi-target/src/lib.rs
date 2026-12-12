@@ -53,6 +53,9 @@ pub struct TargetConfig {
     /// for the device, as writes wait for room in a full write log. With 0
     /// they all run on the thread that reads the connection.
     pub workers: usize,
+    /// How the worker threads take commands: which sleeping worker a new
+    /// command wakes, and whether one spins for the next before it sleeps.
+    pub queue: work_queue::Options,
     /// When set, normal sessions must authenticate with one-way CHAP.
     /// Discovery sessions may still log in without it.
     pub chap: Option<chap::ChapCredentials>,
@@ -92,6 +95,7 @@ impl TargetConfig {
             prefs: params::Prefs::default(),
             cmd_window: 128,
             workers: 8,
+            queue: work_queue::Options::default(),
             chap: None,
             allowed_peer_pids: None,
             allowed_peer_services: Vec::new(),
@@ -166,8 +170,9 @@ impl Target {
             revision: config.revision.clone(),
             serial: config.serial.clone(),
         };
-        let workers = (config.workers > 0).then(|| exec::Pool::new(config.workers, "iscsi-exec"));
-        let readers = (config.workers > 0).then(|| exec::Pool::new(config.workers, "iscsi-read"));
+        let pool = |name| exec::Pool::new(config.workers, name, config.queue);
+        let workers = (config.workers > 0).then(|| pool("iscsi-exec"));
+        let readers = (config.workers > 0).then(|| pool("iscsi-read"));
         Arc::new(Target {
             lun: scsi::LogicalUnit::new(device, &id),
             config,

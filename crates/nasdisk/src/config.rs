@@ -19,6 +19,7 @@ use crate::parse_size;
 use nasdisk_engine::IoMode;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// How nasdisk logs in to the NAS: on Windows the login the service makes
 /// when Windows has no session to it; elsewhere the login of nasdisk's own
@@ -150,7 +151,33 @@ pub struct Config {
     /// the time when a send carried megabytes, which made 1 MiB reads 3
     /// times slower.
     pub tcp_send_chunk: usize,
+    /// How the worker threads take requests: which sleeping worker a new
+    /// request wakes (`worker_wake`), and how long one that has just
+    /// finished a request looks for the next before it sleeps
+    /// (`worker_spin_us`).
+    pub queue: work_queue::Options,
+    /// Replies that wait for the same connection go out together (NBD and
+    /// NFS).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub reply_batching: bool,
+    /// Our end's send buffer on each NBD connection; `None`: the system's
+    /// (208 KiB on most), which a 1 MiB reply crosses in about 7 rounds.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub nbd_send_buffer: Option<usize>,
+    /// Connections between the kernel and serve (NBD). More than one help
+    /// only programs that read with several threads at once; the request
+    /// timer then has to outlast the longest wait for the NAS.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub nbd_connections: usize,
+    /// While requests are in flight, the CPUs are asked to wake within this
+    /// many microseconds (Linux PM QoS, /dev/cpu_dma_latency); `None`: no
+    /// such request.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub cpu_latency_us: Option<u32>,
 }
+
+/// The NBD connections' send buffer unless set.
+pub const DEFAULT_NBD_SEND_BUFFER: usize = 4 << 20;
 
 fn yes_no(key: &str, v: &str) -> Result<bool, String> {
     match v.to_ascii_lowercase().as_str() {
@@ -205,6 +232,11 @@ impl Config {
         let mut tcp_send_buffer = cfg!(windows).then_some(DEFAULT_SEND_BUFFER);
         let mut tcp_coalesce_us = if cfg!(windows) { DEFAULT_COALESCE_US } else { 0 };
         let mut tcp_send_chunk = 256usize << 10;
+        let mut queue = work_queue::Options::default();
+        let mut reply_batching = true;
+        let mut nbd_send_buffer = Some(DEFAULT_NBD_SEND_BUFFER);
+        let mut nbd_connections = 1usize;
+        let mut cpu_latency_us = None;
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -310,6 +342,52 @@ impl Config {
                     }
                     tcp_send_chunk = b as usize;
                 }
+                "worker_wake" => {
+                    queue.wake = match v.to_ascii_lowercase().as_str() {
+                        "recent" => work_queue::Wake::Recent,
+                        "oldest" => work_queue::Wake::Oldest,
+                        _ => return Err(at("worker_wake must be recent or oldest".into())),
+                    }
+                }
+                "worker_spin_us" => {
+                    let us: u64 = number(k, v).map_err(at)?;
+                    if us > work_queue::MAX_SPIN.as_micros() as u64 {
+                        return Err(at(format!(
+                            "worker_spin_us must be 0 (off) to {} microseconds",
+                            work_queue::MAX_SPIN.as_micros()
+                        )));
+                    }
+                    queue.spin = Duration::from_micros(us);
+                }
+                "reply_batching" => reply_batching = yes_no(k, v).map_err(at)?,
+                "nbd_send_buffer" => {
+                    nbd_send_buffer = if v.eq_ignore_ascii_case("auto") {
+                        None
+                    } else {
+                        let b = parse_size(v).map_err(at)?;
+                        if !(64 << 10..=64 << 20).contains(&b) {
+                            return Err(at("nbd_send_buffer must be auto, or 64K to 64M".into()));
+                        }
+                        Some(b as usize)
+                    }
+                }
+                "nbd_connections" => {
+                    nbd_connections = number(k, v).map_err(at)?;
+                    if !(1..=16).contains(&nbd_connections) {
+                        return Err(at("nbd_connections must be 1 to 16".into()));
+                    }
+                }
+                "cpu_latency_us" => {
+                    cpu_latency_us = if v.eq_ignore_ascii_case("off") {
+                        None
+                    } else {
+                        let us: u32 = number(k, v).map_err(at)?;
+                        if us > 10_000 {
+                            return Err(at("cpu_latency_us must be off, or 0 to 10000 microseconds".into()));
+                        }
+                        Some(us)
+                    }
+                }
                 "tcp_send_buffer" => {
                     tcp_send_buffer = if v.eq_ignore_ascii_case("auto") {
                         None
@@ -402,6 +480,11 @@ impl Config {
             tcp_send_buffer,
             tcp_coalesce_us,
             tcp_send_chunk,
+            queue,
+            reply_batching,
+            nbd_send_buffer,
+            nbd_connections,
+            cpu_latency_us,
         })
     }
 }
@@ -548,6 +631,31 @@ mod tests {
         // The switches of the speed tests that did not help are gone.
         assert!(parse(&format!("{base}tcp_quick_ack = yes")).is_err());
         assert!(parse(&format!("{base}priority = high")).is_err());
+    }
+
+    #[test]
+    fn worker_and_reply_settings() {
+        let base = "nas_serial = a\ncache_path = x\n";
+        let c = parse(base).unwrap();
+        assert_eq!(c.queue, work_queue::Options { wake: work_queue::Wake::Recent, spin: Duration::ZERO });
+        assert!(c.reply_batching);
+        assert_eq!((c.nbd_send_buffer, c.nbd_connections, c.cpu_latency_us), (Some(4 << 20), 1, None));
+        let c = parse(&format!(
+            "{base}worker_wake = Oldest\nworker_spin_us = 200\nreply_batching = no\nnbd_send_buffer = auto\n\
+             nbd_connections = 4\ncpu_latency_us = 0"
+        ))
+        .unwrap();
+        assert_eq!(c.queue, work_queue::Options { wake: work_queue::Wake::Oldest, spin: Duration::from_micros(200) });
+        assert!(!c.reply_batching);
+        assert_eq!((c.nbd_send_buffer, c.nbd_connections, c.cpu_latency_us), (None, 4, Some(0)));
+        let c = parse(&format!("{base}nbd_send_buffer = 16M\ncpu_latency_us = off")).unwrap();
+        assert_eq!((c.nbd_send_buffer, c.cpu_latency_us), (Some(16 << 20), None));
+        assert!(parse(&format!("{base}worker_wake = lifo")).unwrap_err().contains("recent or oldest"));
+        assert!(parse(&format!("{base}worker_spin_us = 1001")).unwrap_err().contains("1000"));
+        assert!(parse(&format!("{base}nbd_connections = 0")).unwrap_err().contains("1 to 16"));
+        assert!(parse(&format!("{base}nbd_connections = 17")).is_err());
+        assert!(parse(&format!("{base}nbd_send_buffer = 1K")).unwrap_err().contains("64K"));
+        assert!(parse(&format!("{base}cpu_latency_us = 20000")).unwrap_err().contains("10000"));
     }
 
     #[test]

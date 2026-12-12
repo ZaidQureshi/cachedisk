@@ -25,12 +25,12 @@
 //! not send again the writes it had not committed yet.
 
 use super::xdr::{pad, Dec, Enc, Short};
-use iscsi_target::pdu::write_all_vectored;
-use iscsi_target::{debug, warn, TargetStats};
+use crate::outbox::{self, Outbox, Reply};
+use iscsi_target::{debug, info, warn, TargetStats};
 use nasdisk_engine::align::{AlignedBuf, BufPool};
 use nasdisk_engine::{fault_of, Engine, Fault};
-use std::collections::{BTreeSet, VecDeque};
-use std::io::{self, BufReader, IoSlice, Read};
+use std::collections::BTreeSet;
+use std::io::{self, BufReader, Read};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
+use work_queue::WorkQueue;
 
 pub(crate) const NFS_PROG: u32 = 100_003;
 pub(crate) const MOUNT_PROG: u32 = 100_005;
@@ -185,59 +186,76 @@ struct Call {
     received: Instant,
 }
 
-/// A queue of calls for one group of workers.
-struct Queue {
-    q: Mutex<(VecDeque<Call>, bool)>,
-    cv: Condvar,
-}
-
-impl Queue {
-    fn new() -> Queue {
-        Queue { q: Mutex::new((VecDeque::new(), false)), cv: Condvar::new() }
-    }
-
-    fn push(&self, c: Call) {
-        lock(&self.q).0.push_back(c);
-        self.cv.notify_one();
-    }
-
-    /// The next call, or `None` once closed and empty.
-    fn pop(&self) -> Option<Call> {
-        let mut g = lock(&self.q);
-        loop {
-            if let Some(c) = g.0.pop_front() {
-                return Some(c);
-            }
-            if g.1 {
-                return None;
-            }
-            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-    }
-
-    fn close(&self) {
-        let mut g = lock(&self.q);
-        g.1 = true;
-        // Calls not taken yet are not answered: the client sends them
-        // again on its next connection.
-        g.0.clear();
-        drop(g);
-        self.cv.notify_all();
-    }
-}
-
 /// One client connection.
 struct Conn {
     sock: UnixStream,
-    /// Serializes replies.
-    writer: Mutex<()>,
+    out: Outbox,
+    pools: Arc<Pools>,
 }
 
-impl Conn {
-    fn send(&self, parts: &mut [IoSlice<'_>]) -> io::Result<()> {
-        let _g = lock(&self.writer);
-        let mut w = &self.sock;
-        write_all_vectored(&mut w, parts)
+impl Drop for Conn {
+    fn drop(&mut self) {
+        let (replies, sends) = self.out.counts();
+        self.pools.replies.fetch_add(replies, Relaxed);
+        self.pools.sends.fetch_add(sends, Relaxed);
+    }
+}
+
+/// How the server runs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tuning {
+    /// Threads for reads, and as many for writes and commits.
+    pub workers: usize,
+    pub queue: work_queue::Options,
+    /// Replies that wait for the same connection go out together.
+    pub batching: bool,
+}
+
+impl Default for Tuning {
+    fn default() -> Tuning {
+        Tuning { workers: 2, queue: work_queue::Options::default(), batching: true }
+    }
+}
+
+/// The buffers of records and replies, and what the connections' senders
+/// report back.
+struct Pools {
+    small: BufPool,
+    large: BufPool,
+    /// Data requests taken and not yet answered.
+    in_flight: AtomicUsize,
+    /// Replies sent on the connections that have ended, and the send
+    /// rounds they took.
+    replies: AtomicU64,
+    sends: AtomicU64,
+}
+
+impl Pools {
+    fn take(&self, len: usize) -> AlignedBuf {
+        if len <= SMALL_RECORD {
+            self.small.take(len)
+        } else {
+            self.large.take(len)
+        }
+    }
+
+    fn put(&self, b: AlignedBuf) {
+        if b.capacity() == 0 {
+        } else if b.capacity() <= SMALL_RECORD {
+            self.small.put(b);
+        } else {
+            self.large.put(b);
+        }
+    }
+}
+
+impl outbox::Done for Pools {
+    fn replied(&self, n: usize) {
+        self.in_flight.fetch_sub(n, Relaxed);
+    }
+
+    fn recycle(&self, buf: AlignedBuf) {
+        self.put(buf);
     }
 }
 
@@ -257,17 +275,15 @@ struct Shared {
     engine: Arc<Engine>,
     size: u64,
     id: Identity,
-    reads: Queue,
-    others: Queue,
-    /// Data requests taken and not yet answered.
-    in_flight: AtomicUsize,
+    reads: WorkQueue<Call>,
+    others: WorkQueue<Call>,
     /// Bytes of write records waiting for a worker, and its condition.
     queued: Mutex<usize>,
     queued_cv: Condvar,
     stopping: AtomicBool,
     conns: Mutex<Vec<Arc<Conn>>>,
-    small: BufPool,
-    large: BufPool,
+    pools: Arc<Pools>,
+    batching: bool,
     /// A write that does not cover whole sectors reads, merges and writes
     /// them, with every other write kept out meanwhile.
     order: RwLock<()>,
@@ -286,23 +302,29 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    /// Serves the engine's disk with `workers` threads for reads and as many
-    /// for writes and commits. Connections come from [`Server::listen`] or
-    /// [`Server::connection`].
-    pub(crate) fn start(engine: Arc<Engine>, id: Identity, workers: usize) -> io::Result<Server> {
+    /// Serves the engine's disk with `tuning.workers` threads for reads and
+    /// as many for writes and commits. Connections come from
+    /// [`Server::listen`] or [`Server::connection`].
+    pub(crate) fn start(engine: Arc<Engine>, id: Identity, tuning: Tuning) -> io::Result<Server> {
+        let workers = tuning.workers;
         let shared = Arc::new(Shared {
             size: engine.virtual_size(),
             engine,
             id,
-            reads: Queue::new(),
-            others: Queue::new(),
-            in_flight: AtomicUsize::new(0),
+            reads: WorkQueue::new(tuning.queue),
+            others: WorkQueue::new(tuning.queue),
             queued: Mutex::new(0),
             queued_cv: Condvar::new(),
             stopping: AtomicBool::new(false),
             conns: Mutex::new(Vec::new()),
-            small: BufPool::new(256, SMALL_RECORD),
-            large: BufPool::new(64, MAX_RECORD),
+            pools: Arc::new(Pools {
+                small: BufPool::new(256, SMALL_RECORD),
+                large: BufPool::new(64, MAX_RECORD),
+                in_flight: AtomicUsize::new(0),
+                replies: AtomicU64::new(0),
+                sends: AtomicU64::new(0),
+            }),
+            batching: tuning.batching,
             order: RwLock::new(()),
             refused: Mutex::new(BTreeSet::new()),
             n: Counters::default(),
@@ -366,7 +388,7 @@ impl Server {
     /// Data requests taken and not yet answered.
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
-        self.shared.in_flight.load(Relaxed)
+        self.shared.pools.in_flight.load(Relaxed)
     }
 
     /// Requests that failed, and requests answered "try later" because the
@@ -384,7 +406,14 @@ impl Server {
     /// Requests not answered yet stay unanswered; a client that is still
     /// mounted sends them again to the next server. Dropping the server
     /// does the same.
-    pub(crate) fn stop(self) {}
+    pub(crate) fn stop(mut self) {
+        self.shut();
+        let p = &self.shared.pools;
+        let (replies, sends) = (p.replies.load(Relaxed), p.sends.load(Relaxed));
+        if replies > 0 {
+            info!("NFS: {replies} replies in {sends} sends");
+        }
+    }
 
     fn shut(&mut self) {
         let sh = &self.shared;
@@ -397,8 +426,10 @@ impl Server {
         for c in lock(&sh.conns).drain(..) {
             let _ = c.sock.shutdown(Shutdown::Both);
         }
-        sh.reads.close();
-        sh.others.close();
+        // Calls not taken yet are not answered: the client sends them again
+        // on its next connection.
+        drop(sh.reads.close_and_take());
+        drop(sh.others.close_and_take());
         sh.queued_cv.notify_all();
         let readers: Vec<_> = lock(&self.readers).drain(..).collect();
         for t in readers.into_iter().chain(self.workers.drain(..)) {
@@ -436,7 +467,8 @@ fn big_buffers(s: &UnixStream) {
 
 fn start_reader(sh: &Arc<Shared>, s: UnixStream) -> io::Result<JoinHandle<()>> {
     big_buffers(&s);
-    let conn = Arc::new(Conn { sock: s.try_clone()?, writer: Mutex::new(()) });
+    let out = Outbox::new(s.try_clone()?, sh.batching, sh.pools.clone());
+    let conn = Arc::new(Conn { sock: s.try_clone()?, out, pools: sh.pools.clone() });
     sh.n.connections.fetch_add(1, Relaxed);
     lock(&sh.conns).push(conn.clone());
     if sh.stopping.load(Relaxed) {
@@ -483,7 +515,7 @@ fn read_record(rd: &mut impl Read, sh: &Shared) -> io::Result<AlignedBuf> {
         }
         match &mut out {
             None => {
-                let mut b = if len <= SMALL_RECORD { sh.small.take(len) } else { sh.large.take(len) };
+                let mut b = sh.pools.take(len);
                 rd.read_exact(&mut b)?;
                 out = Some(b);
             }
@@ -512,13 +544,21 @@ fn finish(head: &mut Enc, data: usize) {
     head.buf[..4].copy_from_slice(&(0x8000_0000 | len as u32).to_be_bytes());
 }
 
-fn send(conn: &Conn, mut head: Enc, data: &[u8]) -> io::Result<()> {
-    finish(&mut head, data.len());
-    if data.is_empty() {
-        conn.send(&mut [IoSlice::new(&head.buf)])
-    } else {
-        conn.send(&mut [IoSlice::new(&head.buf), IoSlice::new(data), IoSlice::new(pad(data.len()))])
-    }
+/// Sends a reply that the thread reading the connection made.
+fn send(conn: &Conn, mut head: Enc) -> io::Result<()> {
+    finish(&mut head, 0);
+    conn.out.send(Reply::long(head.buf).uncounted())
+}
+
+/// Sends a data call's reply, with `data` (read data) if any.
+fn send_data(conn: &Conn, mut head: Enc, data: Option<AlignedBuf>) -> io::Result<()> {
+    let len = data.as_ref().map_or(0, |d| d.len());
+    finish(&mut head, len);
+    let r = Reply::long(head.buf);
+    conn.out.send(match data {
+        Some(d) => r.with_data(d, pad(len).len()),
+        None => r,
+    })
 }
 
 /// A call's header.
@@ -591,7 +631,7 @@ impl Shared {
             Ok(Header::Call(h)) => h,
             Ok(Header::Refused(e)) => {
                 self.recycle(rec);
-                return send(conn, e, &[]);
+                return send(conn, e);
             }
             Ok(Header::Other) => {
                 self.recycle(rec);
@@ -610,11 +650,11 @@ impl Shared {
                 self.recycle(rec);
                 let mut e = accepted(xid, 2); // PROG_MISMATCH, versions 3 to 3
                 e.u32(3).u32(3);
-                return send(conn, e, &[]);
+                return send(conn, e);
             }
             _ => {
                 self.recycle(rec);
-                return send(conn, accepted(xid, 1), &[]); // PROG_UNAVAIL
+                return send(conn, accepted(xid, 1)); // PROG_UNAVAIL
             }
         };
         self.recycle(rec);
@@ -630,15 +670,11 @@ impl Shared {
                 accepted(xid, 4) // GARBAGE_ARGS
             }
         };
-        send(conn, e, &[])
+        send(conn, e)
     }
 
     fn recycle(&self, rec: AlignedBuf) {
-        if rec.capacity() <= SMALL_RECORD {
-            self.small.put(rec);
-        } else {
-            self.large.put(rec);
-        }
+        self.pools.put(rec);
     }
 
     /// Whether `uid` may use the disk (root only); logs each other user once.
@@ -981,12 +1017,12 @@ impl Shared {
                 } else {
                     self.wcc(&mut e, id);
                 }
-                return send(conn, e, &[]);
+                return send(conn, e);
             }
             Err(Short) => {
                 self.recycle(rec);
                 self.n.errors.fetch_add(1, Relaxed);
-                return send(conn, accepted(xid, 4), &[]);
+                return send(conn, accepted(xid, 4));
             }
         };
         let call = Call { conn: conn.clone(), xid, op, rec, received: Instant::now() };
@@ -998,7 +1034,7 @@ impl Shared {
             }
             *q += len;
         }
-        self.in_flight.fetch_add(1, Relaxed);
+        self.pools.in_flight.fetch_add(1, Relaxed);
         if matches!(call.op, Op::Read { .. }) {
             self.reads.push(call);
         } else {
@@ -1018,12 +1054,12 @@ impl Shared {
             return self.engine.read(off, buf);
         }
         let (a0, a1) = (off / SECTOR * SECTOR, end.div_ceil(SECTOR) * SECTOR);
-        let mut t = self.large.take((a1 - a0) as usize);
+        let mut t = self.pools.large.take((a1 - a0) as usize);
         let r = self.engine.read(a0, &mut t);
         if r.is_ok() {
             buf.copy_from_slice(&t[(off - a0) as usize..(end - a0) as usize]);
         }
-        self.large.put(t);
+        self.pools.large.put(t);
         r
     }
 
@@ -1036,7 +1072,7 @@ impl Shared {
         }
         let _alone = self.order.write().unwrap_or_else(|e| e.into_inner());
         let (a0, a1) = (off / SECTOR * SECTOR, end.div_ceil(SECTOR) * SECTOR);
-        let mut t = self.large.take((a1 - a0) as usize);
+        let mut t = self.pools.large.take((a1 - a0) as usize);
         // Only the first and last sectors hold bytes that stay.
         let r = (|| {
             self.engine.read(a0, &mut t[..SECTOR as usize])?;
@@ -1047,7 +1083,7 @@ impl Shared {
             t[(off - a0) as usize..(end - a0) as usize].copy_from_slice(data);
             self.engine.write(a0, &t, fua)
         })();
-        self.large.put(t);
+        self.pools.large.put(t);
         r
     }
 
@@ -1133,11 +1169,15 @@ fn sattr_size(d: &mut Dec) -> Result<Option<u64>, Short> {
     Ok(size)
 }
 
-fn work(sh: &Shared, q: &Queue) {
-    let mut read_buf = AlignedBuf::default();
-    while let Some(mut c) = q.pop() {
+fn work(sh: &Shared, q: &WorkQueue<Call>) {
+    let mut w = q.worker();
+    while let Some(mut c) = w.pop() {
         let picked = Instant::now();
         let queued = (picked - c.received).as_nanos() as u64;
+        let mut read_buf = match c.op {
+            Op::Read { count, .. } => sh.pools.take(count.min(MAX_IO) as usize),
+            _ => AlignedBuf::new(),
+        };
         let (e, data) = sh.execute(&c, &mut read_buf);
         let is_read = matches!(c.op, Op::Read { .. });
         if let Op::Write { len, .. } = c.op {
@@ -1153,12 +1193,14 @@ fn work(sh: &Shared, q: &Queue) {
             n.reads.fetch_add(1, Relaxed);
             n.read_queued_ns.fetch_add(queued, Relaxed);
         }
-        let sent = send(&c.conn, e, if data { &read_buf } else { &[] });
-        if read_buf.capacity() > 1 << 20 {
-            sh.large.put(std::mem::take(&mut read_buf));
-        }
-        sh.in_flight.fetch_sub(1, Relaxed);
-        if let Err(e) = sent {
+        let data = if data {
+            Some(read_buf)
+        } else {
+            sh.pools.put(read_buf);
+            None
+        };
+        // In flight until the client has its answer (the sender counts it).
+        if let Err(e) = send_data(&c.conn, e, data) {
             debug!("cannot send an NFS reply: {e}");
             let _ = c.conn.sock.shutdown(Shutdown::Both);
         }
@@ -1250,7 +1292,7 @@ mod tests {
     fn setup(opts: Options) -> (Server, Client, Arc<Engine>, Arc<MemStorage>) {
         let (e, nas) = engine(opts);
         let id = Identity::new(&e.image().image_uuid.0, &e.image().cache_uuid.0, b"boot-1");
-        let srv = Server::start(e.clone(), id, 2).unwrap();
+        let srv = Server::start(e.clone(), id, Tuning::default()).unwrap();
         let client = connect(&srv);
         (srv, client, e, nas)
     }
@@ -1639,7 +1681,7 @@ mod tests {
         let mut b = [0u8; 4];
         assert_eq!(c.s.read(&mut b).unwrap(), 0);
         let id = Identity::new(&e.image().image_uuid.0, &e.image().cache_uuid.0, b"boot-1");
-        let srv = Server::start(e.clone(), id, 2).unwrap();
+        let srv = Server::start(e.clone(), id, Tuning::default()).unwrap();
         let mut c = connect(&srv);
         assert_eq!(file(&srv), f, "the same handles");
         let (_, back, _) = read(&mut c, &f, 0, 4096);

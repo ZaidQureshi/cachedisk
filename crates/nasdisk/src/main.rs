@@ -27,6 +27,9 @@ mod nbd;
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod nfs;
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+mod outbox;
 mod probe;
 mod ramdisk;
 mod readtree;
