@@ -9,18 +9,22 @@ use eframe::egui::{self, accesskit::Role, Theme};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, SnapshotOptions};
 use nasdisk_app::app::Screen;
-use nasdisk_app::backend::{Backend, CacheChange, Demo, Install, NasAddress, NasVolume, Plan};
+use nasdisk_app::backend::{Backend, CacheChange, Demo, Install, NasAddress, NasVolume, Plan, TrayState};
 use nasdisk_app::model::{DriveInfo, LocalDisk, Status};
 use nasdisk_app::{theme, App};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// 2026-12-12 14:00 UTC.
 const NOW: u64 = 1_797_084_000;
 
 fn harness_with(backend: Arc<dyn Backend>, theme_: Theme) -> Harness<'static, App> {
+    harness_sized(backend, theme_, 720.0)
+}
+
+fn harness_sized(backend: Arc<dyn Backend>, theme_: Theme, height: f32) -> Harness<'static, App> {
     Harness::builder()
-        .with_size(egui::vec2(900.0, 720.0))
+        .with_size(egui::vec2(900.0, height))
         .with_theme(theme_)
         .with_render_cursor(false)
         .with_context_setup(theme::install)
@@ -528,12 +532,16 @@ fn an_error_says_what_went_wrong() {
     assert!(has(&h, "Cannot list the drives"));
 }
 
-/// The demo, as a copy of the app run from where it was unzipped.
+/// The demo, as a copy of the app run from where it was unzipped (or, with
+/// `is_installed`, the installed one).
 struct Unzipped {
     demo: Demo,
     state: Install,
     install_fails: bool,
     opened: Arc<AtomicBool>,
+    /// The icon by the clock: its settings, and the changes asked for
+    /// (`shown: on`, `notify: on`).
+    tray: Arc<Mutex<(TrayState, Vec<String>)>>,
 }
 
 impl Unzipped {
@@ -551,6 +559,7 @@ impl Unzipped {
             },
             install_fails: false,
             opened: Arc::new(AtomicBool::new(false)),
+            tray: Arc::new(Mutex::new((TrayState { shown: true, notify: true }, Vec::new()))),
         }
     }
 }
@@ -609,6 +618,21 @@ impl Backend for Unzipped {
         self.opened.store(true, Ordering::SeqCst);
         Ok(())
     }
+    fn tray_state(&self) -> Option<TrayState> {
+        self.state.is_installed.then(|| self.tray.lock().unwrap().0)
+    }
+    fn show_tray(&self, on: bool) -> Result<(), String> {
+        let mut t = self.tray.lock().unwrap();
+        t.0.shown = on;
+        t.1.push(format!("shown: {on}"));
+        Ok(())
+    }
+    fn tray_notify(&self, on: bool) -> Result<(), String> {
+        let mut t = self.tray.lock().unwrap();
+        t.0.notify = on;
+        t.1.push(format!("notify: {on}"));
+        Ok(())
+    }
     fn now(&self) -> u64 {
         self.demo.now()
     }
@@ -620,21 +644,74 @@ impl Backend for Unzipped {
 #[test]
 fn install_from_where_it_was_unzipped() {
     let backend = Unzipped::new(None, "0.2.0");
-    let opened = backend.opened.clone();
+    let (opened, tray) = (backend.opened.clone(), backend.tray.clone());
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
     assert!(has(&h, "Install nasdisk on this PC"));
     assert!(has(&h, r"This copy runs from C:\Users\sam\Downloads\nasdisk-v0.2.0-windows-x64."));
     assert!(has(&h, r"Install puts nasdisk and this app in C:\Program Files\nasdisk"));
+    // Asked before the icon by the clock stays: ticked to start with.
+    let tick = h.get_by_label("Show nasdisk by the clock and start it when I sign in");
+    assert_eq!(tick.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     snapshot(&mut h, "drives-install");
     h.get_by_label("Install nasdisk").click();
     h.run();
     assert!(has(&h, "nasdisk is installed"));
-    assert!(has(&h, r"nasdisk 0.1.0 is installed in C:\Program Files\nasdisk, with an entry in the Start menu."));
+    assert!(has(
+        &h,
+        concat!(
+            r"nasdisk 0.1.0 is installed in C:\Program Files\nasdisk, with an entry in the Start menu; ",
+            "its icon is by the clock."
+        )
+    ));
     assert!(has(&h, "From now on, open nasdisk from the Start menu"));
+    assert_eq!(tray.lock().unwrap().1, ["shown: true"]);
     h.get_by_label("Open the installed app").click();
     h.run();
     assert!(opened.load(Ordering::SeqCst));
+}
+
+#[test]
+fn install_without_the_icon_by_the_clock() {
+    let backend = Unzipped::new(None, "0.2.0");
+    let tray = backend.tray.clone();
+    let mut h = harness_with(Arc::new(backend), Theme::Light);
+    h.run();
+    h.get_by_label("Show nasdisk by the clock and start it when I sign in").click();
+    h.run();
+    h.get_by_label("Install nasdisk").click();
+    h.run();
+    assert!(has(&h, r"nasdisk 0.1.0 is installed in C:\Program Files\nasdisk, with an entry in the Start menu."));
+    assert!(tray.lock().unwrap().1.is_empty());
+}
+
+#[test]
+fn the_installed_app_has_settings_for_its_icon_by_the_clock() {
+    let mut backend = Unzipped::new(Some("0.2.0"), "0.2.0");
+    backend.state.is_installed = true;
+    let tray = backend.tray.clone();
+    let mut h = harness_sized(Arc::new(backend), Theme::Light, 1000.0);
+    h.run();
+    assert!(has(&h, "Icon by the clock"));
+    assert!(has(&h, "drag it next to the clock"));
+    snapshot(&mut h, "drives-tray");
+    let notify = "Notify me about problems with the drives";
+    h.get_by_label(notify).click();
+    h.run();
+    assert_eq!(tray.lock().unwrap().1, ["notify: false"]);
+    assert_eq!(h.get_by_label(notify).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    // Hidden, it cannot notify: that box waits until it shows again.
+    h.get_by_label("Show nasdisk by the clock and start it when I sign in").click();
+    h.run();
+    assert_eq!(tray.lock().unwrap().1, ["notify: false", "shown: false"]);
+    assert!(h.get_by_label(notify).accesskit_node().is_disabled());
+}
+
+#[test]
+fn a_copy_that_is_not_installed_has_no_icon_settings() {
+    let mut h = harness_sized(Arc::new(Unzipped::new(None, "0.2.0")), Theme::Light, 1000.0);
+    h.run();
+    assert!(!has(&h, "Icon by the clock"));
 }
 
 #[test]

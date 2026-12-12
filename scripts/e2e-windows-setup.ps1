@@ -32,10 +32,16 @@
 
 .PARAMETER Out
     Folder for the logs and summary.md.
+
+.PARAMETER App
+    nasdisk-app.exe, to check what its icon by the clock shows of the drive
+    mounted and unmounted (nasdisk-app --tray-model, without administrator
+    rights). Optional.
 #>
 param(
     [Parameter(Mandatory)] [string] $Exe,
-    [Parameter(Mandatory)] [string] $Out
+    [Parameter(Mandatory)] [string] $Out,
+    [string] $App = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,6 +49,7 @@ Set-StrictMode -Version 1
 
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Exe = (Resolve-Path $Exe).Path
+if ($App) { $App = (Resolve-Path $App).Path }
 $Summary = Join-Path $Out 'summary.md'
 "## nasdisk setup and remove (Windows)`n`n| result | check | detail |`n|---|---|---|" | Set-Content $Summary
 $script:Failed = 0
@@ -235,18 +242,35 @@ public static class StandardUser {
 }
 '@
 
-# Runs the installed nasdisk as this account without administrator rights,
-# with a request on standard input; keeps its output in $Out.
-function Invoke-AsStandardUser([string] $Name, [string[]] $Arguments, [string] $InputText = '') {
+# Runs the installed nasdisk (or another program) as this account without
+# administrator rights, with a request on standard input; keeps its output
+# in $Out.
+function Invoke-AsStandardUser([string] $Name, [string[]] $Arguments, [string] $InputText = '', [string] $Program = '') {
     $script:Runs++
     $base = Join-Path $StdDir ('{0:d2}-{1}' -f $script:Runs, $Name)
     Set-Content -Path "$base.in" -Value $InputText -NoNewline
-    $installed = Join-Path $env:ProgramFiles 'nasdisk\nasdisk.exe'
-    $code = [StandardUser]::Run($Sid, $installed, ($Arguments -join ' '), "$base.in", "$base.out", 300000)
+    if (-not $Program) { $Program = Join-Path $env:ProgramFiles 'nasdisk\nasdisk.exe' }
+    $code = [StandardUser]::Run($Sid, $Program, ($Arguments -join ' '), "$base.in", "$base.out", 300000)
     $text = [string](Get-Content "$base.out" -Raw -ErrorAction SilentlyContinue)
-    "> nasdisk $($Arguments -join ' '), without administrator rights (exit $code)`n$text" |
+    "> $(Split-Path $Program -Leaf) $($Arguments -join ' '), without administrator rights (exit $code)`n$text" |
         Set-Content (Join-Path $Out ('{0:d2}-{1}.txt' -f $script:Runs, $Name))
     [pscustomobject]@{ Code = $code; Out = $text; Err = '' }
+}
+
+# What the app's icon by the clock shows of the e2e drive, as this account
+# without administrator rights sees it (nasdisk-app --tray-model): passes
+# once the icon's state and the drive's line match, within 30 s.
+function Test-TrayModel([string] $Name, [string] $Icon, [string] $DriveLine, [string] $Check) {
+    if (-not $App) { return }
+    $until = (Get-Date).AddSeconds(30)
+    do {
+        $r = Invoke-AsStandardUser $Name @('--tray-model') -Program $App
+        $lines = @($r.Out -split "`r?`n")
+        $line = $lines | Where-Object { $_ -like 'drive: e2e |*' } | Select-Object -First 1
+        $ok = $r.Code -eq 0 -and ($lines -contains "icon: $Icon") -and $line -match $DriveLine
+        if (-not $ok) { Start-Sleep -Seconds 2 }
+    } while (-not $ok -and (Get-Date) -lt $until)
+    Result $ok $Check (($lines | Where-Object { $_ }) -join ' / ')
 }
 
 # Runs nasdisk with --pipe, as the app does (without the prompt: this
@@ -437,9 +461,11 @@ try {
     Result ($d -and $d.mount_without_admin -eq $true -and $d.settings) 'without administrator rights, drives reads its settings and says it mounts without them' "$(if ($d) { "mount_without_admin=$($d.mount_without_admin) settings=$([bool]$d.settings)" } else { 'not listed' })"
     $r = Invoke-AsStandardUser 'unmount-standard' @('unmount') "name = e2e`nend`n"
     Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ' -and -not (Test-Path "$L1\")) 'without administrator rights, unmount unmounts it' (Outcome $r)
+    Test-TrayModel 'tray-model-unmounted' 'off' '\| Unmounted \| mount$' 'the icon by the clock shows it unmounted, offering Mount'
     $r = Invoke-AsStandardUser 'mount-standard' @('mount') "name = e2e`nend`n"
     $back = Wait-Until { Test-Path $file } 60
     Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ' -and $back -and (Get-FileHash $file).Hash -eq $hash) 'without administrator rights, mount mounts it, with the file' (Outcome $r)
+    Test-TrayModel 'tray-model-mounted' 'well' ('\| Mounted \| ' + [regex]::Escape("open $L1\, unmount") + '$') 'the icon by the clock shows it mounted, offering Open and Unmount'
 
     # Without that permission (a drive set up by hand), mounting needs
     # administrator rights, and allow-mount gives the account it.

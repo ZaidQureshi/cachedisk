@@ -1,4 +1,5 @@
-//! `nasdisk-app [--demo] [--uninstall]`: the window.
+//! `nasdisk-app [--demo] [--uninstall]`: the window; `nasdisk-app --tray`:
+//! the icon by the clock (Windows).
 
 // No console window behind the app on Windows (debug builds keep one, for
 // their messages).
@@ -7,15 +8,18 @@
 use eframe::egui;
 use nasdisk_app::app::Screen;
 use nasdisk_app::backend::{Backend, Demo, System};
-use nasdisk_app::{theme, App, Window};
+use nasdisk_app::{icon, theme, tray, App, Window};
 use std::sync::Arc;
 
-const USAGE: &str = "Usage: nasdisk-app [--demo] [--uninstall]
+const USAGE: &str = "Usage: nasdisk-app [--demo] [--uninstall | --tray | --tray-model]
 
 The nasdisk app: set up, mount and unmount nasdisk drives.
 
   --demo        Show made-up drives; nothing on this computer changes
   --uninstall   Open at Uninstall nasdisk (as Installed apps does)
+  --tray        Show nasdisk by the clock (Windows): how each drive is doing,
+                a menu to mount and unmount, notifications about problems
+  --tray-model  Print what the icon by the clock shows, and exit
   -V, --version Print the version
   -h, --help    Print this help
 
@@ -27,13 +31,22 @@ Run from where it was unzipped, it offers to install itself and nasdisk.
 fn main() {
     let mut demo = false;
     let mut uninstall = false;
+    let mut tray = false;
+    let mut tray_model = false;
     // Not in the help: CI's check that the window opens and draws, on
-    // machines with no graphics card. Exits 0 once it has drawn.
+    // machines with no graphics card (exits 0 once it has drawn), or that
+    // the tray adds its icon and takes it away.
     let mut smoke_test = false;
+    // Not in the help either: a new tray replaces the one that runs (after
+    // an update).
+    let mut restart = false;
     for a in std::env::args().skip(1) {
         match a.as_str() {
             "--demo" => demo = true,
             "--uninstall" => uninstall = true,
+            "--tray" => tray = true,
+            "--tray-model" => tray_model = true,
+            "--restart" => restart = true,
             "--smoke-test" => smoke_test = true,
             "-V" | "--version" => {
                 println!("nasdisk-app {}", env!("CARGO_PKG_VERSION"));
@@ -50,27 +63,74 @@ fn main() {
         }
     }
     if smoke_test {
-        // A window that never draws fails the check instead of hanging it.
+        // A window that never draws (or a tray that hangs) fails the check
+        // instead of hanging it.
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(120));
-            eprintln!("nasdisk-app: the window did not draw within 2 minutes");
+            eprintln!("nasdisk-app: the smoke test did not end within 2 minutes");
             std::process::exit(3);
         });
     }
     let backend: Arc<dyn Backend> = if demo { Arc::new(Demo::new()) } else { Arc::new(System::new()) };
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(if demo { "nasdisk (demo)" } else { "nasdisk" })
-            .with_app_id("nasdisk")
-            .with_inner_size([900.0, 720.0])
-            .with_min_inner_size([640.0, 480.0]),
-        wgpu_options: light_graphics(),
-        ..Default::default()
+    if tray_model {
+        let now = backend.now();
+        match backend.drives() {
+            Ok(d) => print!("{}", tray::model_text(&tray::tray_view(&d, now))),
+            Err(e) => {
+                eprintln!("nasdisk-app: cannot list the drives: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if tray {
+        run_tray(backend, demo, restart, smoke_test);
+        return;
+    }
+    // The window opens once: a second start brings it forward.
+    #[cfg(windows)]
+    let _window = if demo || uninstall || smoke_test {
+        None
+    } else {
+        match nasdisk_app::tray_windows::window_instance() {
+            Some(i) => Some(i),
+            None => return,
+        }
     };
+    // The installed app brings its icon by the clock along, if it is set to
+    // show and does not run (closed from its menu, say).
+    #[cfg(windows)]
+    if !demo && !smoke_test && backend.tray_state().is_some() {
+        if let Ok(exe) = std::env::current_exe() {
+            nasdisk_app::tray_windows::start_if_wanted(&exe);
+        }
+    }
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(if demo { "nasdisk (demo)" } else { "nasdisk" })
+        .with_app_id("nasdisk")
+        .with_inner_size([900.0, 720.0])
+        .with_min_inner_size([640.0, 480.0]);
+    // On Windows the window's icons are set once it is there, drawn at the
+    // sizes Windows asks for (an empty icon keeps eframe from setting its
+    // own); elsewhere eframe scales this one.
+    viewport = viewport.with_icon(if cfg!(windows) {
+        egui::IconData::default()
+    } else {
+        let i = icon::app(256);
+        egui::IconData { rgba: i.rgba, width: i.size, height: i.size }
+    });
+    let options = eframe::NativeOptions { viewport, wgpu_options: light_graphics(), ..Default::default() };
     let result = eframe::run_native(
         "nasdisk",
         options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            {
+                use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+                if let Ok(RawWindowHandle::Win32(w)) = cc.window_handle().map(|h| h.as_raw()) {
+                    nasdisk_app::tray_windows::set_window_icons(w.hwnd.get());
+                }
+            }
             theme::install(&cc.egui_ctx);
             let mut app = App::new(backend);
             if uninstall {
@@ -86,6 +146,28 @@ fn main() {
         } else {
             fail(&text);
         }
+        std::process::exit(1);
+    }
+}
+
+/// `--tray`: the icon by the clock, until it is closed.
+fn run_tray(backend: Arc<dyn Backend>, demo: bool, restart: bool, smoke_test: bool) {
+    #[cfg(windows)]
+    {
+        let opts = nasdisk_app::tray_windows::Options { restart, smoke_test, demo };
+        if let Err(e) = nasdisk_app::tray_windows::run(backend, opts) {
+            if smoke_test {
+                eprintln!("nasdisk-app: {e}");
+            } else {
+                fail(&e);
+            }
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (backend, demo, restart, smoke_test);
+        fail("the icon by the clock is on Windows only, for now");
         std::process::exit(1);
     }
 }

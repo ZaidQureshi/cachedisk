@@ -1788,6 +1788,7 @@ dependencies = [
  "egui_kittest",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

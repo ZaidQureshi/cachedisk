@@ -7,9 +7,15 @@
 pub mod app;
 pub mod backend;
 pub mod elevate;
+pub mod icon;
 pub mod model;
 pub mod theme;
+pub mod tray;
+#[cfg(windows)]
+pub mod tray_windows;
 pub mod view;
+#[cfg(test)]
+mod winres;
 
 pub use app::App;
 

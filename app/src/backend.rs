@@ -126,6 +126,15 @@ pub struct Install {
     pub same_app: bool,
 }
 
+/// The icon by the clock, as the window's Settings card shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrayState {
+    /// It shows, and starts when this account signs in.
+    pub shown: bool,
+    /// It notifies about problems.
+    pub notify: bool,
+}
+
 /// Where facts come from and changes go.
 pub trait Backend: Send + Sync {
     /// The drives installed on this computer.
@@ -172,6 +181,21 @@ pub trait Backend: Send + Sync {
     /// Opens the installed app.
     fn open_installed(&self) -> Result<(), String> {
         Err("there is no installed app to open".into())
+    }
+    /// The icon by the clock, where the window offers its settings: the
+    /// installed app on Windows. `None` elsewhere (Linux and macOS have
+    /// none yet).
+    fn tray_state(&self) -> Option<TrayState> {
+        None
+    }
+    /// Shows the installed app's icon by the clock and has it start when
+    /// this account signs in; or closes it and stops that.
+    fn show_tray(&self, _on: bool) -> Result<(), String> {
+        Err("the icon by the clock is on Windows only, for now".into())
+    }
+    /// Has the icon by the clock notify about problems, or not.
+    fn tray_notify(&self, _on: bool) -> Result<(), String> {
+        Err("the icon by the clock is on Windows only, for now".into())
     }
     /// The time, in Unix seconds.
     fn now(&self) -> u64 {
@@ -493,12 +517,68 @@ impl Backend for System {
     }
 
     fn uninstall(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
-        crate::elevate::run_with_request(&self.nasdisk, "app-uninstall", "", progress)
+        // The icon by the clock goes first: its program is about to be
+        // deleted. It comes back if the uninstall does not happen.
+        #[cfg(windows)]
+        let shown = crate::tray_windows::starts_at_sign_in();
+        #[cfg(windows)]
+        let _ = crate::tray_windows::show(None);
+        let result = crate::elevate::run_with_request(&self.nasdisk, "app-uninstall", "", progress);
+        #[cfg(windows)]
+        match &result {
+            Err(_) if shown => {
+                let _ = crate::tray_windows::show(Some(&install_folder().join("nasdisk-app.exe")));
+            }
+            Err(_) => {}
+            // This account's settings for the app go too.
+            Ok(_) => {
+                if let Some(conf) = crate::tray::Settings::path() {
+                    let _ = std::fs::remove_file(&conf);
+                    if let Some(dir) = conf.parent() {
+                        let _ = std::fs::remove_dir(dir);
+                    }
+                }
+            }
+        }
+        result
     }
 
     fn open_installed(&self) -> Result<(), String> {
         let app = install_folder().join("nasdisk-app.exe");
         Command::new(&app).spawn().map(|_| ()).map_err(|e| format!("cannot open {}: {e}", app.display()))
+    }
+
+    fn tray_state(&self) -> Option<TrayState> {
+        if !cfg!(windows) {
+            return None;
+        }
+        let here = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        if !same_folder(&here, &install_folder()) {
+            return None;
+        }
+        #[cfg(windows)]
+        let shown = crate::tray_windows::starts_at_sign_in();
+        #[cfg(not(windows))]
+        let shown = false;
+        Some(TrayState { shown, notify: crate::tray::Settings::load().notify })
+    }
+
+    fn show_tray(&self, on: bool) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let app = install_folder().join("nasdisk-app.exe");
+            crate::tray_windows::show(on.then_some(app.as_path()))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = on;
+            Err("the icon by the clock is on Windows only, for now".into())
+        }
+    }
+
+    fn tray_notify(&self, on: bool) -> Result<(), String> {
+        let settings = crate::tray::Settings::load();
+        crate::tray::Settings { notify: on, ..settings }.save()
     }
 }
 

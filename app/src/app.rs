@@ -5,13 +5,13 @@
 //! prompt) happens on threads of its own; the window keeps drawing, and
 //! picks the answers up as they come.
 
-use crate::backend::{Backend, CacheChange, Contents, Install, NasAddress, NasVolume, Plan};
+use crate::backend::{Backend, CacheChange, Contents, Install, NasAddress, NasVolume, Plan, TrayState};
 use crate::model::{DriveInfo, LocalDisk, Status};
 use crate::theme;
 use crate::view::{self, drive_view, Bar, DriveView, Health};
 use eframe::egui::{
-    self, Align, Button, Color32, ComboBox, Frame, Layout, Margin, RadioButton, Rect, RichText, Sense, Slider, Stroke,
-    TextEdit, Theme, Ui, UiBuilder,
+    self, Align, Button, Checkbox, Color32, ComboBox, Frame, Layout, Margin, RadioButton, Rect, RichText, Sense,
+    Slider, Stroke, TextEdit, Theme, Ui, UiBuilder,
 };
 use std::collections::HashSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -38,8 +38,13 @@ enum Job {
     ResizeCache(Box<DriveInfo>, CacheChange),
     Grow(Box<DriveInfo>),
     InstallState,
-    Install,
+    /// Install; and show the icon by the clock?
+    Install(bool),
     Uninstall,
+    /// The icon by the clock: its settings, read again.
+    Tray,
+    ShowTray(bool),
+    TrayNotify(bool),
 }
 
 /// What comes back.
@@ -68,6 +73,13 @@ enum Reply {
     InstallState(Option<Install>),
     Installed(Result<String, String>),
     Uninstalled(Result<String, String>),
+    /// The icon by the clock's settings: read again, or after a change
+    /// (and why the change failed).
+    Tray {
+        state: Option<TrayState>,
+        change: bool,
+        failed: Option<String>,
+    },
     /// A step of a set up, remove, resize, grow, install or uninstall has
     /// started.
     Progress(String),
@@ -87,8 +99,23 @@ fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str)) -> Reply {
         Job::ResizeCache(d, change) => Reply::Resized { result: b.resize_cache(&d, &change, progress), drive: d.name },
         Job::Grow(d) => Reply::Grown { result: b.grow(&d, progress), drive: d.name },
         Job::InstallState => Reply::InstallState(b.install_state()),
-        Job::Install => Reply::Installed(b.install(progress)),
+        Job::Install(tray) => Reply::Installed(b.install(progress).map(|done| match tray {
+            false => done,
+            true => match b.show_tray(true) {
+                Ok(()) => format!("{done}; its icon is by the clock"),
+                Err(e) => format!("{done}; its icon by the clock did not start: {e}"),
+            },
+        })),
         Job::Uninstall => Reply::Uninstalled(b.uninstall(progress)),
+        Job::Tray => Reply::Tray { state: b.tray_state(), change: false, failed: None },
+        Job::ShowTray(on) => {
+            let failed = b.show_tray(on).err();
+            Reply::Tray { state: b.tray_state(), change: true, failed }
+        }
+        Job::TrayNotify(on) => {
+            let failed = b.tray_notify(on).err();
+            Reply::Tray { state: b.tray_state(), change: true, failed }
+        }
     }
 }
 
@@ -278,9 +305,16 @@ pub struct App {
     /// Not now: no Install card until the app opens again.
     install_hidden: bool,
     installing: AppChange,
+    /// Install shows the icon by the clock too (the box on the Install
+    /// card).
+    install_tray: bool,
     uninstalling: AppChange,
     /// The Uninstall screen was shown: the Drives screen leads back to it.
     uninstall_seen: bool,
+    /// The icon by the clock's settings, where the window offers them.
+    tray: Option<TrayState>,
+    /// A change to them is on its way.
+    tray_pending: bool,
 }
 
 impl App {
@@ -323,8 +357,11 @@ impl App {
             install_asked: false,
             install_hidden: false,
             installing: AppChange::default(),
+            install_tray: true,
             uninstalling: AppChange::default(),
             uninstall_seen: false,
+            tray: None,
+            tray_pending: false,
         }
     }
 
@@ -384,6 +421,15 @@ impl App {
                     }
                 }
                 Reply::InstallState(i) => self.install = i,
+                // A look from before a change would undo it on the screen.
+                Reply::Tray { change: false, .. } if self.tray_pending => {}
+                Reply::Tray { state, change, failed } => {
+                    self.tray = state;
+                    self.tray_pending &= !change;
+                    if let Some(e) = failed {
+                        self.message = Some(Message { text: capitalized(&e), error: true });
+                    }
+                }
                 Reply::Installed(r) => {
                     self.installing.running = false;
                     match r {
@@ -492,6 +538,7 @@ impl App {
         if !self.install_asked {
             self.install_asked = true;
             self.worker.send(Job::InstallState);
+            self.worker.send(Job::Tray);
         }
         if !self.loaded && !self.drives_pending {
             self.refresh();
@@ -502,6 +549,10 @@ impl App {
         if now >= self.next_drives {
             self.next_drives = now + 5.0;
             self.refresh();
+            // The tray's menu changes them too.
+            if self.tray.is_some() && !self.tray_pending {
+                self.worker.send(Job::Tray);
+            }
         }
         if now >= self.next_statuses && !self.statuses_pending {
             self.next_statuses = now + 1.0;
@@ -670,11 +721,51 @@ impl App {
             ui.add_space(10.0);
         }
         ui.label(RichText::new(self.drives_note()).color(theme::weak(theme)).size(12.5));
+        self.tray_card(ui, theme);
         match action {
             Some(Action::Mount(name)) => self.change(&name, true),
             Some(Action::Unmount(name)) => self.change(&name, false),
             Some(Action::Manage(name)) => self.screen = Screen::Manage(name),
             None => {}
+        }
+    }
+
+    /// The icon by the clock (the installed app on Windows): whether it
+    /// shows, and whether it notifies.
+    fn tray_card(&mut self, ui: &mut Ui, theme: Theme) {
+        let Some(t) = self.tray else { return };
+        let (mut shown, mut notify) = (t.shown, t.notify);
+        let pending = self.tray_pending;
+        ui.add_space(12.0);
+        card(ui, theme, |ui| {
+            ui.label(RichText::new("Icon by the clock").family(theme::semibold()).size(16.0));
+            ui.label(
+                "It shows how each drive is doing, mounts and unmounts from its menu, and tells you when a drive \
+                 needs attention.",
+            );
+            ui.add_space(2.0);
+            ui.add_enabled(
+                !pending,
+                Checkbox::new(&mut shown, "Show nasdisk by the clock and start it when I sign in"),
+            );
+            ui.add_enabled(!pending && shown, Checkbox::new(&mut notify, "Notify me about problems with the drives"));
+            ui.label(
+                RichText::new(
+                    "Windows may keep the icon under the ^ arrow in the taskbar: drag it next to the clock to keep \
+                     it in sight.",
+                )
+                .color(theme::weak(theme))
+                .size(12.5),
+            );
+        });
+        if shown != t.shown {
+            self.tray = Some(TrayState { shown, ..t });
+            self.tray_pending = true;
+            self.worker.send(Job::ShowTray(shown));
+        } else if notify != t.notify {
+            self.tray = Some(TrayState { notify, ..t });
+            self.tray_pending = true;
+            self.worker.send(Job::TrayNotify(notify));
         }
     }
 
@@ -1198,6 +1289,10 @@ impl App {
                     }
                     ui.label(text);
                 }
+                ui.add_enabled(
+                    !c.running,
+                    Checkbox::new(&mut self.install_tray, "Show nasdisk by the clock and start it when I sign in"),
+                );
                 steps(ui, theme, &self.progress, c.running, c.error.is_some());
                 if let Some(e) = &c.error {
                     ui.colored_label(theme::danger(theme), capitalized(e));
@@ -1223,7 +1318,7 @@ impl App {
             self.installing = AppChange { running: true, ..AppChange::default() };
             self.progress.clear();
             self.message = None;
-            self.worker.send(Job::Install);
+            self.worker.send(Job::Install(self.install_tray));
         } else if open {
             match self.worker.backend.open_installed() {
                 Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),

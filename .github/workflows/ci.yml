@@ -181,3 +181,23 @@ jobs:
           else
             target/debug/nasdisk-app --demo --smoke-test
           fi
+      - name: The icon by the clock adds itself, draws and goes (Windows)
+        if: runner.os == 'Windows'
+        working-directory: app
+        shell: bash
+        run: |
+          # A runner may have no taskbar to add it to: then it says so, and
+          # the rest (the drives' look, the menu, each state's icon) runs
+          # anyway.
+          target/debug/nasdisk-app --tray --demo --smoke-test | tee tray-smoke.txt
+          grep -q "^nasdisk-app: tray: icon: " tray-smoke.txt
+          grep -q "^nasdisk-app: tray: menu with " tray-smoke.txt
+          grep -q "^nasdisk-app: tray: icons drawn for each state" tray-smoke.txt
+      - name: The program file has nasdisk's icon and description (Windows)
+        if: runner.os == 'Windows'
+        working-directory: app
+        shell: pwsh
+        run: |
+          $v = (Get-Item target/debug/nasdisk-app.exe).VersionInfo
+          "$($v.FileDescription) $($v.FileVersion) ($($v.OriginalFilename))"
+          if ($v.FileDescription -ne 'nasdisk' -or $v.OriginalFilename -ne 'nasdisk-app.exe') { throw 'nasdisk-app.exe has no version information: build.rs did not link its .res file' }
