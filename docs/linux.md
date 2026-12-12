@@ -174,6 +174,14 @@ What the service does:
   it has room, and reads the cache cannot answer wait for the NAS. After
   `nas_fail_fast` seconds (default 120) they fail with an I/O error.
 - Do not put swap on the drive.
+- `sudo nasdisk prefetch FOLDER` loads a game or folder into the SSD cache
+  ahead of use: it finds the files' blocks on the drive (ext4 and XFS, on
+  the drive or a partition of it) and serve fetches them in the
+  background at the NAS's lowest priority. Files it cannot map (btrfs,
+  LVM or LUKS on the drive, small files kept inside their inode) are read
+  through the file system instead. Add `-c FILE` for a drive whose
+  configuration is not in /etc/nasdisk. `--status` shows the jobs, and
+  Ctrl+C or `--cancel` stops one.
 
 ## Uninstalling
 
@@ -191,8 +199,8 @@ and skip `image-format`.
 
 `scripts/e2e-linux-nbd.sh` runs nasdisk end to end through the kernel's
 NBD driver: kill serve during a copy, stop while mounted, warm start, NAS
-outages, detach and a cold start, with every file checked by hash and the
-speeds reported. By default `nasdisk ram-target` stands in for the NAS;
+outages, detach and a cold start, and a prefetch into an empty cache, with
+every file checked by hash and the speeds reported. By default `nasdisk ram-target` stands in for the NAS;
 with `NAS_SETTINGS` (a file of `nas_*` lines) and `WIPE_NAS_VOLUME=yes` it
 uses a real NAS volume, and refuses one that holds anything but a blank
 disk or an earlier run of the test. The script's header lists its

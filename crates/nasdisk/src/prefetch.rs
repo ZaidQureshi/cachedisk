@@ -16,7 +16,7 @@
 
 use crate::config::Config;
 use crate::control::{self, decode, encode, field, num, Client};
-use crate::fsmap::{volume_of, Volume};
+use crate::fsmap::{volume_of, Disk, Mapped, Volume};
 use crate::shutdown;
 use crate::value;
 use std::io::{BufRead, IsTerminal, Write};
@@ -36,8 +36,9 @@ priority, and keeps it in the cache like data that is used often. Ctrl+C
 cancels.
 
 Options:
-  -c, --config FILE   The drive's configuration (on Windows the drive is
-                      found from the paths)
+  -c, --config FILE   The drive's configuration (without it the drive is
+                      found from the paths: on Windows, and on Linux for
+                      drives set up in /etc/nasdisk)
   --files-from FILE   Also prefetch the paths listed in FILE, one per line
                       (- reads them from the standard input)
   --label TEXT        What to call the job (default: the first path)
@@ -275,8 +276,13 @@ struct Walk {
     /// The files' sizes.
     bytes: u64,
     links: u64,
+    /// Folders on other file systems, not entered.
+    mounts: u64,
     errors: u64,
     first_error: Option<String>,
+    /// Files with more than one name, by (device, inode): counted once.
+    #[cfg(unix)]
+    seen: std::collections::HashSet<(u64, u64)>,
 }
 
 impl Walk {
@@ -287,25 +293,38 @@ impl Walk {
         }
     }
 
-    fn file(&mut self, vol: &Volume, path: &Path, size: u64) {
+    fn file(&mut self, vol: &Volume, path: &Path, m: &std::fs::Metadata) {
+        // Not pipes, sockets or devices.
+        if !m.is_file() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if m.nlink() > 1 && !self.seen.insert((m.dev(), m.ino())) {
+                return;
+            }
+        }
+        let size = m.len();
         self.files += 1;
         self.bytes += size;
-        match vol.map(path, &mut self.ranges) {
-            Ok(0) if size > 0 => self.read.push((path.to_path_buf(), size)),
-            Ok(_) => {}
+        match vol.map(path, size, &mut self.ranges) {
+            Ok(Mapped::ReadThrough) => self.read.push((path.to_path_buf(), size)),
+            Ok(Mapped::Ranges(_)) => {}
             Err(e) => self.error(path, e),
         }
     }
 
     fn folder(&mut self, vol: &Volume, path: &Path) {
         self.folders += 1;
-        if let Err(e) = vol.map(path, &mut self.ranges) {
+        if let Err(e) = vol.map(path, 0, &mut self.ranges) {
             self.error(path, e);
         }
     }
 }
 
-/// Walks the paths without following links, mapping what it finds.
+/// Walks the paths without following links or entering other file
+/// systems, mapping what it finds.
 fn walk(vol: &Volume, roots: &[PathBuf], tick: &mut dyn FnMut(&Walk)) -> Walk {
     let mut w = Walk::default();
     let mut last = Instant::now();
@@ -314,10 +333,25 @@ fn walk(vol: &Volume, roots: &[PathBuf], tick: &mut dyn FnMut(&Walk)) -> Walk {
         match std::fs::symlink_metadata(root) {
             Ok(m) if m.file_type().is_symlink() => w.links += 1,
             Ok(m) if m.is_dir() => stack.push(root.clone()),
-            Ok(m) => w.file(vol, root, m.len()),
+            Ok(m) => w.file(vol, root, &m),
             Err(e) => w.error(root, e),
         }
         while let Some(dir) = stack.pop() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                match std::fs::symlink_metadata(&dir) {
+                    Ok(m) if m.dev() != vol.dev => {
+                        w.mounts += 1;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        w.error(&dir, e);
+                        continue;
+                    }
+                }
+            }
             w.folder(vol, &dir);
             let entries = match std::fs::read_dir(&dir) {
                 Ok(d) => d,
@@ -339,10 +373,12 @@ fn walk(vol: &Volume, roots: &[PathBuf], tick: &mut dyn FnMut(&Walk)) -> Walk {
                 match e.file_type() {
                     Ok(t) if t.is_symlink() => w.links += 1,
                     Ok(t) if t.is_dir() => subdirs.push(path),
-                    Ok(_) => match e.metadata() {
-                        Ok(m) => w.file(vol, &path, m.len()),
+                    Ok(t) if t.is_file() => match e.metadata() {
+                        Ok(m) => w.file(vol, &path, &m),
                         Err(err) => w.error(&path, err),
                     },
+                    // Pipes, sockets and devices.
+                    Ok(_) => {}
                     Err(err) => w.error(&path, err),
                 }
                 if last.elapsed() >= Duration::from_millis(500) {
@@ -596,16 +632,28 @@ fn run(o: &Opts, cfg: Option<&Config>) -> Result<(), String> {
             return Err(format!("{} and {} are on different volumes", o.paths[0].display(), r.display()));
         }
     }
-    let (_, mut c) = connect(cfg, vol.disk_serial.as_deref())?;
+    let serial = match &vol.disk {
+        Disk::Serial(s) => Some(s.as_str()),
+        Disk::Other(what) => {
+            return Err(format!("{} is on {what}, not on a drive nasdisk serves", o.paths[0].display()));
+        }
+        Disk::Unknown => None,
+    };
+    // On Linux a drive is found from the path whenever the path is on one:
+    // without -c, an unknown disk is not taken to be the only drive served.
+    if serial.is_none() && cfg.is_none() && cfg!(target_os = "linux") {
+        return Err(format!(
+            "{}: name the drive with -c FILE to prefetch these files anyway",
+            vol.unmappable.as_deref().unwrap_or("cannot tell which drive the paths are on")
+        ));
+    }
+    let (_, mut c) = connect(cfg, serial)?;
     let drive = field(&c.hello, "name").map(decode).unwrap_or_default();
     let unit = num(&c.hello, "unit").unwrap_or(64 << 10);
     let size = num(&c.hello, "size").unwrap_or(u64::MAX);
     let line = num(&c.hello, "line").unwrap_or(256 << 10);
-    if let (None, Some(why)) = (cfg, &vol.unmappable) {
-        // Without the disk's serial the drive was picked as the only one.
-        if vol.disk_serial.is_none() {
-            out.say(&format!("note: {why}; the files are read through the file system instead"));
-        }
+    if let Some(why) = &vol.unmappable {
+        out.say(&format!("note: {why}; the files are read through the file system instead"));
     }
 
     // While the walk reads the file system's records, and while files are
@@ -688,6 +736,12 @@ fn run(o: &Opts, cfg: Option<&Config>) -> Result<(), String> {
     ));
     if w.links > 0 {
         out.say(&format!("  {} not followed", plural(w.links, "link", "links")));
+    }
+    if w.mounts > 0 {
+        out.say(&format!(
+            "  {} not entered: other file systems are mounted there",
+            plural(w.mounts, "folder", "folders")
+        ));
     }
     if let Some(e) = &w.first_error {
         out.say(&format!("  {} could not be looked at; the first: {e}", plural(w.errors, "path", "paths")));
@@ -941,15 +995,32 @@ mod tests {
         std::fs::write(dir.join("a/two.bin"), vec![2u8; 5]).unwrap();
         std::fs::write(dir.join("a/b/empty.bin"), b"").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(dir.join("a"), dir.join("link")).unwrap();
+        {
+            std::os::unix::fs::symlink(dir.join("a"), dir.join("link")).unwrap();
+            // A second name for one.bin counts once, and a pipe is left
+            // alone (opening it would wait for a writer).
+            std::fs::hard_link(dir.join("one.bin"), dir.join("a/one-again.bin")).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(dir.join("a/pipe")).status().unwrap().success());
+        }
+        for f in ["one.bin", "a/two.bin"] {
+            std::fs::OpenOptions::new().write(true).open(dir.join(f)).unwrap().sync_all().unwrap();
+        }
         let vol = volume_of(&dir).unwrap();
         let w = walk(&vol, std::slice::from_ref(&dir), &mut |_| {});
-        assert_eq!((w.files, w.folders, w.bytes, w.errors), (3, 3, 10_005, 0));
+        assert_eq!((w.files, w.folders, w.bytes, w.errors, w.mounts), (3, 3, 10_005, 0, 0));
         #[cfg(unix)]
         {
             assert_eq!(w.links, 1);
-            // Nothing is mapped here: files with data are read through.
-            assert_eq!(w.read.len(), 2);
+            if vol.unmappable.is_some() {
+                // Files with data are read through.
+                assert_eq!(w.read.len(), 2, "{:?}", w.read);
+            } else {
+                // Mapped (on Linux, on ext4 or XFS): only a tiny file kept
+                // inside its inode may be read through.
+                assert!(w.read.iter().all(|r| r.1 < 4096), "{:?}", w.read);
+                let mapped: u64 = w.ranges.iter().map(|r| r.1).sum();
+                assert!(mapped >= 10_000, "{mapped} bytes mapped");
+            }
             let done = AtomicU64::new(0);
             let mut buf = vec![0u8; 4096];
             read_through(&dir.join("one.bin"), &mut buf, &done, &AtomicBool::new(false)).unwrap();
