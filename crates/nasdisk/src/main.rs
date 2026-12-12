@@ -135,20 +135,21 @@ them together, as Windows' initiator stalls when responses arrive
 microseconds apart) and tcp_send_chunk (256K; 4K to 64M: the most one
 send call carries, in whole PDUs).
 
-The threads that execute requests (every frontend): worker_wake (recent:
-a request wakes the thread that went idle last, so a light load stays on
-a few threads; oldest: the one idle longest) and worker_spin_us (0; up
+The threads that execute requests (every frontend): worker_spin_us (0; up
 to 1000: one idle thread watches for the next request that many
 microseconds before it sleeps). Replies (nbd and nfs): reply_batching
 (yes: replies that are ready while another one is being sent go out
 together, in one call). The kernel's NBD driver (nbd): nbd_connections
 (1; up to 16 connections, each received by its own kernel thread; with
-more than one, requests a crashed serve held come back only after
-nas_fail_fast + nas_wait + 30 seconds instead of 5), nbd_send_buffer
-(4M; auto, or 64K to 64M: serve's side of each connection) and
-cpu_latency_us (off; 0 to 10000: while requests are in flight, ask the
-CPUs to wake from idle within that many microseconds, through
-/dev/cpu_dma_latency, until 1 s after the last).
+more than one, requests in flight when serve restarts, after a crash, an
+upgrade or service restart, come back only after nas_fail_fast + nas_wait
++ 30 seconds instead of 5), nbd_send_buffer (4M; auto, or 64K to 64M:
+serve's side of each connection) and cpu_latency_us (auto; off, or 0 to
+10000: while requests are in flight, ask the CPUs to wake from idle
+within that many microseconds, through /dev/cpu_dma_latency, until 1 s
+after the last; auto asks for the wake-up time of their shallowest idle
+state that is not a busy loop, which keeps them out of the deeper ones
+without spinning).
 
 serve options:
   --login               Log the initiator in to the disk once it is

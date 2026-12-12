@@ -34,7 +34,7 @@ jobs:
           RAMP: 1
           # The second variant tries the settings that change how serve
           # runs: two connections, a spinning worker, CPUs kept awake.
-          VARIANTS: 'base:worker_wake = oldest, reply_batching = no, nbd_send_buffer = auto; new:nbd_connections = 2, worker_spin_us = 50, cpu_latency_us = 0'
+          VARIANTS: 'base:reply_batching = no, nbd_send_buffer = auto; new:nbd_connections = 2, worker_spin_us = 50, cpu_latency_us = 0'
         run: |
           scripts/speed-linux-docker.sh "$RUNNER_TEMP/speed" | tee "$RUNNER_TEMP/speed.log"
           tail -n 1 "$RUNNER_TEMP/speed.log" | grep -q 'exit code 0$'

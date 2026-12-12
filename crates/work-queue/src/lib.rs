@@ -1,12 +1,13 @@
 //! A queue of work for a fixed group of threads.
 //!
-//! Workers that find nothing to do sleep on a stack, and by default the
-//! worker that went to sleep last is woken first. A light load then stays on
-//! the few threads whose CPUs are still awake, however many threads there
-//! are: waking the longest-idle thread instead, as a condition variable
-//! does, rotates the work over every thread and CPU, and on a quiet machine
-//! each of those CPUs has dropped into a sleep state that takes tens to
-//! hundreds of microseconds to leave.
+//! Workers that find nothing to do sleep on a stack, and the worker that
+//! went to sleep last is woken first. A light load then stays on the few
+//! threads whose CPUs are still awake, however many threads there are:
+//! waking the longest-idle thread instead, as a condition variable does,
+//! rotates the work over every thread and CPU, and on a quiet machine each
+//! of those CPUs has dropped into a sleep state that takes tens to hundreds
+//! of microseconds to leave. (On a Linux test machine that made 4 KiB reads
+//! at queue depth 4 2.3 times slower.)
 //!
 //! A push wakes a worker only when the queue holds more items than there are
 //! workers already on their way to it, so a burst does not wake every
@@ -23,19 +24,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-/// Which sleeping worker a new item wakes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Wake {
-    /// The one that went to sleep last.
-    #[default]
-    Recent,
-    /// The one that has slept longest (what a condition variable does).
-    Oldest,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
-    pub wake: Wake,
     /// How long one worker that has just finished an item keeps looking for
     /// the next before it sleeps; zero: none does.
     pub spin: Duration,
@@ -85,7 +75,7 @@ impl<T> WorkQueue<T> {
             }),
             len: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
-            opts: Options { spin: opts.spin.min(MAX_SPIN), ..opts },
+            opts: Options { spin: opts.spin.min(MAX_SPIN) },
         }
     }
 
@@ -123,10 +113,7 @@ impl<T> WorkQueue<T> {
     /// Takes a sleeping worker off the stack and counts it as searching;
     /// the caller unparks it once the lock is released.
     fn wake_one(&self, st: &mut State<T>) -> Option<Arc<Waiter>> {
-        let w = match self.opts.wake {
-            Wake::Recent => st.asleep.pop_back(),
-            Wake::Oldest => st.asleep.pop_front(),
-        }?;
+        let w = st.asleep.pop_back()?;
         st.searching += 1;
         w.woken.store(true, Release);
         Some(w)
@@ -259,8 +246,8 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::mpsc;
 
-    fn opts(wake: Wake, spin_us: u64) -> Options {
-        Options { wake, spin: Duration::from_micros(spin_us) }
+    fn opts(spin_us: u64) -> Options {
+        Options { spin: Duration::from_micros(spin_us) }
     }
 
     /// Starts `n` workers that add every item they take to a sum and report
@@ -294,7 +281,7 @@ mod tests {
 
     #[test]
     fn every_item_is_taken_once_with_any_options() {
-        for o in [opts(Wake::Recent, 0), opts(Wake::Oldest, 0), opts(Wake::Recent, 50), opts(Wake::Oldest, 200)] {
+        for o in [opts(0), opts(50), opts(200)] {
             let q = Arc::new(WorkQueue::new(o));
             let sum = Arc::new(AtomicU64::new(0));
             let hs = workers(&q, 8, &sum);
@@ -330,7 +317,7 @@ mod tests {
         // One item at a time, each pushed only after the last was taken: a
         // lost wake-up leaves an item in the queue with every worker
         // asleep, and the wait below times out.
-        for o in [opts(Wake::Recent, 0), opts(Wake::Oldest, 0), opts(Wake::Recent, 20)] {
+        for o in [opts(0), opts(20)] {
             let q = Arc::new(WorkQueue::new(o));
             let sum = Arc::new(AtomicU64::new(0));
             let hs = workers(&q, 4, &sum);
@@ -352,11 +339,11 @@ mod tests {
 
     #[test]
     fn a_light_load_stays_on_the_most_recent_worker() {
-        // Items one at a time to 8 sleeping workers: with Recent, the
-        // worker that just went back to sleep takes the next one; with
-        // Oldest, they take turns.
-        for (wake, most) in [(Wake::Recent, 190), (Wake::Oldest, 40)] {
-            let q = Arc::new(WorkQueue::new(opts(wake, 0)));
+        // Items one at a time to 8 sleeping workers: the worker that just
+        // went back to sleep takes the next one (a condition variable makes
+        // them take turns).
+        {
+            let q = Arc::new(WorkQueue::new(opts(0)));
             let (tx, rx) = mpsc::channel();
             let hs: Vec<_> = (0..8)
                 .map(|i| {
@@ -382,16 +369,13 @@ mod tests {
                 h.join().unwrap();
             }
             let top = *by.iter().max().unwrap();
-            match wake {
-                Wake::Recent => assert!(top >= most, "{wake:?}: {by:?}"),
-                Wake::Oldest => assert!(top <= most, "{wake:?}: {by:?}"),
-            }
+            assert!(top >= 190, "{by:?}");
         }
     }
 
     #[test]
     fn a_push_wakes_no_one_for_an_item_a_woken_worker_will_take() {
-        let q = Arc::new(WorkQueue::new(opts(Wake::Recent, 0)));
+        let q = Arc::new(WorkQueue::new(opts(0)));
         let sum = Arc::new(AtomicU64::new(0));
         let hs = workers(&q, 4, &sum);
         // Two pushes under one look: the first wakes a worker, the second
@@ -453,7 +437,7 @@ mod tests {
 
     #[test]
     fn a_spinning_worker_takes_the_next_item_without_a_wake_up() {
-        let q = Arc::new(WorkQueue::new(opts(Wake::Recent, 1000)));
+        let q = Arc::new(WorkQueue::new(opts(1000)));
         let sum = Arc::new(AtomicU64::new(0));
         let hs = workers(&q, 2, &sum);
         q.push(1);
@@ -481,7 +465,7 @@ mod tests {
 
     #[test]
     fn spin_time_is_capped() {
-        let q: WorkQueue<()> = WorkQueue::new(Options { wake: Wake::Recent, spin: Duration::from_secs(5) });
+        let q: WorkQueue<()> = WorkQueue::new(Options { spin: Duration::from_secs(5) });
         assert_eq!(q.options().spin, MAX_SPIN);
     }
 }

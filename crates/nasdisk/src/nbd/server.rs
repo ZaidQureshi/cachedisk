@@ -573,8 +573,8 @@ mod tests {
     fn each_connection_gets_the_replies_of_its_own_requests() {
         for (batching, queue) in [
             (true, work_queue::Options::default()),
-            (false, work_queue::Options { wake: work_queue::Wake::Oldest, spin: Duration::ZERO }),
-            (true, work_queue::Options { wake: work_queue::Wake::Recent, spin: Duration::from_micros(100) }),
+            (false, work_queue::Options { spin: Duration::ZERO }),
+            (true, work_queue::Options { spin: Duration::from_micros(100) }),
         ] {
             let (ks, s) = setup_many(4, Tuning { workers: 3, queue, batching, ..Tuning::default() });
             // Each connection writes its own 64 KiB blocks, then reads them

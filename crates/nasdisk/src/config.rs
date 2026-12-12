@@ -151,8 +151,7 @@ pub struct Config {
     /// the time when a send carried megabytes, which made 1 MiB reads 3
     /// times slower.
     pub tcp_send_chunk: usize,
-    /// How the worker threads take requests: which sleeping worker a new
-    /// request wakes (`worker_wake`), and how long one that has just
+    /// How the worker threads take requests: how long one that has just
     /// finished a request looks for the next before it sleeps
     /// (`worker_spin_us`).
     pub queue: work_queue::Options,
@@ -169,11 +168,23 @@ pub struct Config {
     /// timer then has to outlast the longest wait for the NAS.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub nbd_connections: usize,
-    /// While requests are in flight, the CPUs are asked to wake within this
-    /// many microseconds (Linux PM QoS, /dev/cpu_dma_latency); `None`: no
-    /// such request.
+    /// What the CPUs are asked while requests are in flight (Linux PM QoS,
+    /// /dev/cpu_dma_latency).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub cpu_latency_us: Option<u32>,
+    pub cpu_latency_us: CpuWake,
+}
+
+/// How soon the CPUs are asked to wake from idle while the drive is busy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuWake {
+    /// No request: they sleep as usual.
+    Off,
+    /// As soon as their shallowest idle state that is not a busy loop
+    /// allows: they stay out of the deeper states, and do not spin.
+    Auto,
+    /// Within this many microseconds.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Within(u32),
 }
 
 /// The NBD connections' send buffer unless set.
@@ -236,7 +247,10 @@ impl Config {
         let mut reply_batching = true;
         let mut nbd_send_buffer = Some(DEFAULT_NBD_SEND_BUFFER);
         let mut nbd_connections = 1usize;
-        let mut cpu_latency_us = None;
+        // Waking from the deeper idle states took most of a read's time on
+        // the test machine: without them 4 KiB reads at queue depth 4 were
+        // 2.6 times as fast, 1 MiB reads 1.9 times.
+        let mut cpu_latency_us = CpuWake::Auto;
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -342,13 +356,6 @@ impl Config {
                     }
                     tcp_send_chunk = b as usize;
                 }
-                "worker_wake" => {
-                    queue.wake = match v.to_ascii_lowercase().as_str() {
-                        "recent" => work_queue::Wake::Recent,
-                        "oldest" => work_queue::Wake::Oldest,
-                        _ => return Err(at("worker_wake must be recent or oldest".into())),
-                    }
-                }
                 "worker_spin_us" => {
                     let us: u64 = number(k, v).map_err(at)?;
                     if us > work_queue::MAX_SPIN.as_micros() as u64 {
@@ -379,13 +386,16 @@ impl Config {
                 }
                 "cpu_latency_us" => {
                     cpu_latency_us = if v.eq_ignore_ascii_case("off") {
-                        None
+                        CpuWake::Off
+                    } else if v.eq_ignore_ascii_case("auto") {
+                        CpuWake::Auto
                     } else {
-                        let us: u32 = number(k, v).map_err(at)?;
+                        let us: u32 = number(k, v)
+                            .map_err(|_| at("cpu_latency_us must be auto, off, or 0 to 10000 microseconds".into()))?;
                         if us > 10_000 {
-                            return Err(at("cpu_latency_us must be off, or 0 to 10000 microseconds".into()));
+                            return Err(at("cpu_latency_us must be auto, off, or 0 to 10000 microseconds".into()));
                         }
-                        Some(us)
+                        CpuWake::Within(us)
                     }
                 }
                 "tcp_send_buffer" => {
@@ -631,26 +641,28 @@ mod tests {
         // The switches of the speed tests that did not help are gone.
         assert!(parse(&format!("{base}tcp_quick_ack = yes")).is_err());
         assert!(parse(&format!("{base}priority = high")).is_err());
+        assert!(parse(&format!("{base}worker_wake = oldest")).is_err());
     }
 
     #[test]
     fn worker_and_reply_settings() {
         let base = "nas_serial = a\ncache_path = x\n";
         let c = parse(base).unwrap();
-        assert_eq!(c.queue, work_queue::Options { wake: work_queue::Wake::Recent, spin: Duration::ZERO });
+        assert_eq!(c.queue, work_queue::Options { spin: Duration::ZERO });
         assert!(c.reply_batching);
-        assert_eq!((c.nbd_send_buffer, c.nbd_connections, c.cpu_latency_us), (Some(4 << 20), 1, None));
+        assert_eq!((c.nbd_send_buffer, c.nbd_connections, c.cpu_latency_us), (Some(4 << 20), 1, CpuWake::Auto));
         let c = parse(&format!(
-            "{base}worker_wake = Oldest\nworker_spin_us = 200\nreply_batching = no\nnbd_send_buffer = auto\n\
+            "{base}worker_spin_us = 200\nreply_batching = no\nnbd_send_buffer = auto\n\
              nbd_connections = 4\ncpu_latency_us = 0"
         ))
         .unwrap();
-        assert_eq!(c.queue, work_queue::Options { wake: work_queue::Wake::Oldest, spin: Duration::from_micros(200) });
+        assert_eq!(c.queue, work_queue::Options { spin: Duration::from_micros(200) });
         assert!(!c.reply_batching);
-        assert_eq!((c.nbd_send_buffer, c.nbd_connections, c.cpu_latency_us), (None, 4, Some(0)));
+        assert_eq!((c.nbd_send_buffer, c.nbd_connections, c.cpu_latency_us), (None, 4, CpuWake::Within(0)));
         let c = parse(&format!("{base}nbd_send_buffer = 16M\ncpu_latency_us = off")).unwrap();
-        assert_eq!((c.nbd_send_buffer, c.cpu_latency_us), (Some(16 << 20), None));
-        assert!(parse(&format!("{base}worker_wake = lifo")).unwrap_err().contains("recent or oldest"));
+        assert_eq!((c.nbd_send_buffer, c.cpu_latency_us), (Some(16 << 20), CpuWake::Off));
+        assert_eq!(parse(&format!("{base}cpu_latency_us = Auto")).unwrap().cpu_latency_us, CpuWake::Auto);
+        assert!(parse(&format!("{base}cpu_latency_us = soon")).unwrap_err().contains("auto, off"));
         assert!(parse(&format!("{base}worker_spin_us = 1001")).unwrap_err().contains("1000"));
         assert!(parse(&format!("{base}nbd_connections = 0")).unwrap_err().contains("1 to 16"));
         assert!(parse(&format!("{base}nbd_connections = 17")).is_err());

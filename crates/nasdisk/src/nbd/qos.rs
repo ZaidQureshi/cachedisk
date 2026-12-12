@@ -8,10 +8,15 @@
 //! states; a second after the last request it lets go, and the CPUs sleep as
 //! usual. The interface is the whole system's: every CPU stays shallower
 //! while it is held.
+//!
+//! By default the time is that of the shallowest idle state that is not a
+//! busy loop (WFI on Arm, C1 on x86): asking for less would keep x86 CPUs
+//! spinning in their POLL state.
 
 use iscsi_target::{info, warn};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -36,6 +41,30 @@ struct Inner {
 pub(crate) struct CpuLatency {
     inner: Arc<Inner>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// The wake-up time, in microseconds, of CPU 0's shallowest idle state that
+/// is enabled and not a busy loop; `None` when the system lists none (no
+/// idle states to keep the CPUs out of).
+pub(crate) fn shallowest_idle_us() -> Option<u32> {
+    shallowest_in(Path::new("/sys/devices/system/cpu/cpu0/cpuidle"))
+}
+
+fn shallowest_in(dir: &Path) -> Option<u32> {
+    let mut best: Option<u32> = None;
+    for e in fs::read_dir(dir).ok()?.flatten() {
+        if !e.file_name().to_string_lossy().starts_with("state") {
+            continue;
+        }
+        let read = |f: &str| fs::read_to_string(e.path().join(f)).map(|s| s.trim().to_string()).unwrap_or_default();
+        if read("name") == "POLL" || read("disable") == "1" {
+            continue;
+        }
+        if let Ok(us) = read("latency").parse::<u32>() {
+            best = Some(best.map_or(us, |b| b.min(us)));
+        }
+    }
+    best
 }
 
 fn hold(us: u32) -> io::Result<File> {
@@ -116,5 +145,47 @@ fn run(inner: &Inner) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(dir: &Path, i: u32, name: &str, latency: u32, disable: bool) {
+        let d = dir.join(format!("state{i}"));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("name"), format!("{name}\n")).unwrap();
+        fs::write(d.join("latency"), format!("{latency}\n")).unwrap();
+        fs::write(d.join("disable"), if disable { "1\n" } else { "0\n" }).unwrap();
+    }
+
+    #[test]
+    fn the_shallowest_idle_state_that_does_not_spin() {
+        let root = std::env::temp_dir().join(format!("nasdisk-cpuidle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // x86: POLL is skipped, C1 is the one.
+        let x86 = root.join("x86");
+        for (i, (name, lat)) in [("POLL", 0), ("C1", 1), ("C1E", 2), ("C6", 170)].into_iter().enumerate() {
+            state(&x86, i as u32, name, lat, false);
+        }
+        assert_eq!(shallowest_in(&x86), Some(1));
+        // Arm with ACPI LPI states: WFI is state 0.
+        let arm = root.join("arm");
+        for (i, lat) in [1, 42, 231, 433].into_iter().enumerate() {
+            state(&arm, i as u32, &format!("LPI-{i}"), lat, false);
+        }
+        assert_eq!(shallowest_in(&arm), Some(1));
+        // A disabled state does not count.
+        let off = root.join("off");
+        state(&off, 0, "POLL", 0, false);
+        state(&off, 1, "C1", 1, true);
+        state(&off, 2, "C1E", 2, false);
+        assert_eq!(shallowest_in(&off), Some(2));
+        // No idle states at all.
+        assert_eq!(shallowest_in(&root.join("none")), None);
+        state(&root.join("poll"), 0, "POLL", 0, false);
+        assert_eq!(shallowest_in(&root.join("poll")), None);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -22,7 +22,7 @@ mod netlink;
 mod qos;
 pub(crate) mod server;
 
-use crate::config::Config;
+use crate::config::{Config, CpuWake};
 use iscsi_target::{info, warn, TargetStats};
 use nasdisk_engine::Engine;
 use server::Server;
@@ -197,7 +197,12 @@ impl Nbd {
             Some(n) => n,
             None => cfg.nbd_connections,
         };
-        let qos = match cfg.cpu_latency_us.map(qos::CpuLatency::start) {
+        let us = match cfg.cpu_latency_us {
+            CpuWake::Off => None,
+            CpuWake::Within(us) => Some(us),
+            CpuWake::Auto => qos::shallowest_idle_us(),
+        };
+        let qos = match us.map(qos::CpuLatency::start) {
             Some(Ok(q)) => Some(Arc::new(q)),
             Some(Err(e)) => {
                 warn!("cannot keep the CPUs awake while the drive is busy: {e}");
