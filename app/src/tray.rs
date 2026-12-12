@@ -166,8 +166,15 @@ fn nas_down_for(nas: &str) -> Option<u64> {
 pub struct Notice {
     pub title: String,
     pub body: String,
-    /// Something is wrong (a warning icon), rather than news.
-    pub problem: bool,
+    /// The icon it shows: the tray's, in the state it tells of.
+    pub icon: Icon,
+}
+
+impl Notice {
+    /// Something is wrong (it may make a sound), rather than news.
+    pub fn warns(&self) -> bool {
+        matches!(self.icon, Icon::Waiting | Icon::Problem)
+    }
 }
 
 /// After how long without the NAS a drive's tray says so.
@@ -205,7 +212,7 @@ impl Watch {
                     body: "Writes, and reads of what the cache holds, go on. Other reads wait until the NAS is \
                            back. nasdisk keeps trying."
                         .into(),
-                    problem: true,
+                    icon: Icon::Waiting,
                 });
             } else if told.nas_lost && up {
                 told.nas_lost = false;
@@ -217,7 +224,7 @@ impl Watch {
                     } else {
                         "Everything works as before.".into()
                     },
-                    problem: false,
+                    icon: if unsent > 0 { Icon::Sending } else { Icon::Well },
                 });
             } else if !running {
                 told.nas_lost = false;
@@ -231,7 +238,7 @@ impl Watch {
                         || "Its service failed. Open nasdisk to see more.".into(),
                         |e| format!("{}. Open nasdisk to see more.", e.trim_end_matches('.')),
                     ),
-                    problem: true,
+                    icon: Icon::Problem,
                 });
             }
             told.stopped = stopped;
@@ -240,7 +247,7 @@ impl Watch {
                 out.push(Notice {
                     title: format!("{} is not responding", v.title),
                     body: "It has not reported for a while: nasdisk may be stuck. Open nasdisk to see more.".into(),
-                    problem: true,
+                    icon: Icon::Problem,
                 });
             }
             told.stuck = stuck;
@@ -410,7 +417,7 @@ pub fn welcome() -> Notice {
         body: "Windows may keep its icon under the ^ arrow in the taskbar. Drag it next to the clock to keep your \
                drives in sight."
             .into(),
-        problem: false,
+        icon: Icon::Well,
     }
 }
 
@@ -573,12 +580,15 @@ mod tests {
         let n = w.look(&[drive("games", "running", "down for 31 s (timed out)", 0)], NOW);
         assert_eq!(n.len(), 1);
         assert_eq!(n[0].title, "Games (G:) cannot reach the NAS");
-        assert!(n[0].problem);
+        // Amber, as the tray: the drive works on, waiting for the NAS.
+        assert_eq!(n[0].icon, Icon::Waiting);
+        assert!(n[0].warns());
         assert!(w.look(&[drive("games", "running", "down for 90 s (timed out)", 0)], NOW).is_empty());
         let n = w.look(&[drive("games", "running", "up", 3 << 30)], NOW);
         assert_eq!(n[0].title, "Games (G:) reached the NAS again");
         assert_eq!(n[0].body, "3 GiB written meanwhile is on its way to the NAS.");
-        assert!(!n[0].problem);
+        assert_eq!(n[0].icon, Icon::Sending);
+        assert!(!n[0].warns());
         assert!(w.look(std::slice::from_ref(&well), NOW).is_empty());
         // Stopped by an error, once.
         let mut failed = drive("games", "stopped", "", 0);
@@ -586,11 +596,13 @@ mod tests {
         let n = w.look(&[failed.clone()], NOW);
         assert_eq!(n[0].title, "Games (G:) stopped");
         assert_eq!(n[0].body, "the NAS volume is gone. Open nasdisk to see more.");
+        assert_eq!(n[0].icon, Icon::Problem);
         assert!(w.look(&[failed], NOW).is_empty());
         // Not responding, once.
         let mut stale = well.clone();
         stale.status.as_mut().unwrap().updated_unix = Some(NOW - 60);
-        assert_eq!(w.look(&[stale.clone()], NOW)[0].title, "Games (G:) is not responding");
+        let n = w.look(&[stale.clone()], NOW);
+        assert_eq!((n[0].title.as_str(), n[0].icon), ("Games (G:) is not responding", Icon::Problem));
         assert!(w.look(&[stale], NOW).is_empty());
         assert!(w.look(&[well], NOW).is_empty());
     }

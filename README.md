@@ -1,3 +1,5 @@
+<img src="docs/icon.svg" alt="" width="96" height="96" align="right">
+
 # nasdisk
 
 nasdisk gives a computer one ordinary local disk that is really stored on a

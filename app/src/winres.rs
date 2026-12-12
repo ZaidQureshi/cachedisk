@@ -1,8 +1,9 @@
-//! A Windows resource file (`.res`) with nasdisk's icon and the program's
-//! version information, which the linker puts in `nasdisk-app.exe`: the
-//! Start menu, the taskbar, File Explorer and Installed apps show that icon,
-//! and Task Manager and notifications that description. The build script
-//! (build.rs) writes it, so no resource compiler is needed.
+//! A Windows resource file (`.res`) with nasdisk's icon and a program's
+//! version information, which the linker puts in `nasdisk-app.exe` and
+//! `nasdisk.exe`: the Start menu, the taskbar, File Explorer and Installed
+//! apps show that icon, and Task Manager, notifications and the permission
+//! prompt that description. The build scripts (app/build.rs and
+//! crates/nasdisk/build.rs) write it, so no resource compiler is needed.
 //!
 //! The format: <https://learn.microsoft.com/windows/win32/menurc/resourceheader>,
 //! `RT_GROUP_ICON` (`GRPICONDIR`) and `VS_VERSIONINFO`.
@@ -72,9 +73,7 @@ fn resource(out: &mut Vec<u8>, kind: u16, name: u16, flags: u16, language: u16, 
 }
 
 fn pad(out: &mut Vec<u8>) {
-    while !out.len().is_multiple_of(4) {
-        out.push(0);
-    }
+    out.resize(out.len().div_ceil(4) * 4, 0);
 }
 
 /// An icon image as Windows keeps it: a bitmap header (twice the height:

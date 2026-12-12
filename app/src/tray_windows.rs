@@ -967,11 +967,11 @@ impl Tray {
         fill(&mut d.szTip, &self.view.tooltip);
         fill(&mut d.szInfoTitle, &n.title);
         fill(&mut d.szInfo, &n.body);
-        d.hBalloonIcon = self.icon(if n.problem { Icon::Problem } else { Icon::Well }, size);
+        d.hBalloonIcon = self.icon(n.icon, size);
         d.dwInfoFlags = NIIF_USER
             | NIIF_LARGE_ICON
             | if asked { 0 } else { NIIF_RESPECT_QUIET_TIME }
-            | if n.problem { 0 } else { NIIF_NOSOUND };
+            | if n.warns() { 0 } else { NIIF_NOSOUND };
         // SAFETY: as in add_icon.
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
         self.noticed = true;
@@ -1002,12 +1002,12 @@ impl Tray {
                         Ok(text) => Notice {
                             title: format!("{title} is {}", if mount { "mounted" } else { "unmounted" }),
                             body: sentence(&text),
-                            problem: false,
+                            icon: Icon::Well,
                         },
                         Err(e) => Notice {
                             title: format!("{title} did not {}", if mount { "mount" } else { "unmount" }),
                             body: sentence(&e),
-                            problem: true,
+                            icon: Icon::Problem,
                         },
                     };
                     self.queue(n, true);
@@ -1045,7 +1045,10 @@ impl Tray {
             }
         };
         if let Some(e) = failed {
-            self.queue(Notice { title: "nasdisk could not do that".into(), body: sentence(&e), problem: true }, true);
+            self.queue(
+                Notice { title: "nasdisk could not do that".into(), body: sentence(&e), icon: Icon::Problem },
+                true,
+            );
         }
     }
 

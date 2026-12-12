@@ -193,11 +193,21 @@ jobs:
           grep -q "^nasdisk-app: tray: icon: " tray-smoke.txt
           grep -q "^nasdisk-app: tray: menu with " tray-smoke.txt
           grep -q "^nasdisk-app: tray: icons drawn for each state" tray-smoke.txt
-      - name: The program file has nasdisk's icon and description (Windows)
+      - name: The program files have nasdisk's icon and description (Windows)
         if: runner.os == 'Windows'
-        working-directory: app
-        shell: pwsh
+        # Windows PowerShell: System.Drawing reads the icon File Explorer shows.
+        shell: powershell
         run: |
-          $v = (Get-Item target/debug/nasdisk-app.exe).VersionInfo
-          "$($v.FileDescription) $($v.FileVersion) ($($v.OriginalFilename))"
-          if ($v.FileDescription -ne 'nasdisk' -or $v.OriginalFilename -ne 'nasdisk-app.exe') { throw 'nasdisk-app.exe has no version information: build.rs did not link its .res file' }
+          Add-Type -AssemblyName System.Drawing
+          foreach ($exe in 'app/target/debug/nasdisk-app.exe', 'target/debug/nasdisk.exe') {
+            $name = Split-Path $exe -Leaf
+            $v = (Get-Item $exe).VersionInfo
+            "$($v.FileDescription) $($v.FileVersion) ($($v.OriginalFilename))"
+            if ($v.FileDescription -ne 'nasdisk' -or $v.OriginalFilename -ne $name) { throw "$name has no version information: its build.rs did not link the .res file" }
+            # The icon Windows shows for the file: the label, dark, with the
+            # green $ in the middle.
+            $icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path $exe).Path).ToBitmap()
+            $middle = $icon.GetPixel($icon.Width / 2, $icon.Height / 2)
+            "  icon $($icon.Width) px, middle $middle"
+            if ($middle.G -lt 200 -or $middle.R -gt 100) { throw "$name does not show nasdisk's icon" }
+          }

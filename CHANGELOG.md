@@ -25,6 +25,11 @@ First public release.
   bigger on the NAS, and removes it. It installs itself and nasdisk in
   Program Files, with a Start menu entry and an entry under Installed
   apps. Built with egui; it never runs with administrator rights.
+- An icon by the clock (Windows): how the drives are at a glance (all
+  well, sending writes, waiting for the NAS, a problem), mount and unmount
+  from its menu, and notifications when a drive loses the NAS or stops.
+- nasdisk's icon, a drive's label with a green $, on the app, the icon by
+  the clock and both program files.
 - Commands behind the app, for scripts too: `drives`, `local-disks` and
   `nas-find` (with `--json`), `setup`, `remove`, `resize-cache`, `grow`,
   `image-grow`, `mount`, `unmount`, `allow-mount`, `app-install` and

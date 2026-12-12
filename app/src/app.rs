@@ -6,6 +6,7 @@
 //! picks the answers up as they come.
 
 use crate::backend::{Backend, CacheChange, Contents, Install, NasAddress, NasVolume, Plan, TrayState};
+use crate::icon;
 use crate::model::{DriveInfo, LocalDisk, Status};
 use crate::theme;
 use crate::view::{self, drive_view, Bar, DriveView, Health};
@@ -315,6 +316,9 @@ pub struct App {
     tray: Option<TrayState>,
     /// A change to them is on its way.
     tray_pending: bool,
+    /// nasdisk's icon beside its name, drawn for the screen's pixels: how
+    /// many it is wide, and the picture.
+    mark: Option<(u32, egui::TextureHandle)>,
 }
 
 impl App {
@@ -362,6 +366,7 @@ impl App {
             uninstall_seen: false,
             tray: None,
             tray_pending: false,
+            mark: None,
         }
     }
 
@@ -619,6 +624,9 @@ impl App {
                 }
                 ui.add_space(4.0);
             }
+            if self.screen == Screen::Drives {
+                self.mark(ui);
+            }
             let title = match &self.screen {
                 Screen::Drives => "nasdisk".to_string(),
                 Screen::Add => "Add a drive".to_string(),
@@ -632,6 +640,22 @@ impl App {
                 }
             });
         });
+    }
+
+    /// nasdisk's icon, beside its name: drawn at the screen's own pixels,
+    /// so that it is as sharp as the one by the clock.
+    fn mark(&mut self, ui: &mut Ui) {
+        const SIDE: f32 = 24.0;
+        let per_point = ui.ctx().pixels_per_point();
+        let pixels = (SIDE * per_point).round() as u32;
+        if self.mark.as_ref().is_none_or(|(at, _)| *at != pixels) {
+            let i = icon::app(pixels);
+            let image = egui::ColorImage::from_rgba_unmultiplied([i.size as usize; 2], &i.rgba);
+            self.mark = Some((pixels, ui.ctx().load_texture("nasdisk-icon", image, egui::TextureOptions::LINEAR)));
+        }
+        if let Some((_, picture)) = &self.mark {
+            ui.add(egui::Image::new((picture.id(), egui::Vec2::splat(pixels as f32 / per_point))));
+        }
     }
 
     fn open_add(&mut self) {
