@@ -1,0 +1,76 @@
+# Installs, runs and removes the Linux packages (.deb, .rpm, Arch
+# .pkg.tar.zst) on the distributions they are for. Called by the Linux
+# packages workflow (pull requests) and by the release, with the name of
+# the artifacts that hold the packages: PREFIX + x86_64 / arm64.
+name: Linux package install test
+
+on:
+  workflow_call:
+    inputs:
+      artifact-prefix:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: install (${{ matrix.image }}, ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64, image: 'debian:12' }
+          - { runner: ubuntu-24.04, arch: x86_64, image: 'debian:13' }
+          - { runner: ubuntu-24.04, arch: x86_64, image: 'ubuntu:22.04' }
+          - { runner: ubuntu-24.04, arch: x86_64, image: 'ubuntu:24.04' }
+          - { runner: ubuntu-24.04, arch: x86_64, image: 'fedora:latest' }
+          - { runner: ubuntu-24.04, arch: x86_64, image: 'rockylinux/rockylinux:9' }
+          - { runner: ubuntu-24.04, arch: x86_64, image: 'almalinux:10' }
+          - { runner: ubuntu-24.04, arch: x86_64, image: 'archlinux:latest' }
+          - { runner: ubuntu-24.04-arm, arch: arm64, image: 'debian:12' }
+          - { runner: ubuntu-24.04-arm, arch: arm64, image: 'ubuntu:24.04' }
+          - { runner: ubuntu-24.04-arm, arch: arm64, image: 'fedora:latest' }
+          - { runner: ubuntu-24.04-arm, arch: arm64, image: 'rockylinux/rockylinux:9' }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.artifact-prefix }}${{ matrix.arch }}
+          path: dist
+      - name: Install, run and remove
+        run: |
+          set -eux
+          cd dist
+          ls -l
+          if command -v apt-get > /dev/null; then
+            apt-get update -qq
+            apt-get install -y ./nasdisk_*.deb
+            nasdisk --version
+            nasdisk --help > /dev/null
+            test -x /usr/bin/nasdisk
+            test -f /usr/share/doc/nasdisk/copyright
+            dpkg -s nasdisk
+            apt-get remove -y nasdisk
+          elif command -v dnf > /dev/null; then
+            dnf install -y ./nasdisk-*.rpm
+            nasdisk --version
+            nasdisk --help > /dev/null
+            rpm -qi nasdisk
+            rpm -V nasdisk
+            dnf remove -y nasdisk
+          elif command -v pacman > /dev/null; then
+            pacman -Syu --noconfirm
+            pacman -U --noconfirm ./nasdisk-*.pkg.tar.zst
+            nasdisk --version
+            nasdisk --help > /dev/null
+            pacman -Qi nasdisk
+            pacman -Qkk nasdisk
+            pacman -R --noconfirm nasdisk
+          else
+            echo "no package manager found" >&2
+            exit 1
+          fi
+          if command -v nasdisk; then echo 'nasdisk is still installed' >&2; exit 1; fi

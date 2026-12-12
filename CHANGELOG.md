@@ -1,8 +1,33 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.2.0
 
-First public release.
+The first published release. (Version 0.1.0 was tagged but never
+published; everything in it is here.)
+
+- Faster cached reads on Windows: the cache file is read with several
+  requests in flight, answers that are ready together go out in one send
+  (`tcp_coalesce_us`), sends are cut at 256 KiB (`tcp_send_chunk`), and
+  the loopback connection gets an 8 MiB send buffer. 4 KiB reads at queue
+  depth 4 went from about 12,000 to 25,000 a second, 1 MiB reads from
+  about 1,000 to 4,400 MiB/s.
+- Faster cached reads on Linux and macOS: one shared work queue that wakes
+  the most recently idle thread, small replies batched into one send, a
+  4 MiB send buffer on each NBD connection, 32 NBD workers, and on Linux
+  the CPUs kept out of their deep idle states while requests are in
+  flight (`cpu_latency_us`). 4 KiB reads at queue depth 4 went from 9,300
+  to 54,000 a second, 1 MiB reads from 2,500 to
+  4,800 MiB/s.
+- Settings for several connections: `nbd_connections` (Linux, kernel to
+  serve) and `iscsi_connections` (MC/S, Windows' initiator to serve); both
+  default to 1.
+- Linux packages: .deb (Debian, Ubuntu), .rpm (Fedora, RHEL and its
+  rebuilds) and Arch Linux packages, installed and run on each of those
+  distributions before a release is drafted. A packaged nasdisk's service
+  runs /usr/bin/nasdisk, so package upgrades reach it.
+- `scripts/speed-linux.sh`: the cached-read speed test on Linux, against
+  a RAM disk target or a real NAS volume.
+- Performance results in the README and on the website.
 
 - User-mode iSCSI target on 127.0.0.1 for the Windows inbox initiator; no
   kernel driver.

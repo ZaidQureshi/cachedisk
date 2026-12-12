@@ -1,0 +1,62 @@
+# Builds the Linux packages (.deb, .rpm, Arch .pkg.tar.zst) the way the
+# release does (scripts/package-linux.sh, on Ubuntu 22.04 for glibc 2.34),
+# then installs, runs and removes each on the distributions it is for.
+# The release workflow runs the same install test before it drafts a
+# release.
+name: Linux packages
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/package-linux.sh'
+      - '.github/workflows/linux-package-install.yml'
+      - '.github/workflows/linux-packages.yml'
+      - 'crates/nasdisk/src/systemd.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (linux-${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    steps:
+      - name: Build tools
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ca-certificates curl gcc libc6-dev binutils git rpm libarchive-tools zstd > /dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: cargo build --release --locked -p nasdisk
+      - name: Package
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          scripts/package-linux.sh target/release/nasdisk "$version" ${{ matrix.arch }} dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  install:
+    needs: build
+    uses: ./.github/workflows/linux-package-install.yml
+    with:
+      artifact-prefix: packages-
