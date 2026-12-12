@@ -206,14 +206,13 @@ impl Drop for Conn {
 pub(crate) struct Tuning {
     /// Threads for reads, and as many for writes and commits.
     pub workers: usize,
-    pub queue: work_queue::Options,
     /// Replies that wait for the same connection go out together.
     pub batching: bool,
 }
 
 impl Default for Tuning {
     fn default() -> Tuning {
-        Tuning { workers: 2, queue: work_queue::Options::default(), batching: true }
+        Tuning { workers: 2, batching: true }
     }
 }
 
@@ -311,8 +310,8 @@ impl Server {
             size: engine.virtual_size(),
             engine,
             id,
-            reads: WorkQueue::new(tuning.queue),
-            others: WorkQueue::new(tuning.queue),
+            reads: WorkQueue::new(),
+            others: WorkQueue::new(),
             queued: Mutex::new(0),
             queued_cv: Condvar::new(),
             stopping: AtomicBool::new(false),

@@ -75,7 +75,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Tuning {
     /// Threads for reads, and as many for the other requests.
     pub workers: usize,
-    pub queue: work_queue::Options,
     /// Replies that wait for the same connection go out together.
     pub batching: bool,
     /// Our end's socket send buffer; `None`: the system's default.
@@ -86,7 +85,7 @@ pub(crate) struct Tuning {
 
 impl Default for Tuning {
     fn default() -> Tuning {
-        Tuning { workers: 2, queue: work_queue::Options::default(), batching: true, send_buffer: None, qos: None }
+        Tuning { workers: 2, batching: true, send_buffer: None, qos: None }
     }
 }
 
@@ -204,8 +203,8 @@ impl Server {
         let shared = Arc::new(Shared {
             engine,
             conns,
-            reads: WorkQueue::new(tuning.queue),
-            others: WorkQueue::new(tuning.queue),
+            reads: WorkQueue::new(),
+            others: WorkQueue::new(),
             replied,
             held: AtomicUsize::new(0),
             queued: Mutex::new(0),
@@ -571,12 +570,8 @@ mod tests {
 
     #[test]
     fn each_connection_gets_the_replies_of_its_own_requests() {
-        for (batching, queue) in [
-            (true, work_queue::Options::default()),
-            (false, work_queue::Options { spin: Duration::ZERO }),
-            (true, work_queue::Options { spin: Duration::from_micros(100) }),
-        ] {
-            let (ks, s) = setup_many(4, Tuning { workers: 3, queue, batching, ..Tuning::default() });
+        for batching in [true, false] {
+            let (ks, s) = setup_many(4, Tuning { workers: 3, batching, ..Tuning::default() });
             // Each connection writes its own 64 KiB blocks, then reads them
             // all back at once; all four at the same time.
             let threads: Vec<_> = ks

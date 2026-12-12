@@ -19,7 +19,6 @@ use crate::parse_size;
 use nasdisk_engine::IoMode;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// How nasdisk logs in to the NAS: on Windows the login the service makes
 /// when Windows has no session to it; elsewhere the login of nasdisk's own
@@ -151,10 +150,6 @@ pub struct Config {
     /// the time when a send carried megabytes, which made 1 MiB reads 3
     /// times slower.
     pub tcp_send_chunk: usize,
-    /// How the worker threads take requests: how long one that has just
-    /// finished a request looks for the next before it sleeps
-    /// (`worker_spin_us`).
-    pub queue: work_queue::Options,
     /// Replies that wait for the same connection go out together (NBD and
     /// NFS).
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -222,7 +217,7 @@ impl Config {
         let mut chap_secret_file = None;
         let mut allowed_pids = if cfg!(windows) { Some(vec![4]) } else { None };
         let mut allowed_services = if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { Vec::new() };
-        let mut workers = 8usize;
+        let mut workers = None;
         let mut handles = None;
         let mut overlapped = None;
         let mut fetch_unit = 64u32 << 10;
@@ -243,7 +238,6 @@ impl Config {
         let mut tcp_send_buffer = cfg!(windows).then_some(DEFAULT_SEND_BUFFER);
         let mut tcp_coalesce_us = if cfg!(windows) { DEFAULT_COALESCE_US } else { 0 };
         let mut tcp_send_chunk = 256usize << 10;
-        let mut queue = work_queue::Options::default();
         let mut reply_batching = true;
         let mut nbd_send_buffer = Some(DEFAULT_NBD_SEND_BUFFER);
         let mut nbd_connections = 1usize;
@@ -298,7 +292,7 @@ impl Config {
                         .map(str::to_string)
                         .collect()
                 }
-                "workers" => workers = number(k, v).map_err(at)?,
+                "workers" => workers = Some(number(k, v).map_err(at)?),
                 "handles" => handles = Some(number(k, v).map_err(at)?),
                 "io" => {
                     overlapped = Some(match v.to_ascii_lowercase().as_str() {
@@ -355,16 +349,6 @@ impl Config {
                         return Err(at("tcp_send_chunk must be 4K to 64M".into()));
                     }
                     tcp_send_chunk = b as usize;
-                }
-                "worker_spin_us" => {
-                    let us: u64 = number(k, v).map_err(at)?;
-                    if us > work_queue::MAX_SPIN.as_micros() as u64 {
-                        return Err(at(format!(
-                            "worker_spin_us must be 0 (off) to {} microseconds",
-                            work_queue::MAX_SPIN.as_micros()
-                        )));
-                    }
-                    queue.spin = Duration::from_micros(us);
                 }
                 "reply_batching" => reply_batching = yes_no(k, v).map_err(at)?,
                 "nbd_send_buffer" => {
@@ -432,6 +416,10 @@ impl Config {
                  computer (set listen_anywhere = yes to override)"
             ));
         }
+        // 32 for the kernel's NBD driver: on the test machine 4 KiB reads at
+        // queue depth 32 were 1.5 times as fast as with 8 (2 with batched
+        // replies). Windows' initiator was slower with 16.
+        let workers = workers.unwrap_or(if frontend == Frontend::Nbd { 32 } else { 8 });
         if !(1..=256).contains(&workers) {
             return Err("workers must be between 1 and 256".into());
         }
@@ -490,7 +478,6 @@ impl Config {
             tcp_send_buffer,
             tcp_coalesce_us,
             tcp_send_chunk,
-            queue,
             reply_batching,
             nbd_send_buffer,
             nbd_connections,
@@ -642,28 +629,30 @@ mod tests {
         assert!(parse(&format!("{base}tcp_quick_ack = yes")).is_err());
         assert!(parse(&format!("{base}priority = high")).is_err());
         assert!(parse(&format!("{base}worker_wake = oldest")).is_err());
+        assert!(parse(&format!("{base}worker_spin_us = 50")).is_err());
     }
 
     #[test]
     fn worker_and_reply_settings() {
         let base = "nas_serial = a\ncache_path = x\n";
         let c = parse(base).unwrap();
-        assert_eq!(c.queue, work_queue::Options { spin: Duration::ZERO });
         assert!(c.reply_batching);
         assert_eq!((c.nbd_send_buffer, c.nbd_connections, c.cpu_latency_us), (Some(4 << 20), 1, CpuWake::Auto));
+        // More threads for the kernel's NBD driver (Linux's frontend).
+        assert_eq!(c.workers, if cfg!(target_os = "linux") { 32 } else { 8 });
+        assert_eq!(parse(&format!("{base}frontend = iscsi")).unwrap().workers, 8);
+        assert_eq!(parse(&format!("{base}workers = 12")).unwrap().workers, 12);
         let c = parse(&format!(
-            "{base}worker_spin_us = 200\nreply_batching = no\nnbd_send_buffer = auto\n\
+            "{base}reply_batching = no\nnbd_send_buffer = auto\n\
              nbd_connections = 4\ncpu_latency_us = 0"
         ))
         .unwrap();
-        assert_eq!(c.queue, work_queue::Options { spin: Duration::from_micros(200) });
         assert!(!c.reply_batching);
         assert_eq!((c.nbd_send_buffer, c.nbd_connections, c.cpu_latency_us), (None, 4, CpuWake::Within(0)));
         let c = parse(&format!("{base}nbd_send_buffer = 16M\ncpu_latency_us = off")).unwrap();
         assert_eq!((c.nbd_send_buffer, c.cpu_latency_us), (Some(16 << 20), CpuWake::Off));
         assert_eq!(parse(&format!("{base}cpu_latency_us = Auto")).unwrap().cpu_latency_us, CpuWake::Auto);
         assert!(parse(&format!("{base}cpu_latency_us = soon")).unwrap_err().contains("auto, off"));
-        assert!(parse(&format!("{base}worker_spin_us = 1001")).unwrap_err().contains("1000"));
         assert!(parse(&format!("{base}nbd_connections = 0")).unwrap_err().contains("1 to 16"));
         assert!(parse(&format!("{base}nbd_connections = 17")).is_err());
         assert!(parse(&format!("{base}nbd_send_buffer = 1K")).unwrap_err().contains("64K"));

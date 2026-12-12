@@ -4,7 +4,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::thread;
-use work_queue::{Options, WorkQueue};
+use work_queue::WorkQueue;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -13,8 +13,8 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn new(threads: usize, name: &str, opts: Options) -> Pool {
-        let queue = Arc::new(WorkQueue::<Job>::new(opts));
+    pub fn new(threads: usize, name: &str) -> Pool {
+        let queue = Arc::new(WorkQueue::<Job>::new());
         for i in 0..threads.max(1) {
             let queue = queue.clone();
             thread::Builder::new()
@@ -53,7 +53,7 @@ mod tests {
 
     #[test]
     fn runs_every_job_and_survives_panics() {
-        let pool = Pool::new(4, "test", Options::default());
+        let pool = Pool::new(4, "test");
         let done = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel();
         for i in 0..100 {
@@ -78,7 +78,7 @@ mod tests {
     fn jobs_queued_before_the_pool_is_dropped_still_run() {
         let (tx, rx) = mpsc::channel();
         {
-            let pool = Pool::new(1, "test", Options::default());
+            let pool = Pool::new(1, "test");
             let (gate_tx, gate_rx) = mpsc::channel::<()>();
             // The only worker waits for the gate, so the other jobs are
             // still queued when the pool goes.

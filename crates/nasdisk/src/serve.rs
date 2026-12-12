@@ -406,7 +406,6 @@ impl Served {
                 let mut tc = TargetConfig::new(cfg.iqn.clone(), serial.to_string());
                 tc.alias = Some(format!("nasdisk {}", cfg.name));
                 tc.workers = cfg.workers;
-                tc.queue = cfg.queue;
                 tc.chap = chap;
                 tc.allowed_peer_pids = cfg.allowed_pids.clone();
                 tc.allowed_peer_services = cfg.allowed_services.clone();

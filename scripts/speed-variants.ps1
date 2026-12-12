@@ -117,7 +117,6 @@ $AllVariants = [ordered]@{
     chunk64k         = [ordered]@{ tcp_send_chunk = '64K' }
     chunk1m          = [ordered]@{ tcp_send_chunk = '1M' }
     chunk16m         = [ordered]@{ tcp_send_chunk = '16M' }
-    spin50           = [ordered]@{ worker_spin_us = '50' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(

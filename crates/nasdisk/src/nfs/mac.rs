@@ -110,7 +110,7 @@ impl Nfs {
 
         // Serving starts first: a mount left by an earlier serve is waiting
         // for an answer, and everything below goes through the server.
-        let tuning = super::server::Tuning { workers: cfg.workers, queue: cfg.queue, batching: cfg.reply_batching };
+        let tuning = super::server::Tuning { workers: cfg.workers, batching: cfg.reply_batching };
         let mut server = Server::start(engine, id, tuning).map_err(|e| format!("cannot start the NFS threads: {e}"))?;
         let listening = remove_stale_socket(&sock)
             .and_then(|()| UnixListener::bind(&sock).map_err(|e| format!("cannot listen on {}: {e}", sock.display())))

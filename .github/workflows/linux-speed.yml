@@ -32,9 +32,10 @@ jobs:
           ROUNDS: 2
           RUNTIME: 3
           RAMP: 1
-          # The second variant tries the settings that change how serve
-          # runs: two connections, a spinning worker, CPUs kept awake.
-          VARIANTS: 'base:reply_batching = no, nbd_send_buffer = auto; new:nbd_connections = 2, worker_spin_us = 50, cpu_latency_us = 0'
+          # The first variant is serve as it was before its speed settings
+          # (8 threads, no batching, the system's send buffer, CPUs left
+          # alone); the second, the defaults with two connections.
+          VARIANTS: 'base:workers = 8, reply_batching = no, nbd_send_buffer = auto, cpu_latency_us = off; new:nbd_connections = 2'
         run: |
           scripts/speed-linux-docker.sh "$RUNNER_TEMP/speed" | tee "$RUNNER_TEMP/speed.log"
           tail -n 1 "$RUNNER_TEMP/speed.log" | grep -q 'exit code 0$'

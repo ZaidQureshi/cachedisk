@@ -23,7 +23,7 @@ mod qos;
 pub(crate) mod server;
 
 use crate::config::{Config, CpuWake};
-use iscsi_target::{info, warn, TargetStats};
+use iscsi_target::{debug, info, warn, TargetStats};
 use nasdisk_engine::Engine;
 use server::Server;
 use std::fs;
@@ -200,7 +200,13 @@ impl Nbd {
         let us = match cfg.cpu_latency_us {
             CpuWake::Off => None,
             CpuWake::Within(us) => Some(us),
-            CpuWake::Auto => qos::shallowest_idle_us(),
+            CpuWake::Auto => {
+                let us = qos::shallowest_idle_us();
+                if us.is_none() {
+                    debug!("the CPUs list no idle states: nothing to keep them out of while the drive is busy");
+                }
+                us
+            }
         };
         let qos = match us.map(qos::CpuLatency::start) {
             Some(Ok(q)) => Some(Arc::new(q)),
@@ -225,7 +231,6 @@ impl Nbd {
         // soon as the device exists.
         let tuning = server::Tuning {
             workers: cfg.workers,
-            queue: cfg.queue,
             batching: cfg.reply_batching,
             send_buffer: cfg.nbd_send_buffer,
             qos,

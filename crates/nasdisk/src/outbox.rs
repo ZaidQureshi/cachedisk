@@ -3,11 +3,16 @@
 //!
 //! With batching, a thread with a reply sends it at once when nobody is
 //! sending on the connection, so a light load gets no extra hand-off.
-//! While somebody is sending, it leaves its reply in a queue and goes back
-//! to work: the sending thread takes every reply queued meanwhile and sends
-//! them together, in one vectored call (or as few as the socket takes),
-//! instead of each thread waiting its turn for a call of its own. Without
-//! batching each thread sends its own reply in turn.
+//! While somebody is sending, a thread with a small reply leaves it in a
+//! queue and goes back to work: the sending thread takes every reply queued
+//! meanwhile and sends them together, in one vectored call (or as few as
+//! the socket takes), instead of each thread waiting its turn for a call of
+//! its own. A thread with a large reply waits for its turn instead, and the
+//! sending thread hands over to it at the end of its round, with the queue:
+//! one thread copying every large reply into the socket made 1 MiB reads
+//! 16% slower on the test machine, while handing small replies over made
+//! 4 KiB reads at queue depth 32 28% faster. Without batching each thread
+//! sends its own reply in turn.
 
 use iscsi_target::pdu::write_all_vectored;
 use nasdisk_engine::align::AlignedBuf;
@@ -19,6 +24,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 /// Replies, in bytes, that may wait for the sending thread; a thread with
 /// another reply waits for room.
 pub(crate) const MAX_QUEUED: usize = 8 << 20;
+
+/// The most data a reply may carry and still be handed to the sending
+/// thread; a larger one is sent by its own thread.
+pub(crate) const MAX_HANDED_OVER: usize = 64 << 10;
 
 const ZEROS: [u8; 4] = [0; 4];
 
@@ -70,8 +79,12 @@ impl Reply {
         }
     }
 
+    fn data_len(&self) -> usize {
+        self.data.as_ref().map_or(0, |d| d.len())
+    }
+
     fn len(&self) -> usize {
-        self.head().len() + self.data.as_ref().map_or(0, |d| d.len()) + self.pad
+        self.head().len() + self.data_len() + self.pad
     }
 }
 
@@ -88,6 +101,11 @@ struct State {
     queue: Vec<Reply>,
     queued_bytes: usize,
     sending: bool,
+    /// Threads with a large reply waiting for their turn to send.
+    waiting: usize,
+    /// The sending thread has handed its turn to one of those (`sending`
+    /// stays set, so that small replies keep queueing meanwhile).
+    handed: bool,
     /// The error that ended the connection, once one has.
     failed: Option<(io::ErrorKind, String)>,
 }
@@ -113,7 +131,14 @@ impl Outbox {
             sock,
             batching,
             max_queued: MAX_QUEUED,
-            st: Mutex::new(State { queue: Vec::new(), queued_bytes: 0, sending: false, failed: None }),
+            st: Mutex::new(State {
+                queue: Vec::new(),
+                queued_bytes: 0,
+                sending: false,
+                waiting: 0,
+                handed: false,
+                failed: None,
+            }),
             room: Condvar::new(),
             done,
             replies: AtomicU64::new(0),
@@ -152,6 +177,28 @@ impl Outbox {
             self.finish(batch);
             return res;
         }
+        if st.sending && r.data_len() > MAX_HANDED_OVER {
+            // A large reply: this thread sends it once the sending thread
+            // hands over, with whatever is queued by then.
+            st.waiting += 1;
+            while !st.handed && st.failed.is_none() {
+                st = self.room.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            st.waiting -= 1;
+            if let Some(e) = &st.failed {
+                let e = io::Error::new(e.0, e.1.clone());
+                drop(st);
+                self.finish(vec![r]);
+                return Err(e);
+            }
+            st.handed = false;
+            let mut batch = std::mem::take(&mut st.queue);
+            st.queued_bytes = 0;
+            drop(st);
+            self.room.notify_all();
+            batch.push(r);
+            return self.send_rounds(batch);
+        }
         if st.sending {
             let len = r.len();
             // Room for it, unless the queue is empty: a reply larger than
@@ -171,11 +218,15 @@ impl Outbox {
                 return Ok(());
             }
         }
-        // This thread sends: its own reply, then whatever was queued
-        // meanwhile, until the queue is empty.
         st.sending = true;
         drop(st);
-        let mut batch = vec![r];
+        self.send_rounds(vec![r])
+    }
+
+    /// As the sending thread: sends `batch`, then whatever was queued
+    /// meanwhile, until the queue is empty or a thread with a large reply
+    /// waits for its turn.
+    fn send_rounds(&self, mut batch: Vec<Reply>) -> io::Result<()> {
         loop {
             let res = self.write(&batch);
             self.finish(std::mem::take(&mut batch));
@@ -183,12 +234,19 @@ impl Outbox {
             if let Err(e) = res {
                 st.failed = Some((e.kind(), e.to_string()));
                 st.sending = false;
+                st.handed = false;
                 st.queued_bytes = 0;
                 let dropped = std::mem::take(&mut st.queue);
                 drop(st);
                 self.room.notify_all();
                 self.finish(dropped);
                 return Err(e);
+            }
+            if st.waiting > 0 {
+                st.handed = true;
+                drop(st);
+                self.room.notify_all();
+                return Ok(());
             }
             if st.queue.is_empty() {
                 st.sending = false;
@@ -392,6 +450,70 @@ mod tests {
     }
 
     #[test]
+    fn a_large_reply_waits_for_its_turn_and_takes_the_queue_along() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let count = Arc::new(Count::default());
+        let out = Arc::new(Outbox::new(ours, true, count.clone()));
+        let big = {
+            let out = out.clone();
+            thread::spawn(move || out.send(reply(1, 16 << 20)).unwrap())
+        };
+        thread::sleep(Duration::from_millis(100));
+        for i in 2..=4u64 {
+            out.send(reply(i, 4096)).unwrap();
+        }
+        // Too large to hand over: its thread waits for its turn.
+        let large = {
+            let out = out.clone();
+            thread::spawn(move || out.send(reply(5, MAX_HANDED_OVER + 1)).unwrap())
+        };
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(out.lock().waiting, 1);
+        assert!(!large.is_finished(), "a large reply was queued");
+        // Small ones still queue while it waits.
+        out.send(reply(6, MAX_HANDED_OVER)).unwrap();
+        out.send(reply(7, 0)).unwrap();
+        let ids = read_replies(theirs, 7);
+        big.join().unwrap();
+        large.join().unwrap();
+        // The big one; then, from the large reply's thread, what was
+        // queued and its own reply, in one round: the first thread did not
+        // go on with the queue.
+        assert_eq!(ids, [1, 2, 3, 4, 6, 7, 5]);
+        assert_eq!(out.counts(), (7, 2));
+        assert_eq!(count.replied.load(Relaxed), 7);
+        let st = out.lock();
+        assert!(!st.sending && !st.handed && st.waiting == 0 && st.queue.is_empty());
+    }
+
+    #[test]
+    fn large_replies_from_many_threads_take_turns() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let count = Arc::new(Count::default());
+        let out = Arc::new(Outbox::new(ours, true, count.clone()));
+        let reader = thread::spawn(move || read_replies(theirs, 8 * 100));
+        let senders: Vec<_> = (0..8u64)
+            .map(|t| {
+                let out = out.clone();
+                thread::spawn(move || {
+                    for i in 0..100u64 {
+                        // Mostly large, now and then a small one.
+                        let len = if i % 4 == 0 { 512 } else { 256 << 10 };
+                        out.send(reply(t * 1000 + i, len)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for s in senders {
+            s.join().unwrap();
+        }
+        assert_eq!(reader.join().unwrap().len(), 800);
+        assert_eq!(count.replied.load(Relaxed), 800);
+        let st = out.lock();
+        assert!(!st.sending && !st.handed && st.waiting == 0 && st.queue.is_empty());
+    }
+
+    #[test]
     fn a_full_queue_makes_senders_wait_for_room() {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let count = Arc::new(Count::default());
@@ -437,12 +559,19 @@ mod tests {
         for i in 1..=5u64 {
             out.send(reply(i, 4096).uncounted()).unwrap();
         }
+        let large = {
+            let out = out.clone();
+            thread::spawn(move || out.send(reply(8, 1 << 20)))
+        };
+        thread::sleep(Duration::from_millis(50));
         drop(theirs);
         assert!(big.join().unwrap().is_err());
+        assert!(large.join().unwrap().is_err(), "the large reply waiting for its turn");
         assert!(out.send(reply(9, 0)).is_err());
-        // The big one, the 5 queued (not counted) and the one after.
-        assert_eq!(count.replied.load(Relaxed), 2);
-        assert_eq!(count.recycled.load(Relaxed), 6);
+        // The big one, the 5 queued (not counted), the large one and the
+        // one after.
+        assert_eq!(count.replied.load(Relaxed), 3);
+        assert_eq!(count.recycled.load(Relaxed), 7);
     }
 
     #[cfg(target_os = "linux")]
