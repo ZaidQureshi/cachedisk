@@ -118,6 +118,9 @@ pub(crate) struct Outbox {
     st: Mutex<State>,
     /// Signalled when the sending thread takes the queue.
     room: Condvar,
+    /// Signalled, for one of them, when the sending thread hands its turn
+    /// to the threads with a large reply.
+    turn: Condvar,
     done: Arc<dyn Done>,
     /// Replies sent, and the send rounds they took (one vectored call each,
     /// unless the socket took a round in pieces).
@@ -140,6 +143,7 @@ impl Outbox {
                 failed: None,
             }),
             room: Condvar::new(),
+            turn: Condvar::new(),
             done,
             replies: AtomicU64::new(0),
             rounds: AtomicU64::new(0),
@@ -182,7 +186,7 @@ impl Outbox {
             // hands over, with whatever is queued by then.
             st.waiting += 1;
             while !st.handed && st.failed.is_none() {
-                st = self.room.wait(st).unwrap_or_else(|e| e.into_inner());
+                st = self.turn.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             st.waiting -= 1;
             if let Some(e) = &st.failed {
@@ -229,7 +233,9 @@ impl Outbox {
     fn send_rounds(&self, mut batch: Vec<Reply>) -> io::Result<()> {
         loop {
             let res = self.write(&batch);
-            self.finish(std::mem::take(&mut batch));
+            // The next thread's turn starts before this one hands its
+            // buffers back.
+            let sent = std::mem::take(&mut batch);
             let mut st = self.lock();
             if let Err(e) = res {
                 st.failed = Some((e.kind(), e.to_string()));
@@ -239,23 +245,31 @@ impl Outbox {
                 let dropped = std::mem::take(&mut st.queue);
                 drop(st);
                 self.room.notify_all();
+                self.turn.notify_all();
+                self.finish(sent);
                 self.finish(dropped);
                 return Err(e);
             }
             if st.waiting > 0 {
+                // Only one can take the turn: waking them all made each
+                // large reply cost a wake-up of every thread waiting.
                 st.handed = true;
                 drop(st);
-                self.room.notify_all();
+                self.turn.notify_one();
+                self.finish(sent);
                 return Ok(());
             }
             if st.queue.is_empty() {
                 st.sending = false;
+                drop(st);
+                self.finish(sent);
                 return Ok(());
             }
             batch = std::mem::take(&mut st.queue);
             st.queued_bytes = 0;
             drop(st);
             self.room.notify_all();
+            self.finish(sent);
         }
     }
 
