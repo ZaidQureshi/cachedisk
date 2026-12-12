@@ -21,9 +21,9 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, HANDLE, HWND, LPARAM, LRESULT, WAIT_ABANDONED, WAIT_OBJECT_0,
@@ -34,14 +34,18 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows_sys::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+    RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, OpenMutexW, OpenProcess, QueryFullProcessImageNameW, ReleaseMutex, WaitForSingleObject,
     PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_SYNCHRONIZE,
 };
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -56,11 +60,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows,
     FindWindowW, GetClassNameW, GetMessageW, GetSystemMetrics, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
     KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW,
-    SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindow, TrackPopupMenuEx, TranslateMessage, ASFW_ANY, HICON,
-    HMENU, ICONINFO, ICON_BIG, ICON_SMALL, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
-    SM_CXICON, SM_CXSMICON, SM_MENUDROPALIGNMENT, SW_RESTORE, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WM_SETICON,
-    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindow, SystemParametersInfoW, TrackPopupMenuEx,
+    TranslateMessage, ASFW_ANY, HICON, HMENU, ICONINFO, ICON_BIG, ICON_SMALL, MF_CHECKED, MF_GRAYED, MF_POPUP,
+    MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, SM_CXICON, SM_CXSMICON, SM_MENUDROPALIGNMENT, SPI_GETHIGHCONTRAST,
+    SW_RESTORE, SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, WM_APP,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WM_SETICON, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 /// The hidden window's class: how a new tray, and the window, find the
@@ -348,6 +352,26 @@ fn reg_binary(key: &str, value: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// A number (DWORD) of this account's registry.
+fn reg_dword(key: &str, value: &str) -> Option<u32> {
+    let (k, v) = (wide(key), wide(value));
+    let mut n = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    // SAFETY: room for one DWORD, as `bytes` says.
+    let e = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            k.as_ptr(),
+            v.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut n as *mut u32).cast(),
+            &mut bytes,
+        )
+    };
+    (e == 0).then_some(n)
+}
+
 fn reg_set_text(key: &str, value: &str, text: &str) -> Result<(), String> {
     let (k, v, t) = (wide(key), wide(value), wide(text));
     // SAFETY: NUL-terminated strings; the data's length in bytes.
@@ -616,6 +640,8 @@ pub fn run(backend: Arc<dyn Backend>, opts: Options) -> Result<(), String> {
     // apartment needs.
     // SAFETY: no pointers; once, on the thread that runs the tray.
     unsafe { CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+    // Before any window, as Windows wants it.
+    follow_system_theme();
     let _instance = if opts.smoke_test {
         None
     } else {
@@ -796,6 +822,8 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
     }) else {
         return;
     };
+    // The setting may have changed since the last menu.
+    follow_system_theme();
     let mut does = Vec::new();
     // SAFETY: menus made and destroyed here; the window is ours.
     let chosen = unsafe {
@@ -815,6 +843,134 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         let d = d.clone();
         with_tray(|t| t.act(d));
     }
+}
+
+// ------------------------------------------------------------ menu theme --
+
+/// Where Windows keeps the Personalization > Colors choices.
+const PERSONALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
+/// How Windows draws this program's menus (uxtheme.dll's PreferredAppMode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuTheme {
+    /// As for any program that asks for nothing: light, or a contrast
+    /// theme's own colours.
+    System = 0,
+    /// Dark, as File Explorer's menus in dark mode.
+    Dark = 2,
+}
+
+/// The menus' theme for the system's settings: dark when apps are dark
+/// (`AppsUseLightTheme` 0), except under a contrast theme, which draws
+/// menus in its own colours.
+fn menu_theme(apps_use_light_theme: Option<u32>, high_contrast: bool) -> MenuTheme {
+    match (apps_use_light_theme, high_contrast) {
+        (Some(0), false) => MenuTheme::Dark,
+        _ => MenuTheme::System,
+    }
+}
+
+/// uxtheme.dll's SetPreferredAppMode and FlushMenuThemes: the only way a
+/// program's own menus can be dark. Windows documents neither; they have
+/// numbers, not names (135 and 136, since Windows 10 1903), and many
+/// programs use them. Older Windows keeps light menus.
+struct Uxtheme {
+    set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32,
+    flush_menu_themes: unsafe extern "system" fn(),
+}
+
+fn uxtheme() -> Option<&'static Uxtheme> {
+    static UXTHEME: OnceLock<Option<Uxtheme>> = OnceLock::new();
+    UXTHEME
+        .get_or_init(|| {
+            if windows_build()? < 18362 {
+                return None;
+            }
+            // SAFETY: a system library, from System32 only, kept loaded for
+            // good; the two functions have these signatures from 1903 on.
+            unsafe {
+                let lib = LoadLibraryExW(wide("uxtheme.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if lib.is_null() {
+                    return None;
+                }
+                let set = GetProcAddress(lib, 135usize as *const u8)?;
+                let flush = GetProcAddress(lib, 136usize as *const u8)?;
+                Some(Uxtheme {
+                    set_preferred_app_mode: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn(i32) -> i32,
+                    >(set),
+                    flush_menu_themes: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn(),
+                    >(flush),
+                })
+            }
+        })
+        .as_ref()
+}
+
+/// Windows' build number, from RtlGetVersion (GetVersionEx answers for the
+/// newest Windows a program's manifest names).
+fn windows_build() -> Option<u32> {
+    #[repr(C)]
+    struct OsVersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    // SAFETY: ntdll.dll is in every process; RtlGetVersion fills the
+    // structure whose size it is given.
+    unsafe {
+        let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
+        if ntdll.is_null() {
+            return None;
+        }
+        let f = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast())?;
+        let get = std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            unsafe extern "system" fn(*mut OsVersionInfo) -> i32,
+        >(f);
+        let mut v = OsVersionInfo {
+            size: size_of::<OsVersionInfo>() as u32,
+            major: 0,
+            minor: 0,
+            build: 0,
+            platform: 0,
+            service_pack: [0; 128],
+        };
+        (get(&mut v) == 0).then_some(v.build)
+    }
+}
+
+/// A contrast theme is on.
+fn high_contrast() -> bool {
+    let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    // SAFETY: a HIGHCONTRASTW with its size, as SPI_GETHIGHCONTRAST wants.
+    let ok =
+        unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&mut hc as *mut HIGHCONTRASTW).cast(), 0) };
+    ok != 0 && hc.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+
+/// Menus in the system's colours: asks Windows for dark ones while apps
+/// are dark, and for the usual ones otherwise. What it asked for last
+/// stays until the setting changes; the menu checks each time it opens.
+/// The theme now, or none where Windows cannot draw dark menus.
+fn follow_system_theme() -> Option<MenuTheme> {
+    static ASKED: AtomicI32 = AtomicI32::new(-1);
+    let ux = uxtheme()?;
+    let theme = menu_theme(reg_dword(PERSONALIZE_KEY, "AppsUseLightTheme"), high_contrast());
+    if ASKED.swap(theme as i32, Ordering::Relaxed) != theme as i32 {
+        // SAFETY: a PreferredAppMode; no arguments.
+        unsafe {
+            (ux.set_preferred_app_mode)(theme as i32);
+            (ux.flush_menu_themes)();
+        }
+    }
+    Some(theme)
 }
 
 /// A Windows menu of the items; `does` gets what each command number
@@ -1243,6 +1399,10 @@ fn smoke_test(t: &mut Tray) -> Result<(), String> {
         DestroyMenu(menu);
     }
     println!("nasdisk-app: tray: menu with {} lines to choose:", does.len());
+    match follow_system_theme() {
+        Some(theme) => println!("nasdisk-app: tray: menus follow the system's theme ({theme:?} now)"),
+        None => println!("nasdisk-app: tray: menus stay light (Windows build {:?})", windows_build()),
+    }
     for line in tray::menu_text(&items).lines() {
         println!("nasdisk-app: tray:   {line}");
     }
@@ -1265,6 +1425,20 @@ fn smoke_test(t: &mut Tray) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_follows_the_system_theme() {
+        assert_eq!(menu_theme(Some(0), false), MenuTheme::Dark);
+        assert_eq!(menu_theme(Some(1), false), MenuTheme::System);
+        // Not set: Windows' default, light.
+        assert_eq!(menu_theme(None, false), MenuTheme::System);
+        // A contrast theme draws menus its own way.
+        assert_eq!(menu_theme(Some(0), true), MenuTheme::System);
+        // Every Windows nasdisk runs on in CI can draw dark menus.
+        assert!(windows_build().is_some_and(|b| b >= 18362), "{:?}", windows_build());
+        assert!(uxtheme().is_some());
+        assert!(follow_system_theme().is_some());
+    }
 
     /// A key of this account's registry for the test alone.
     const KEY: &str = r"Software\nasdisk-test";

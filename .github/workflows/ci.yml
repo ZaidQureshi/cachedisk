@@ -193,6 +193,7 @@ jobs:
           grep -q "^nasdisk-app: tray: icon: " tray-smoke.txt
           grep -q "^nasdisk-app: tray: menu with " tray-smoke.txt
           grep -q "^nasdisk-app: tray: icons drawn for each state" tray-smoke.txt
+          grep -q "^nasdisk-app: tray: menus follow the system's theme" tray-smoke.txt
       - name: The program files have nasdisk's icon and description (Windows)
         if: runner.os == 'Windows'
         # Windows PowerShell: System.Drawing reads the icon File Explorer shows.
