@@ -7,6 +7,7 @@
 pub mod app;
 pub mod backend;
 pub mod elevate;
+#[path = "../../crates/nasdisk/icon/icon.rs"]
 pub mod icon;
 pub mod model;
 pub mod theme;
@@ -15,6 +16,7 @@ pub mod tray;
 pub mod tray_windows;
 pub mod view;
 #[cfg(test)]
+#[path = "../../crates/nasdisk/icon/winres.rs"]
 mod winres;
 
 pub use app::App;

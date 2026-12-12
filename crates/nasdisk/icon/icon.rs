@@ -6,10 +6,11 @@
 //! the tray uses, exact shapes above them. [`svg`] writes the same shapes
 //! as a picture (docs/icon.svg) for the README and the website.
 //!
-//! Plain Rust with nothing from the rest of the app: the build scripts draw
-//! the program files' icons with it too (app/build.rs for `nasdisk-app.exe`,
-//! crates/nasdisk/build.rs for `nasdisk.exe`), so it builds with the
-//! command line program's oldest Rust as well.
+//! Plain Rust with no crates, kept beside nasdisk's own code so that what
+//! builds nasdisk alone has it: crates/nasdisk/build.rs puts the icon in
+//! `nasdisk.exe`, and the app takes this file for its window, tray and
+//! notifications and for `nasdisk-app.exe` (app/build.rs). It builds with
+//! nasdisk's oldest Rust (1.81).
 
 use std::f64::consts::{PI, SQRT_2, TAU};
 
@@ -125,7 +126,7 @@ pub fn svg() -> String {
     let ticks = tick(d.top - d.k, g.y1) + &tick(g.y3, g.bottom + d.k);
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{size}\" height=\"{size}\" viewBox=\"0 0 {size} {size}\">\n\
-         <!-- nasdisk's icon, written by app/src/icon.rs (UPDATE_SNAPSHOTS=1 cargo test, in app/, writes it again) -->\n\
+         <!-- nasdisk's icon, written by crates/nasdisk/icon/icon.rs (UPDATE_SNAPSHOTS=1 cargo test, in app/, writes it again) -->\n\
          <path fill=\"{ink}\" d=\"{card}\"/>\n\
          <path fill=\"none\" stroke=\"{rim}\" stroke-width=\"{rim_w}\" d=\"{rim_path}\"/>\n\
          <path fill=\"none\" stroke=\"{green}\" stroke-width=\"{t}\" d=\"{s}\"/>\n\

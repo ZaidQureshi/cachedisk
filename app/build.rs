@@ -1,19 +1,19 @@
 //! Puts nasdisk's icon and version information in `nasdisk-app.exe` on
-//! Windows: src/icon.rs draws the icon at each size Windows shows it,
-//! src/winres.rs writes them and the version information as a `.res` file,
-//! and the linker takes that file as it is.
+//! Windows: crates/nasdisk/icon/icon.rs draws the icon at each size Windows
+//! shows it, crates/nasdisk/icon/winres.rs writes them and the version
+//! information as a `.res` file, and the linker takes that file as it is.
 
 #[allow(dead_code)]
-#[path = "src/icon.rs"]
+#[path = "../crates/nasdisk/icon/icon.rs"]
 mod icon;
 #[allow(dead_code)]
-#[path = "src/winres.rs"]
+#[path = "../crates/nasdisk/icon/winres.rs"]
 mod winres;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=src/icon.rs");
-    println!("cargo:rerun-if-changed=src/winres.rs");
+    println!("cargo:rerun-if-changed=../crates/nasdisk/icon/icon.rs");
+    println!("cargo:rerun-if-changed=../crates/nasdisk/icon/winres.rs");
     let target = |key: &str| std::env::var(key).unwrap_or_default();
     // MSVC's linker reads .res files; the GNU one would want them made into
     // an object first.

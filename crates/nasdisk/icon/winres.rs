@@ -2,8 +2,8 @@
 //! version information, which the linker puts in `nasdisk-app.exe` and
 //! `nasdisk.exe`: the Start menu, the taskbar, File Explorer and Installed
 //! apps show that icon, and Task Manager, notifications and the permission
-//! prompt that description. The build scripts (app/build.rs and
-//! crates/nasdisk/build.rs) write it, so no resource compiler is needed.
+//! prompt that description. The build scripts (crates/nasdisk/build.rs and
+//! app/build.rs) write it, so no resource compiler is needed.
 //!
 //! The format: <https://learn.microsoft.com/windows/win32/menurc/resourceheader>,
 //! `RT_GROUP_ICON` (`GRPICONDIR`) and `VS_VERSIONINFO`.

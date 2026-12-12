@@ -1,21 +1,20 @@
 //! Puts nasdisk's icon and version information in `nasdisk.exe` on Windows,
 //! as app/build.rs does for the app: File Explorer, Task Manager and the
 //! permission prompt (when the app asks to run it as administrator) show
-//! them. The app's icon.rs draws the icon and its winres.rs writes the
-//! `.res` file; both are plain Rust with no crates, and the linker takes
-//! that file as it is.
+//! them. icon/icon.rs draws the icon and icon/winres.rs writes the `.res`
+//! file (the app uses both too), and the linker takes that file as it is.
 
 #[allow(dead_code)]
-#[path = "../../app/src/icon.rs"]
+#[path = "icon/icon.rs"]
 mod icon;
 #[allow(dead_code)]
-#[path = "../../app/src/winres.rs"]
+#[path = "icon/winres.rs"]
 mod winres;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../../app/src/icon.rs");
-    println!("cargo:rerun-if-changed=../../app/src/winres.rs");
+    println!("cargo:rerun-if-changed=icon/icon.rs");
+    println!("cargo:rerun-if-changed=icon/winres.rs");
     let target = |key: &str| std::env::var(key).unwrap_or_default();
     // MSVC's linker reads .res files; the GNU one would want them made into
     // an object first.
