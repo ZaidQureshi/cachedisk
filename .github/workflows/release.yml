@@ -1,7 +1,7 @@
 # Builds cachedisk.exe and the app (cachedisk-app.exe), signs both with Azure
-# Artifact Signing, builds the Linux programs (x86_64, arm64) with their
-# .deb, .rpm and Arch packages (each installed on its distributions before
-# the release is drafted) and the macOS
+# Artifact Signing, builds the Linux programs (x86_64, arm64), the command
+# and the app, with their .deb, .rpm and Arch packages (each installed on
+# its distributions before the release is drafted) and the macOS
 # one (Apple silicon and Intel in one file), and puts them all in a DRAFT
 # GitHub release for a pushed tag vX.Y.Z. A maintainer reviews the draft
 # and publishes it.
@@ -131,8 +131,52 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # The app is built on Rocky 9, the oldest system its packages are for
+  # (glibc 2.34): built on Ubuntu 22.04 it would need glibc 2.35, whose
+  # hypot has a new version. It loads the window's libraries when it
+  # starts, so the build needs none of them.
+  linux-app:
+    name: build the app (linux-${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    container: rockylinux/rockylinux:9
+    permissions:
+      contents: read
+    steps:
+      - name: Build tools
+        run: dnf install -y -q gcc git tar binutils
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        working-directory: app
+        run: cargo build --release --locked
+
+      - name: Check the glibc it needs
+        run: scripts/check-glibc.sh app/target/release/cachedisk-app 2.34
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: app-linux-${{ matrix.arch }}
+          path: app/target/release/cachedisk-app
+          if-no-files-found: error
+
   linux:
     name: build (linux-${{ matrix.arch }})
+    needs: linux-app
     strategy:
       matrix:
         include:
@@ -154,11 +198,16 @@ jobs:
         run: |
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            ca-certificates curl gcc libc6-dev binutils git rpm libarchive-tools zstd > /dev/null
+            ca-certificates curl gcc libc6-dev binutils git rpm libarchive-tools zstd python3 > /dev/null
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: app-linux-${{ matrix.arch }}
+          path: app-build
 
       - name: Check the tag matches the version
         run: |
@@ -182,21 +231,31 @@ jobs:
       - name: Check the glibc it needs
         run: scripts/check-glibc.sh target/release/cachedisk 2.34
 
+      # The archive holds both programs; the app runs from its folder.
       - name: Package
         run: |
+          chmod +x app-build/cachedisk-app
+          case "${{ matrix.arch }}" in
+            x86_64) target=x86_64-unknown-linux-gnu ;;
+            arm64) target=aarch64-unknown-linux-gnu ;;
+          esac
           name="cachedisk-$GITHUB_REF_NAME-linux-${{ matrix.arch }}"
           mkdir -p "dist/$name"
-          cp target/release/cachedisk README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/$name/"
+          cp target/release/cachedisk app-build/cachedisk-app README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/$name/"
           cp docs/linux.md "dist/$name/INSTALL.md"
+          python3 scripts/third-party-notices.py "dist/$name/THIRD-PARTY-NOTICES.txt" app/Cargo.toml "$target" \
+            "the Inter 4.0 font" OFL-1.1 app/fonts/LICENSE-Inter.txt \
+            "the Cantarell 0.05 font (in sctk-adwaita: the title bar on Wayland)" OFL-1.1 app/linux/LICENSE-Cantarell.txt
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -r "dist/$name"
 
       # .deb (Debian, Ubuntu), .rpm (Fedora, RHEL) and Arch packages of
-      # the same program; the install test below tries each.
+      # both programs; the install test below tries each.
       - name: Packages
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           scripts/package-linux.sh target/release/cachedisk "${GITHUB_REF_NAME#v}" ${{ matrix.arch }} dist
+          scripts/package-linux-app.sh app-build/cachedisk-app "${GITHUB_REF_NAME#v}" ${{ matrix.arch }} dist
           ls -l dist
 
       - name: Attest build provenance
@@ -307,4 +366,4 @@ jobs:
             --draft \
             --verify-tag \
             --title "cachedisk $TAG" \
-            --notes "cachedisk $TAG: a signed Windows x64 build with the cachedisk app, Linux builds for x86_64 and arm64 as archives and as .deb (Debian, Ubuntu), .rpm (Fedora, RHEL and its rebuilds) and Arch packages (experimental; they need glibc 2.34 or newer), and a macOS build for Apple silicon and Intel (experimental; macOS 15 or newer, not signed by Apple). See CHANGELOG.md for what changed and INSTALL.md (in each archive) to set it up. Check a download with SHA256SUMS.txt, or with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"
+            --notes "cachedisk $TAG: a signed Windows x64 build with the cachedisk app, Linux builds for x86_64 and arm64, the command and the app, as archives and as .deb (Debian, Ubuntu), .rpm (Fedora, RHEL and its rebuilds) and Arch packages (experimental; they need glibc 2.34 or newer; the app is the cachedisk-app package), and a macOS build for Apple silicon and Intel (experimental; macOS 15 or newer, not signed by Apple). See CHANGELOG.md for what changed and INSTALL.md (in each archive) to set it up. Check a download with SHA256SUMS.txt, or with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"

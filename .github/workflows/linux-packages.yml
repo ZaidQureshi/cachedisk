@@ -1,14 +1,23 @@
-# Builds the Linux packages (.deb, .rpm, Arch .pkg.tar.zst) the way the
-# release does (scripts/package-linux.sh, on Ubuntu 22.04 for glibc 2.34),
-# then installs, runs and removes each on the distributions it is for.
-# The release workflow runs the same install test before it drafts a
-# release.
+# Builds the Linux packages (.deb, .rpm, Arch .pkg.tar.zst) of cachedisk
+# and the app the way the release does (scripts/package-linux.sh and
+# scripts/package-linux-app.sh; the command built on Ubuntu 22.04, the app
+# on Rocky 9, for glibc 2.34), then installs, runs and removes each on the
+# distributions it is for. The release workflow runs the same install test
+# before it drafts a release.
 name: Linux packages
 
 on:
   pull_request:
     paths:
       - 'scripts/package-linux.sh'
+      - 'scripts/package-linux-app.sh'
+      - 'scripts/third-party-notices.py'
+      - 'app/Cargo.toml'
+      - 'app/Cargo.lock'
+      - 'app/linux/**'
+      - 'app/src/main.rs'
+      - 'app/src/icon_files.rs'
+      - 'crates/cachedisk/linux/**'
       - '.github/workflows/linux-package-install.yml'
       - '.github/workflows/linux-packages.yml'
       - 'crates/cachedisk/src/systemd.rs'
@@ -18,7 +27,44 @@ permissions:
   contents: read
 
 jobs:
+  # The app is built on Rocky 9, the oldest system its packages are for
+  # (glibc 2.34): built on Ubuntu 22.04 it would need glibc 2.35, whose
+  # hypot has a new version. It loads the window's libraries when it
+  # starts, so the build needs none of them.
+  app:
+    name: build the app (linux-${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    container: rockylinux/rockylinux:9
+    steps:
+      - name: Build tools
+        run: dnf install -y -q gcc git tar binutils
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build
+        working-directory: app
+        run: cargo build --release --locked
+      - name: Check the glibc it needs
+        run: scripts/check-glibc.sh app/target/release/cachedisk-app 2.34
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: app-${{ matrix.arch }}
+          path: app/target/release/cachedisk-app
+          if-no-files-found: error
+
   build:
+    needs: app
     name: build (linux-${{ matrix.arch }})
     strategy:
       matrix:
@@ -34,10 +80,14 @@ jobs:
         run: |
           apt-get update -qq
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            ca-certificates curl gcc libc6-dev binutils git rpm libarchive-tools zstd > /dev/null
+            ca-certificates curl gcc libc6-dev binutils git rpm libarchive-tools zstd python3 > /dev/null
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: app-${{ matrix.arch }}
+          path: app-build
       - name: Rust toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
@@ -49,6 +99,8 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           scripts/package-linux.sh target/release/cachedisk "$version" ${{ matrix.arch }} dist
+          chmod +x app-build/cachedisk-app
+          scripts/package-linux-app.sh app-build/cachedisk-app "$version" ${{ matrix.arch }} dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: packages-${{ matrix.arch }}

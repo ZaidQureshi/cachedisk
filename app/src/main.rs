@@ -61,6 +61,16 @@ fn main() {
             "--tray-model" => tray_model = true,
             "--restart" => restart = true,
             "--smoke-test" => smoke_test = true,
+            // Not in the help: the icon's files, as the Linux packages
+            // install them under /usr/share/icons/hicolor.
+            other if other.starts_with("--write-icons=") => {
+                let dir = std::path::Path::new(&other["--write-icons=".len()..]);
+                if let Err(e) = cachedisk_app::icon_files::write_theme(dir, APP_ID) {
+                    fail(&format!("cannot write the icons in {}: {e}", dir.display()));
+                    std::process::exit(1);
+                }
+                return;
+            }
             "-V" | "--version" => {
                 println!("cachedisk-app {}", env!("CARGO_PKG_VERSION"));
                 return;

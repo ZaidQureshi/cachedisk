@@ -522,6 +522,7 @@ version = "0.3.0"
 dependencies = [
  "eframe",
  "egui_kittest",
+ "image",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
