@@ -1,0 +1,10 @@
+[package]
+name = "work-queue"
+description = "A queue of work for a fixed group of threads that wakes the most recently idle thread first"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]

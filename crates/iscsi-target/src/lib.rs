@@ -172,8 +172,9 @@ impl Target {
             revision: config.revision.clone(),
             serial: config.serial.clone(),
         };
-        let workers = (config.workers > 0).then(|| exec::Pool::new(config.workers, "iscsi-exec"));
-        let readers = (config.workers > 0).then(|| exec::Pool::new(config.workers, "iscsi-read"));
+        let pool = |name| exec::Pool::new(config.workers, name);
+        let workers = (config.workers > 0).then(|| pool("iscsi-exec"));
+        let readers = (config.workers > 0).then(|| pool("iscsi-read"));
         Arc::new(Target {
             lun: scsi::LogicalUnit::new(device, &id),
             config,

@@ -29,6 +29,9 @@ mod nbd;
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod nfs;
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+mod outbox;
 mod prefetch;
 mod probe;
 mod ramdisk;
@@ -104,26 +107,27 @@ file. Example:
   chap_secret_file = C:\\ProgramData\\nasdisk\\loopback-chap.txt  # Windows only
 
 Other settings: nas_path and nas_sector (a file instead of a disk, for
-tests), listen (default 127.0.0.1:3260), iqn, chap_user (default nasdisk),
-allowed_pids (default 4 on Windows; any turns the connection check off),
-allowed_services (default MSiSCSI on Windows: the initiator's service,
-whose process opens its connections), workers (8 threads for reads and 8
-for the other disk commands), io (overlapped, or handles: how the NAS disk
+tests), listen (default 127.0.0.1:3260), iqn, chap_user (default
+nasdisk), allowed_pids (default 4 on Windows; any turns the connection
+check off), allowed_services (default MSiSCSI on Windows: the
+initiator's service, whose process opens its connections), workers
+(threads for reads, and as many for the other disk commands: 32 with
+frontend nbd, 8 otherwise), io (overlapped, or handles: how the NAS disk
 and the cache file are read and written on Windows), handles (16, only
 with io = handles), fetch_unit (64K), stats_interval (60 seconds),
-warm_start (yes), log_size (0: the size of
-the write log cache-create makes; 0 makes a write-through cache, where
-writes go straight to the NAS), nas_wait (15: seconds a request that
-needs the NAS waits for it before Windows is told to retry, at most 20),
-nas_fail_fast (120: seconds without the NAS after which such requests
-fail at once), status_path and log_path (default NAME.status and
-NAME.log beside the configuration file: the status file, and the
-service's log), and nas_target, nas_portal (address[:port]),
-nas_chap_user and nas_chap_secret_file: the NAS login the service makes
-when Windows has no session to the NAS. On Linux and macOS nasdisk logs
-in to the NAS itself with these, as nas_initiator_name (default
-iqn.2026-12.local.nasdisk.client:HOSTNAME; the NAS target must allow it).
-frontend: how this computer gets the disk: nbd (Linux, the default
+warm_start (yes), log_size (0: the size of the write log cache-create
+makes; 0 makes a write-through cache, where writes go straight to the
+NAS), nas_wait (15: seconds a request that needs the NAS waits for it
+before Windows is told to retry, at most 20), nas_fail_fast (120:
+seconds without the NAS after which such requests fail at once),
+status_path and log_path (default NAME.status and NAME.log beside the
+configuration file: the status file, and the service's log), and
+nas_target, nas_portal (address[:port]), nas_chap_user and
+nas_chap_secret_file: the NAS login the service makes when Windows has
+no session to the NAS. On Linux and macOS nasdisk logs in to the NAS
+itself with these, as nas_initiator_name (default
+iqn.2026-12.local.nasdisk.client:HOSTNAME; the NAS target must allow
+it). frontend: how this computer gets the disk: nbd (Linux, the default
 there: /dev/nbdN, needs root), nfs (macOS, the default there: a disk
 image /dev/diskN that macOS attaches from serve's own NFS server on a
 Unix socket, needs root) or iscsi (the iSCSI target on listen; the
@@ -139,6 +143,21 @@ microseconds apart), tcp_send_chunk (256K; 4K to 64M: the most one
 send call carries, in whole PDUs) and iscsi_connections (1; up to 8:
 connections per session, which the target allows and the Windows
 service opens for the drive).
+
+Replies (nbd and nfs): reply_batching (yes: replies of up to 64 KiB of
+data that are ready while another one is being sent go out together, in
+one call; larger ones are sent by the thread that read them, in turn).
+The kernel's NBD driver (nbd): nbd_connections (1; up to 16 connections,
+each received by its own kernel thread; with more than one, requests in
+flight when serve restarts, after a crash, an upgrade or service
+restart, come back only after nas_fail_fast + nas_wait + 30 seconds
+instead of 5), nbd_send_buffer (4M; auto, or 64K to 64M: serve's side of
+each connection) and cpu_latency_us (auto; off, or 0 to 10000: while
+requests are in flight, ask the CPUs to wake from idle within that many
+microseconds, through /dev/cpu_dma_latency, until 1 s after the last;
+auto asks for the wake-up time of their shallowest idle state that is
+not a busy loop, which keeps them out of the deeper ones without
+spinning).
 
 serve options:
   --login               Log the initiator in to the disk once it is

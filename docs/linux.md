@@ -183,6 +183,53 @@ What the service does:
   configuration is not in /etc/nasdisk. `--status` shows the jobs, and
   Ctrl+C or `--cancel` stops one.
 
+## Speed
+
+Reads that the SSD cache holds go from the cache file to the kernel over
+the socket pair. How fast that goes depends on a few settings; the
+defaults suit most machines:
+
+- `cpu_latency_us = auto`: while requests come in, serve asks the CPUs,
+  through `/dev/cpu_dma_latency`, to stay in their lightest idle state,
+  and lets go a second after the last request. Each request passes
+  through several threads, and waking a CPU from a deep idle state took
+  longer than the read itself. `off` lets the CPUs sleep deeply, which
+  saves some power while the drive is busy; a number sets the limit in
+  microseconds instead.
+- `workers = 32`: threads that read the cache at once, and as many again
+  for writes.
+- `reply_batching = yes`: replies of up to 64 KiB that are ready while
+  another one is being sent go out together, in one call; larger replies
+  are sent by the threads that read them, in turn.
+- `nbd_send_buffer = 4M`: serve's side of each socket takes a 1 MiB reply
+  whole.
+
+`nbd_connections = 4` (the default is 1) gives the kernel four sockets
+instead of one, each with its own receiving thread. Programs that read
+with several threads at once go faster; one program reading alone does
+not. The catch: with more than one connection, a request in flight when
+serve restarts (after a crash, an upgrade or `service restart`) comes back
+only after `nas_fail_fast + nas_wait + 30` seconds (165 by default)
+instead of 5. The kernel's driver sends such a request again only when its
+timer runs out, and with several connections that timer has to outlast
+the longest wait for the NAS.
+
+On a test machine (20 Arm cores, an NVMe SSD, Linux 6.17), reads of
+cached data through `/dev/nbd0`, next to the same reads from a file on the
+SSD (fio with direct I/O except in the last row; averages of 3 rounds):
+
+| Test | Before these settings | Defaults | nbd_connections = 4 | File on the SSD |
+|---|---|---|---|---|
+| 4 KiB random, queue depth 4 | 9,298 IOPS | 53,699 IOPS | 54,906 IOPS | 82,525 IOPS |
+| 4 KiB random, queue depth 32 | 119,339 IOPS | 254,106 IOPS | 257,913 IOPS | 313,922 IOPS |
+| 4 KiB random, 4 jobs at queue depth 32 | 123,649 IOPS | 307,466 IOPS | 305,524 IOPS | 843,737 IOPS |
+| 1 MiB sequential, queue depth 8 | 2,484 MiB/s | 4,831 MiB/s | 5,043 MiB/s | 7,038 MiB/s |
+| 1 MiB sequential, 4 jobs at queue depth 8 | 1,922 MiB/s | 5,019 MiB/s | 6,115 MiB/s | 6,499 MiB/s |
+| 1 MiB sequential through the page cache | 1,005 MiB/s | 2,316 MiB/s | 2,307 MiB/s | 2,908 MiB/s |
+
+`scripts/speed-linux.sh` measures a machine the same way and compares
+settings side by side (`VARIANTS`, in the script's header).
+
 ## Uninstalling
 
 ```

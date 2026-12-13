@@ -2,26 +2,33 @@
 //! kernel's own NBD driver, set up over generic netlink and fed over a Unix
 //! socket pair, so nothing listens on any port and no other tool is needed.
 //!
-//! The device is made with one connection, 512-byte blocks (as the Windows
-//! frontend's 512e disk, so a partition table works on both), no request
-//! timeout of the driver's own, and a block-layer timer of 5 s: requests a
-//! crashed serve took with it are sent again within 5 s of the next serve
-//! taking the device back. Its backend name ("nasdisk:NAME:VOLUME") is how
-//! that next serve finds it, in /sys/block/nbdN/backend.
+//! The device is made with `nbd_connections` connections (one by default),
+//! 512-byte blocks (as the Windows frontend's 512e disk, so a partition
+//! table works on both), and no request timeout of the driver's own. With
+//! one connection the block layer's timer is 5 s: requests a crashed serve
+//! took with it are sent again within 5 s of the next serve taking the
+//! device back. With more, the driver drops a connection whose request
+//! outlasts that timer, so it is set longer than serve may hold a request
+//! for the NAS, and such requests come back only after it. The device's
+//! backend name ("nasdisk:NAME:VOLUME") is how that next serve finds it, in
+//! /sys/block/nbdN/backend; it keeps the number of connections it was made
+//! with.
 //!
 //! A stop or detach is refused while the device is mounted, claimed (device
 //! mapper, LVM, RAID, swap) or open in a process: the kernel would fail the
 //! file system's I/O once the device goes.
 
 mod netlink;
+mod qos;
 pub(crate) mod server;
 
-use iscsi_target::{info, warn, TargetStats};
+use crate::config::{Config, CpuWake};
+use iscsi_target::{debug, info, warn, TargetStats};
 use nasdisk_engine::Engine;
 use server::Server;
 use std::fs;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -32,10 +39,15 @@ use std::time::{Duration, Instant};
 /// device ended without detaching it: time for it to be started again.
 const DEAD_CONN_TIMEOUT: u64 = 120;
 
-/// The block layer's timer for a request, in ms: when it fires for a request
-/// sent on a connection that has since been replaced, the request is sent
-/// again on the new one.
+/// The block layer's timer for a request, in ms, with one connection: when
+/// it fires for a request sent on a connection that has since been
+/// replaced, the request is sent again on the new one.
 const IO_TIMEOUT_MS: u32 = 5000;
+
+/// With several connections the timer drops the connection of a request
+/// that outlasts it, so it is this much longer than serve may hold a
+/// request for the NAS.
+const MULTI_CONN_TIMER_MARGIN_S: u64 = 30;
 
 /// The largest request the kernel sends us, in KiB.
 const MAX_SECTORS_KB: u32 = 1024;
@@ -59,6 +71,26 @@ pub(crate) struct Nbd {
     server: Option<Server>,
     /// The device was detached: the kernel no longer sends anything.
     released: bool,
+}
+
+/// The block layer's timer for a device with `connections` connections.
+fn io_timeout_ms(cfg: &Config, connections: usize) -> u32 {
+    if connections <= 1 {
+        return IO_TIMEOUT_MS;
+    }
+    let s = cfg.nas_fail_fast + cfg.nas_wait + MULTI_CONN_TIMER_MARGIN_S;
+    (s.saturating_mul(1000)).min(u32::MAX as u64) as u32
+}
+
+/// The number of connections device `index` was made with (one queue of
+/// the block layer each).
+fn connections_of(index: u32) -> Option<usize> {
+    let n = fs::read_dir(format!("{}/mq", sys(index)))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok())
+        .count();
+    (n > 0).then_some(n)
 }
 
 /// What the device's backend file says for this disk and volume.
@@ -147,14 +179,65 @@ fn mark_io_flusher() {
 impl Nbd {
     /// Attaches the engine's disk as an NBD device, or takes back the one a
     /// serve of the same disk and volume left, and serves it.
-    pub(crate) fn attach(engine: Arc<Engine>, name: &str, workers: usize) -> Result<Nbd, String> {
+    pub(crate) fn attach(engine: Arc<Engine>, cfg: &Config) -> Result<Nbd, String> {
         let size = engine.virtual_size();
-        let backend = backend_id(name, &engine.image().image_uuid);
-        let (kernel, ours) = UnixStream::pair().map_err(|e| format!("cannot make a socket pair: {e}"))?;
-        let probe = ours.try_clone().map_err(|e| format!("cannot duplicate a socket: {e}"))?;
+        let backend = backend_id(&cfg.name, &engine.image().image_uuid);
+        // A device left attached keeps the connections it was made with.
+        let left = find_backend(&backend);
+        let connections = match left.and_then(connections_of) {
+            Some(n) if n != cfg.nbd_connections => {
+                info!(
+                    "/dev/nbd{} was made with {n} connection(s): nbd_connections = {} takes effect once it is \
+                     detached",
+                    left.unwrap_or_default(),
+                    cfg.nbd_connections
+                );
+                n
+            }
+            Some(n) => n,
+            None => cfg.nbd_connections,
+        };
+        let us = match cfg.cpu_latency_us {
+            CpuWake::Off => None,
+            CpuWake::Within(us) => Some(us),
+            CpuWake::Auto => {
+                let us = qos::shallowest_idle_us();
+                if us.is_none() {
+                    debug!("the CPUs list no idle states: nothing to keep them out of while the drive is busy");
+                }
+                us
+            }
+        };
+        let qos = match us.map(qos::CpuLatency::start) {
+            Some(Ok(q)) => Some(Arc::new(q)),
+            Some(Err(e)) => {
+                warn!("cannot keep the CPUs awake while the drive is busy: {e}");
+                None
+            }
+            None => None,
+        };
+        let (mut kernel, mut ours) = (Vec::new(), Vec::new());
+        for _ in 0..connections {
+            let (k, o) = UnixStream::pair().map_err(|e| format!("cannot make a socket pair: {e}"))?;
+            kernel.push(k);
+            ours.push(o);
+        }
+        let probes = ours
+            .iter()
+            .map(UnixStream::try_clone)
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|e| format!("cannot duplicate a socket: {e}"))?;
         // Serving starts first: the kernel may read the partition table as
         // soon as the device exists.
-        let server = Server::start(engine, ours, workers).map_err(|e| format!("cannot start the NBD threads: {e}"))?;
+        let tuning = server::Tuning {
+            workers: cfg.workers,
+            batching: cfg.reply_batching,
+            send_buffer: cfg.nbd_send_buffer,
+            qos,
+        };
+        let server = Server::start(engine, ours, tuning).map_err(|e| format!("cannot start the NBD threads: {e}"))?;
+        let fds: Vec<RawFd> = kernel.iter().map(AsRawFd::as_raw_fd).collect();
+        let multi = if connections > 1 { server::FLAG_CAN_MULTI_CONN } else { 0 };
         let connect = || {
             netlink::connect(&netlink::Connect {
                 size,
@@ -164,13 +247,14 @@ impl Nbd {
                 server_flags: server::FLAG_HAS_FLAGS
                     | server::FLAG_SEND_FLUSH
                     | server::FLAG_SEND_FUA
-                    | server::FLAG_SEND_TRIM,
+                    | server::FLAG_SEND_TRIM
+                    | multi,
                 backend: &backend,
-                fd: kernel.as_raw_fd(),
+                fds: &fds,
             })
         };
         let mut took_back = false;
-        let attached = match find_backend(&backend) {
+        let attached = match left {
             Some(index) => {
                 let sectors: u64 = fs::read_to_string(format!("{}/size", sys(index)))
                     .ok()
@@ -183,7 +267,7 @@ impl Nbd {
                         sectors * 512
                     )))
                 } else {
-                    match netlink::reconfigure(index, &backend, kernel.as_raw_fd()) {
+                    match netlink::reconfigure(index, &backend, &fds) {
                         Ok(()) => {
                             took_back = true;
                             Ok(index)
@@ -200,11 +284,11 @@ impl Nbd {
             }
             None => connect(),
         };
-        // The kernel holds its own reference to its end now, if it kept it:
-        // once ours is closed, a socket it did not keep is closed too.
+        // The kernel holds its own reference to its ends now, if it kept
+        // them: once ours are closed, a socket it did not keep is closed too.
         drop(kernel);
         let attached = attached.and_then(|index| {
-            if peer_closed(&probe) {
+            if probes.iter().any(peer_closed) {
                 Err(io::Error::other(format!(
                     "/dev/nbd{index} is still served by another process (its connection is alive); stop that \
                      process first"
@@ -213,7 +297,7 @@ impl Nbd {
                 Ok(index)
             }
         });
-        drop(probe);
+        drop(probes);
         let index = match attached {
             Ok(i) => i,
             Err(e) => {
@@ -227,8 +311,15 @@ impl Nbd {
             // took with it are sent again, up to IO_TIMEOUT_MS from now.
             info!("took back /dev/nbd{index}, which an earlier serve left attached");
         } else {
-            set_queue(index, "io_timeout", IO_TIMEOUT_MS);
+            set_queue(index, "io_timeout", io_timeout_ms(cfg, connections));
             set_queue(index, "max_sectors_kb", MAX_SECTORS_KB);
+        }
+        if connections > 1 {
+            info!(
+                "/dev/nbd{index} has {connections} connections; requests a crashed serve took with it come back \
+                 after {} s",
+                io_timeout_ms(cfg, connections) / 1000
+            );
         }
         // The kernel announces a new device before its backend file exists:
         // announce it again, so that udev rules that match the backend (the

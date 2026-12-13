@@ -434,7 +434,7 @@ impl Served {
             }
             #[cfg(target_os = "linux")]
             Frontend::Nbd => {
-                let nbd = crate::nbd::Nbd::attach(engine.clone(), &cfg.name, cfg.workers)?;
+                let nbd = crate::nbd::Nbd::attach(engine.clone(), cfg)?;
                 info!("serving the disk as {} (backend {})", nbd.device(), nbd.backend());
                 Ok(Served::Nbd(nbd))
             }
