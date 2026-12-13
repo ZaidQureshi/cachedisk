@@ -749,13 +749,23 @@ mod tests {
         assert_eq!(quote_applescript_shell(r#"a "b""#), r#"'a \"b\"'"#);
     }
 
-    /// Writes an executable shell script.
+    /// Writes an executable shell script. A child process writes it: had
+    /// this process written it, a program that another test thread starts
+    /// at that moment could inherit the open file until it runs, and
+    /// running the script would then fail with "text file busy".
     #[cfg(target_os = "linux")]
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
         let p = dir.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&p)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer.stdin.take().unwrap().write_all(format!("#!/bin/sh\n{body}").as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success());
         p
     }
 
