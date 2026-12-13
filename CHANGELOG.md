@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+nasdisk is now $disk; the program is `cachedisk`. Drives set up with
+nasdisk keep working as they are; `cachedisk migrate` moves them over.
 
 - nasdisk is now **\$disk**, said "cache disk". What people type or the
   system stores is called cachedisk: the programs `cachedisk` and
