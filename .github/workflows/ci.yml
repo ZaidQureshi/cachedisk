@@ -204,7 +204,7 @@ jobs:
             $name = Split-Path $exe -Leaf
             $v = (Get-Item $exe).VersionInfo
             "$($v.FileDescription) $($v.FileVersion) ($($v.OriginalFilename))"
-            if ($v.FileDescription -ne 'cachedisk' -or $v.OriginalFilename -ne $name) { throw "$name has no version information: its build.rs did not link the .res file" }
+            if ($v.FileDescription -ne '$disk' -or $v.OriginalFilename -ne $name) { throw "$name has no version information: its build.rs did not link the .res file" }
             # The icon Windows shows for the file: the label, dark, with the
             # green $ in the middle.
             $icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path $exe).Path).ToBitmap()
