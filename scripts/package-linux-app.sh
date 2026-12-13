@@ -13,9 +13,11 @@
 #   /usr/share/metainfo/io.github.zaidqureshi.cachedisk.metainfo.xml
 #   /usr/share/icons/hicolor/NxN/apps/io.github.zaidqureshi.cachedisk.png
 #     (N = 16, 24, 32, 48, 64, 128, 256) and scalable/apps/...svg
-#   /usr/share/doc/cachedisk-app/THIRD-PARTY-NOTICES.txt
 #   /usr/share/licenses/cachedisk-app/{LICENSE-MIT,LICENSE-APACHE}
-# (the .deb adds /usr/share/doc/cachedisk-app/copyright). The app depends on
+#   /usr/share/licenses/cachedisk-app/THIRD-PARTY-NOTICES.txt
+# (the .deb adds /usr/share/doc/cachedisk-app/copyright). The notices are
+# licence texts, so an rpm installed without documents (as containers do)
+# still has them. The app depends on
 # cachedisk of the same version, which it runs for every change, on pkexec,
 # which asks for the password, and on what a desktop has: Wayland or X11,
 # and Vulkan or OpenGL ES (EGL) to draw. It loads those libraries when it
@@ -101,7 +103,6 @@ metainfo() {
   <icon type="stock">$id</icon>
   <url type="homepage">https://zaidqureshi.github.io/cachedisk/</url>
   <url type="bugtracker">$url/issues</url>
-  <url type="vcs-browser">$url</url>
   <developer_name>The cachedisk authors</developer_name>
   <categories>
     <category>System</category>
@@ -134,7 +135,7 @@ stage() {
   mkdir -p "$d/usr/share/icons/hicolor"
   cp -R "$work/icons/." "$d/usr/share/icons/hicolor/"
   find "$d/usr/share/icons" -type d -exec chmod 755 {} + -o -type f -exec chmod 644 {} +
-  install -D -m 644 "$work/THIRD-PARTY-NOTICES.txt" "$d/usr/share/doc/cachedisk-app/THIRD-PARTY-NOTICES.txt"
+  install -D -m 644 "$work/THIRD-PARTY-NOTICES.txt" "$d/usr/share/licenses/cachedisk-app/THIRD-PARTY-NOTICES.txt"
   install -D -m 644 "$root/LICENSE-MIT" "$d/usr/share/licenses/cachedisk-app/LICENSE-MIT"
   install -D -m 644 "$root/LICENSE-APACHE" "$d/usr/share/licenses/cachedisk-app/LICENSE-APACHE"
 }
@@ -147,6 +148,7 @@ listed() {
 # ---- .deb ----
 deb=$work/deb
 stage "$deb"
+mkdir -p "$deb/usr/share/doc/cachedisk-app"
 cat > "$deb/usr/share/doc/cachedisk-app/copyright" <<EOF
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: cachedisk
@@ -155,9 +157,9 @@ Source: $url
 Files: *
 Copyright: The cachedisk authors
 License: MIT or Apache-2.0
- The full texts are in /usr/share/licenses/cachedisk-app/. The licences of
- the libraries and fonts built into cachedisk-app are in
- /usr/share/doc/cachedisk-app/THIRD-PARTY-NOTICES.txt.
+ The full texts are in /usr/share/licenses/cachedisk-app/, with the
+ licences of the libraries and fonts built into cachedisk-app in
+ THIRD-PARTY-NOTICES.txt there.
 EOF
 size_kib=$(du -sk --apparent-size "$deb/usr" | cut -f1)
 mkdir -p "$deb/DEBIAN"
@@ -223,11 +225,9 @@ cp -a $rpmtop/files/. %{buildroot}/
 
 %files
 %attr(0755,root,root) /usr/bin/cachedisk-app
-%dir /usr/share/doc/cachedisk-app
 %dir /usr/share/licenses/cachedisk-app
 EOF
   listed "$rpmtop/files" | grep -v '^/usr/bin/cachedisk-app$' | sed \
-    -e 's|^\(/usr/share/doc/.*\)$|%doc \1|' \
     -e 's|^\(/usr/share/licenses/.*\)$|%license \1|'
 } > "$rpmtop/SPECS/cachedisk-app.spec"
 rpmbuild --quiet -bb \

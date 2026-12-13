@@ -57,7 +57,7 @@ jobs:
           app_files="/usr/bin/cachedisk-app /usr/share/applications/$id.desktop
             /usr/share/metainfo/$id.metainfo.xml /usr/share/icons/hicolor/16x16/apps/$id.png
             /usr/share/icons/hicolor/256x256/apps/$id.png /usr/share/icons/hicolor/scalable/apps/$id.svg
-            /usr/share/doc/cachedisk-app /usr/share/licenses/cachedisk-app"
+            /usr/share/licenses/cachedisk-app/THIRD-PARTY-NOTICES.txt /usr/share/licenses/cachedisk-app"
 
           # The checks of the app, once both packages and the test's tools
           # are installed.
@@ -82,12 +82,21 @@ jobs:
             pkaction | grep '^io\.github\.zaidqureshi\.cachedisk\.' | sort
             test "$(pkaction | grep -c '^io\.github\.zaidqureshi\.cachedisk\.')" = 10
             pkaction --verbose --action-id io.github.zaidqureshi.cachedisk.setup
-            # The window opens and draws, on a display without a screen.
-            Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp &
-            xvfb=$!
-            for _ in $(seq 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.2; done
-            DISPLAY=:99 cachedisk-app --demo=linux --smoke-test
-            kill "$xvfb" "$polkitd" "$bus"
+            # The window opens and draws, on a display without a screen: an
+            # X11 one (Xvfb), or where there is none (EL 10), a Wayland one
+            # (GNOME's mutter, headless, through wlheadless-run).
+            if command -v Xvfb > /dev/null; then
+              Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp &
+              xvfb=$!
+              for _ in $(seq 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.2; done
+              DISPLAY=:99 cachedisk-app --demo=linux --smoke-test
+              kill "$xvfb"
+            else
+              XDG_RUNTIME_DIR=$(mktemp -d)
+              export XDG_RUNTIME_DIR
+              wlheadless-run -c mutter -- cachedisk-app --demo=linux --smoke-test
+            fi
+            kill "$polkitd" "$bus"
           }
 
           if command -v apt-get > /dev/null; then
@@ -109,8 +118,11 @@ jobs:
             cachedisk --help > /dev/null
             rpm -qi cachedisk cachedisk-app
             rpm -V cachedisk cachedisk-app
-            dnf install -y desktop-file-utils dbus-daemon xorg-x11-server-Xvfb mesa-vulkan-drivers mesa-libEGL \
+            dnf install -y desktop-file-utils dbus-daemon mesa-vulkan-drivers mesa-libEGL \
               mesa-dri-drivers libX11 libX11-xcb libXcursor libXi libxkbcommon-x11
+            # EL 10 has no Xvfb; its stand-in runs a headless Wayland desktop.
+            dnf install -y xorg-x11-server-Xvfb || dnf install -y xwayland-run mutter ||
+              dnf install -y --enablerepo=crb xwayland-run mutter
             dnf install -y appstream || dnf install -y libappstream-glib
             app_checks
             dnf remove -y cachedisk-app cachedisk
