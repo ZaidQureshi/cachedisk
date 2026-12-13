@@ -299,6 +299,44 @@ function Invoke-Through-Pipe([string] $Name, [string[]] $Arguments, [string] $In
     [pscustomobject]@{ Code = $p.ExitCode; Out = $text; Err = '' }
 }
 
+# As Invoke-Through-Pipe, and answers the box the admin run shows before
+# an erase or a removal (its title is $disk) with Yes or No, as a person
+# would: from another process, which reads what the box says first.
+$BoxAnswerer = {
+    param([string] $Answer)
+    Add-Type -Namespace E2E -Name Box -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint GetDlgItemTextW(IntPtr dlg, int id, System.Text.StringBuilder text, int max);
+[DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+'@
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    while ($t.Elapsed.TotalSeconds -lt 60) {
+        $h = [E2E.Box]::FindWindowW('#32770', '$disk')
+        if ($h -ne [IntPtr]::Zero) {
+            Start-Sleep -Milliseconds 300
+            # A message box's text is the dialog item 0xFFFF.
+            $text = [Text.StringBuilder]::new(1024)
+            [void][E2E.Box]::GetDlgItemTextW($h, 0xFFFF, $text, $text.Capacity)
+            $id = if ($Answer -eq 'Yes') { 6 } else { 7 }
+            [void][E2E.Box]::SendMessageW($h, 0x0111, [IntPtr]$id, [IntPtr]::Zero)
+            return $text.ToString()
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    ''
+}
+
+function Invoke-Through-Pipe-Answering([string] $Name, [string[]] $Arguments, [string] $InputText, [string] $Answer) {
+    $job = Start-Job -ScriptBlock $BoxAnswerer -ArgumentList $Answer
+    try {
+        $r = Invoke-Through-Pipe $Name $Arguments $InputText
+    } finally {
+        $said = (Receive-Job $job -Wait -AutoRemoveJob) -join ' '
+    }
+    "--- the box said`n$said" | Add-Content (Join-Path $Out ('{0:d2}-{1}.txt' -f $script:Runs, $Name))
+    $r | Add-Member -NotePropertyName Box -NotePropertyValue $said -PassThru
+}
+
 function Get-DrivesAsStandardUser([string] $Name) {
     $r = Invoke-AsStandardUser $Name @('drives', '--json')
     if ($r.Code -ne 0) { return $null }
@@ -560,6 +598,13 @@ try {
     $r = Invoke-Cachedisk 'setup-letter-in-use' @('setup') (Request (With @{ name = 'e2e-other'; nas_serial = 'NOSUCHDISK'; mount_at = $L1 }))
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'in use') 'a letter in use is refused' (Outcome $r)
 
+    # Through the app's pipe, the admin run asks in a box of its own before
+    # it removes a drive: No leaves the drive as it is.
+    $r = Invoke-Through-Pipe-Answering 'remove-said-no' @('remove') "name = e2e`nend`n" 'No'
+    $ok = $r.Code -ne 0 -and (Outcome $r) -match 'nothing was changed' -and $r.Box -match 'Remove the drive e2e\?' -and
+        (Get-Service 'cachedisk-e2e' -ErrorAction SilentlyContinue) -and (Test-Path $Conf)
+    Result $ok 'through the pipe, remove asks in its own box first, and No keeps the drive' "$(Outcome $r) / box: $($r.Box)"
+
     # Remove: everything is written back, and what setup made is gone.
     $cachePath = ((Get-Content $Conf | Where-Object { $_ -like 'cache_path = *' } | Select-Object -First 1) -replace '^cache_path = ', '').Trim()
     Copy-Item (Join-Path $ProgramData 'e2e.log') $Out -ErrorAction SilentlyContinue
@@ -577,6 +622,13 @@ try {
     $r = Invoke-Cachedisk 'nas-find-again' @('nas-find', '--portal', "127.0.0.1:$NasPort", '--chap-user', $NasUser, '--json') "$NasSecret`n"
     $vol = if ($r.Code -eq 0) { ($r.Out | ConvertFrom-Json).volumes | Where-Object { $_.target -eq $NasTarget } } else { $null }
     Result ($vol -and $vol.contents.kind -eq 'cachedisk' -and -not $vol.contents.dirty) 'nas-find shows a clean cachedisk volume' $(if ($vol) { $vol.contents | ConvertTo-Json -Compress } else { $r.Err })
+    # Erasing it through the app's pipe asks in the admin run's own box
+    # first: No erases nothing (the file is still there below).
+    $erase = With @{ name = 'e2e-again'; format = 'yes'; mount_at = $L2 }
+    $r = Invoke-Through-Pipe-Answering 'setup-erase-said-no' @('setup') (Request $erase) 'No'
+    $ok = $r.Code -ne 0 -and (Outcome $r) -match 'nothing was changed' -and $r.Box -match "Erase the NAS volume $([regex]::Escape($NasTarget))" -and
+        $r.Box -match 'cachedisk volume' -and -not (Test-Path (Join-Path $ProgramData 'e2e-again.conf'))
+    Result $ok 'through the pipe, erasing a volume asks in its own box first, and No changes nothing' "$(Outcome $r) / box: $($r.Box)"
     $again = With @{ name = 'e2e-again'; format = 'no'; mount_at = $L2; log_size = $null; label = $null; at_startup = 'no' }
     $r = Invoke-Cachedisk 'setup-again' @('setup') (Request $again)
     Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ') 'setup on the same volume keeps it' (Outcome $r)

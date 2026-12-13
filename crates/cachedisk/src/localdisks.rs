@@ -193,6 +193,14 @@ fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
         .collect()
 }
 
+/// What is mounted where (Linux): each mount point, its file system's type
+/// and its source, from /proc/self/mountinfo.
+#[cfg(target_os = "linux")]
+pub(crate) fn mounts() -> Vec<(String, String, String)> {
+    let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    parse_mountinfo(&text).into_iter().map(|m| (m.at, m.fs_type, m.source)).collect()
+}
+
 /// mountinfo escapes space, tab, newline and backslash as `\ooo`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn unescape(s: &str) -> String {

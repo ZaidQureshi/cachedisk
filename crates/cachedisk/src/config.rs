@@ -175,6 +175,13 @@ pub struct Config {
     /// and on Windows how many the service opens for the drive. 1, the
     /// default, keeps the one connection Windows makes.
     pub iscsi_connections: u32,
+    /// Linux and macOS: the accounts that may mount and unmount the drive,
+    /// and prefetch into it, without a password (`cachedisk service
+    /// install` writes the permission rule for them on Linux; `cachedisk
+    /// allow-mount` adds one). The service's own permissions say who may
+    /// on Windows.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub mount_users: Vec<String>,
 }
 
 /// How soon the CPUs are asked to wake from idle while the drive is busy.
@@ -255,6 +262,7 @@ impl Config {
         // 2.6 times as fast, 1 MiB reads 1.9 times.
         let mut cpu_latency_us = CpuWake::Auto;
         let mut iscsi_connections = 1u32;
+        let mut mount_users = Vec::new();
 
         for (n, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
@@ -410,6 +418,15 @@ impl Config {
                         return Err(at("iscsi_connections must be 1 to 8".into()));
                     }
                 }
+                "mount_users" => {
+                    mount_users = Vec::new();
+                    for u in v.split(',').map(str::trim).filter(|u| !u.is_empty()) {
+                        let u = account_name(u).map_err(at)?;
+                        if !mount_users.contains(&u) {
+                            mount_users.push(u);
+                        }
+                    }
+                }
                 _ => return Err(at(format!("unknown setting {k:?}"))),
             }
         }
@@ -503,7 +520,26 @@ impl Config {
             nbd_connections,
             cpu_latency_us,
             iscsi_connections,
+            mount_users,
         })
+    }
+}
+
+/// An account's name as `mount_users` takes it: letters, digits, `_`, `.`
+/// and `-`, 1 to 32 of them, not starting with `-` or `.` and not all
+/// digits, and perhaps a `$` at the end (as useradd and systemd take
+/// them). Nothing else can reach the permission rule written from it.
+pub(crate) fn account_name(v: &str) -> Result<String, String> {
+    let body = v.strip_suffix('$').unwrap_or(v);
+    let ok = !body.is_empty()
+        && v.len() <= 32
+        && body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && !body.starts_with(['-', '.'])
+        && !body.bytes().all(|b| b.is_ascii_digit());
+    if ok {
+        Ok(v.to_string())
+    } else {
+        Err(format!("{v:?} is not an account's name (letters, digits, '_', '.' and '-', up to 32)"))
     }
 }
 
@@ -753,5 +789,35 @@ mod tests {
         assert!(parse(&format!("{base}nas_initiator_name = mybox")).unwrap_err().contains("iSCSI name"));
         assert!(parse(&format!("{base}nas_initiator_name = iqn.x y")).is_err());
         assert!(parse(&format!("{base}nas_initiator_name = iqn.")).is_err());
+    }
+
+    #[test]
+    fn accounts_that_mount_without_a_password() {
+        let base = "nas_serial = a\ncache_path = x\n";
+        assert!(parse(base).unwrap().mount_users.is_empty());
+        let c = parse(&format!("{base}mount_users = alice, bob_2,alice ,, svc-backup$, j.doe")).unwrap();
+        assert_eq!(c.mount_users, ["alice", "bob_2", "svc-backup$", "j.doe"]);
+        assert!(parse(&format!("{base}mount_users =")).unwrap().mount_users.is_empty());
+        // The last line wins, as for every setting.
+        assert_eq!(parse(&format!("{base}mount_users = a1\nmount_users = b2")).unwrap().mount_users, ["b2"]);
+        // Nothing that could change the permission rule written from it.
+        for bad in [
+            "al ice",
+            "\"a\"",
+            "a\\b",
+            "-x",
+            ".x",
+            "1000",
+            "$",
+            "a$b",
+            "a)||true||(",
+            "ünï",
+            "abcdefghijklmnopqrstuvwxyz0123456",
+        ] {
+            let e = parse(&format!("{base}mount_users = {bad}")).unwrap_err();
+            assert!(e.contains("account's name"), "{bad:?}: {e}");
+        }
+        assert_eq!(account_name("abcdefghijklmnopqrstuvwxyz012345").unwrap().len(), 32);
+        assert_eq!(account_name("Admin.User-1").unwrap(), "Admin.User-1");
     }
 }

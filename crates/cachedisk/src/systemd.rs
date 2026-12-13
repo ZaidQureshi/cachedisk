@@ -11,7 +11,14 @@
 //! something still holds the drive then, serve syncs its file systems
 //! through itself and detaches it (SIGTERM means a shutdown here). A udev
 //! rule names the drive's device /dev/cachedisk/NAME.
+//!
+//! The accounts that the drive's `mount_users` setting names mount and
+//! unmount it without a password: a polkit rule lets them start and stop
+//! its mount unit, start its service, and start its stop request, a unit
+//! that runs `cachedisk stop` as root (they cannot stop the service
+//! itself: nobody can).
 
+use crate::accounts::{self, Account};
 use crate::admin::parse_args;
 use crate::config::{Config, Frontend};
 use crate::drives::{config_arg, split_systemd, Installed};
@@ -26,8 +33,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Where `service install` puts the program the unit runs.
@@ -49,8 +57,17 @@ fn program() -> &'static Path {
 }
 const UNIT_DIR: &str = "/etc/systemd/system";
 const RULES_DIR: &str = "/etc/udev/rules.d";
+const POLKIT_RULES_DIR: &str = "/etc/polkit-1/rules.d";
 /// The first line of every file `service install` writes.
 const MARK: &str = "# Written by `cachedisk service install`; `cachedisk service uninstall` removes it.";
+/// The first line of the stop request's unit: not [`MARK`], so that the
+/// drive list does not take it for a drive.
+const STOP_MARK: &str =
+    "# Written by `cachedisk service install` for `cachedisk unmount`; `cachedisk service uninstall` removes it.";
+/// The first line of the permission rule (a JavaScript file).
+const RULE_MARK: &str = "// Written by `cachedisk service install`; `cachedisk service uninstall` removes it.";
+/// The polkit action systemd asks about to start or stop a unit.
+const MANAGE_UNITS: &str = "org.freedesktop.systemd1.manage-units";
 /// The exit status of a restart in place; the unit restarts on it.
 pub(crate) const RESTART_STATUS: i32 = 75;
 /// How long `service start` and `restart` wait for the drive.
@@ -60,8 +77,18 @@ pub(crate) fn unit_name(cfg: &Config) -> String {
     format!("cachedisk-{}.service", cfg.name)
 }
 
+/// The stop request's unit: `cachedisk stop` as root, for the accounts
+/// that mount the drive without a password.
+pub(crate) fn stop_unit_name(cfg: &Config) -> String {
+    format!("cachedisk-{}.stop.service", cfg.name)
+}
+
 fn rule_path(cfg: &Config) -> PathBuf {
     Path::new(RULES_DIR).join(format!("61-cachedisk-{}.rules", cfg.name))
+}
+
+fn polkit_rule_path(cfg: &Config) -> PathBuf {
+    Path::new(POLKIT_RULES_DIR).join(format!("49-cachedisk-{}.rules", cfg.name))
 }
 
 /// The device's name for the drive, from the udev rule.
@@ -198,6 +225,208 @@ WantedBy=multi-user.target
     )
 }
 
+/// The stop request: stops the drive as `cachedisk stop` does, refused
+/// while something uses it. It never fails, so that a refusal leaves no
+/// failed unit behind: `cachedisk unmount` reads how it went from the
+/// status file.
+fn stop_unit(cfg: &Config, exe: &Path, conf: &Path) -> String {
+    format!(
+        "{STOP_MARK}
+[Unit]
+Description=Stop the $disk drive {name}
+Documentation=https://github.com/ZaidQureshi/cachedisk/blob/main/docs/linux.md
+# Started by `cachedisk unmount` once the drive is unmounted, by root or by
+# an account that the drive's mount_users setting names (the permission
+# rule lets them start this unit, not stop the drive's service).
+DefaultDependencies=no
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=-{exe} stop -c {conf}
+TimeoutStartSec=150
+",
+        name = cfg.name,
+        exe = quoted(exe),
+        conf = quoted(conf),
+    )
+}
+
+/// A JavaScript string literal.
+fn js_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The polkit rule that lets the accounts `mount_users` names start, stop
+/// and reset the drive's mount units, start its service, and start its
+/// stop request: nothing else. Kept simple: a rule that fails makes polkit
+/// refuse everything.
+fn polkit_rule(cfg: &Config, mounts: &[String]) -> String {
+    let users: Vec<String> = cfg.mount_users.iter().map(|u| js_string(u)).collect();
+    let mut cases: Vec<String> = mounts
+        .iter()
+        .map(|m| {
+            format!("(unit == {} && (verb == \"start\" || verb == \"stop\" || verb == \"reset-failed\"))", js_string(m))
+        })
+        .collect();
+    for u in [unit_name(cfg), stop_unit_name(cfg)] {
+        cases.push(format!("(unit == {} && verb == \"start\")", js_string(&u)));
+    }
+    format!(
+        "{RULE_MARK}
+// Lets the accounts that the $disk drive {name}'s mount_users setting
+// names mount and unmount it without a password.
+polkit.addRule(function(action, subject) {{
+    if (action.id != \"{MANAGE_UNITS}\" || [{users}].indexOf(subject.user) < 0) {{
+        return polkit.Result.NOT_HANDLED;
+    }}
+    var unit = action.lookup(\"unit\"), verb = action.lookup(\"verb\");
+    if ({cases}) {{
+        return polkit.Result.YES;
+    }}
+    return polkit.Result.NOT_HANDLED;
+}});
+",
+        name = cfg.name,
+        users = users.join(", "),
+        cases = cases.join(" ||\n        "),
+    )
+}
+
+/// Whether polkit of this version reads JavaScript rules: 0.106 and later
+/// (121 and on, after 0.120). Ubuntu 22.04 has 0.105.
+fn polkit_takes_rules(version: &str) -> bool {
+    let mut parts = version.trim().split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(0), Some(minor)) => minor >= 106,
+        (Some(major), _) => major >= 1,
+        _ => false,
+    }
+}
+
+/// Why this system takes no polkit rule, if it does not.
+fn no_polkit_rules() -> Option<String> {
+    let Ok(out) = Command::new("pkaction").arg("--version").output() else {
+        return Some("polkit is not installed".into());
+    };
+    // "pkaction version 124"
+    let text = String::from_utf8_lossy(&out.stdout);
+    let version = text.split_whitespace().last().unwrap_or("");
+    if !polkit_takes_rules(version) {
+        return Some(format!("polkit {version} is older than 0.106, which reads rules"));
+    }
+    if !Path::new(POLKIT_RULES_DIR).is_dir() {
+        return Some(format!("{POLKIT_RULES_DIR} does not exist"));
+    }
+    None
+}
+
+/// Whether polkit would let `account` start `unit` without a password: asks
+/// it with pkcheck about a process that runs as the account.
+fn polkit_yes(account: &Account, unit: &str) -> Result<bool, String> {
+    let mut helper = Command::new("sleep")
+        .arg("30")
+        .uid(account.uid)
+        .gid(account.gid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot start a process as {}: {e}", account.name))?;
+    let out = Command::new("pkcheck")
+        .args(["--action-id", MANAGE_UNITS, "--process", &helper.id().to_string()])
+        .args(["--detail", "unit", unit, "--detail", "verb", "start"])
+        .stdin(Stdio::null())
+        .output();
+    let _ = helper.kill();
+    let _ = helper.wait();
+    let out = out.map_err(|e| format!("cannot run pkcheck: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1 | 2) => Ok(false),
+        _ => Err(format!("pkcheck failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    }
+}
+
+/// Removes a file `service install` wrote (it starts with `mark`); true
+/// if there was one.
+fn remove_ours(path: &Path, mark: &str) -> bool {
+    fs::read_to_string(path).is_ok_and(|t| t.starts_with(mark)) && fs::remove_file(path).is_ok()
+}
+
+/// Writes the stop request's unit, and the permission rule for the
+/// accounts the drive's `mount_users` names; then asks polkit whether the
+/// rule works: yes for the first mount unit (or the service), and no for a
+/// unit that is not the drive's. A rule polkit does not take, or one that
+/// lets them do more, goes again: mounting then asks for a password.
+fn write_mount_permissions(cfg: &Config, exe: &Path, conf: &Path, mounts: &[String]) -> Result<(), String> {
+    write_atomic(&Path::new(UNIT_DIR).join(stop_unit_name(cfg)), stop_unit(cfg, exe, conf).as_bytes(), 0o644)?;
+    let rule = polkit_rule_path(cfg);
+    if cfg.mount_users.is_empty() {
+        if remove_ours(&rule, RULE_MARK) {
+            println!("Removed {}: the drive's mount_users setting names nobody.", rule.display());
+        }
+        return Ok(());
+    }
+    let who = cfg.mount_users.join(", ");
+    if let Some(why) = no_polkit_rules() {
+        remove_ours(&rule, RULE_MARK);
+        println!("Mounting and unmounting the drive asks {who} for a password: {why}.");
+        return Ok(());
+    }
+    // Checked with the first account that exists.
+    let account = cfg.mount_users.iter().find_map(|u| accounts::by_name(u).ok().flatten());
+    let other = format!("cachedisk-check-{}.service", std::process::id());
+    // An account that may manage every unit already is no sign of a rule
+    // that lets it do too much.
+    let free_before = account.as_ref().is_some_and(|a| polkit_yes(a, &other) == Ok(true));
+    write_atomic(&rule, polkit_rule(cfg, mounts).as_bytes(), 0o644)?;
+    let Some(account) = account else {
+        println!("Wrote {}: none of the accounts it names ({who}) exists yet, so it is not checked.", rule.display());
+        return Ok(());
+    };
+    let unit = mounts.first().cloned().unwrap_or_else(|| unit_name(cfg));
+    // polkit reads its rules again as soon as one changes; give it time.
+    let t = Instant::now();
+    let works = loop {
+        match polkit_yes(&account, &unit) {
+            Ok(true) => break Ok(()),
+            Ok(false) if t.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(250)),
+            Ok(false) => break Err("polkit did not take it".to_string()),
+            Err(e) => break Err(e),
+        }
+    };
+    let works = works.and_then(|()| match polkit_yes(&account, &other) {
+        Ok(true) if !free_before => Err("it lets them manage other units too".into()),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    });
+    match works {
+        Ok(()) => {
+            println!("{who} may mount and unmount the drive without a password ({}).", rule.display());
+            Ok(())
+        }
+        Err(why) => {
+            let _ = fs::remove_file(&rule);
+            println!(
+                "Mounting and unmounting the drive asks {who} for a password: {why}, so {} is removed.",
+                rule.display()
+            );
+            Ok(())
+        }
+    }
+}
+
 /// /dev/cachedisk/NAME for the NBD device whose backend is this drive's;
 /// a drive with the names it had before the rename keeps /dev/nasdisk/NAME
 /// as well, for what still names the device that way.
@@ -223,7 +452,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn must_have_systemd() -> Result<(), String> {
+pub(crate) fn must_have_systemd() -> Result<(), String> {
     if !Path::new("/run/systemd/system").is_dir() {
         return Err("this system does not run systemd; run cachedisk serve instead (docs/linux.md)".into());
     }
@@ -238,7 +467,7 @@ fn run_tool(tool: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-fn unit_state(unit: &str) -> String {
+pub(crate) fn unit_state(unit: &str) -> String {
     Command::new("systemctl")
         .args(["is-active", unit])
         .output()
@@ -417,8 +646,20 @@ fn has_job(unit: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Where a mount unit `service install` wrote mounts the drive.
+pub(crate) fn mount_point(mount_unit: &str) -> Option<PathBuf> {
+    let text = fs::read_to_string(Path::new(UNIT_DIR).join(mount_unit)).ok()?;
+    text.lines().find_map(|l| l.strip_prefix("Where=")).map(PathBuf::from)
+}
+
+/// Whether there is a mount unit for the mount point `at` (a full, plain
+/// path, as `service install` makes it).
+pub(crate) fn mount_unit_exists(at: &Path) -> bool {
+    mount_unit_name(at).is_ok_and(|n| Path::new(UNIT_DIR).join(n).exists())
+}
+
 /// The mount units `service install` wrote for the unit `unit`.
-fn our_mount_units(unit: &str) -> Vec<String> {
+pub(crate) fn our_mount_units(unit: &str) -> Vec<String> {
     let Ok(dir) = fs::read_dir(UNIT_DIR) else { return Vec::new() };
     let mut out: Vec<String> = dir
         .flatten()
@@ -448,6 +689,10 @@ fn install(args: &[String]) -> Result<(), String> {
     must_have_systemd()?;
     if cfg.frontend != Frontend::Nbd {
         return Err("the Linux service serves the drive through the NBD driver: set frontend = nbd".into());
+    }
+    // cachedisk-NAME.stop.service is the stop request of the drive NAME.
+    if cfg.name.ends_with(".stop") {
+        return Err(format!("a drive's name may not end in .stop ({:?}): give it another name", cfg.name));
     }
     if options.is_empty() || options.chars().any(|c| c.is_whitespace() || c == '%') {
         return Err("--mount-options takes options as mount -o does, without spaces".into());
@@ -514,6 +759,7 @@ fn install(args: &[String]) -> Result<(), String> {
     if !mounts.is_empty() {
         write_atomic(&dropin, device_dropin().as_bytes(), 0o644)?;
     }
+    write_mount_permissions(&cfg, bin, &conf, &mounts)?;
     run_tool("systemctl", &["daemon-reload"])?;
     if let Err(e) = run_tool("udevadm", &["control", "--reload"]) {
         warn!("{e}; udev picks the new rule up within a few seconds");
@@ -570,6 +816,9 @@ fn uninstall(args: &[String]) -> Result<(), String> {
     for p in std::iter::once(unit_path).chain(mounts.iter().map(|m| Path::new(UNIT_DIR).join(m))) {
         fs::remove_file(&p).map_err(|e| format!("cannot remove {}: {e}", p.display()))?;
     }
+    let stop_unit = stop_unit_name(&cfg);
+    remove_ours(&Path::new(UNIT_DIR).join(&stop_unit), STOP_MARK);
+    remove_ours(&polkit_rule_path(&cfg), RULE_MARK);
     let _ = fs::remove_file(rule_path(&cfg));
     if let Ok(dropin) = device_dropin_path(&cfg) {
         if fs::read_to_string(&dropin).is_ok_and(|t| t.starts_with(MARK)) {
@@ -579,7 +828,7 @@ fn uninstall(args: &[String]) -> Result<(), String> {
         }
     }
     run_tool("systemctl", &["daemon-reload"])?;
-    let _ = run_tool("systemctl", &["reset-failed", &unit]);
+    let _ = run_tool("systemctl", &["reset-failed", &unit, &stop_unit]);
     let _ = run_tool("udevadm", &["control", "--reload"]);
     println!(
         "Uninstalled {}. The program stays in {}; the cache and the volume are untouched.",
@@ -587,6 +836,23 @@ fn uninstall(args: &[String]) -> Result<(), String> {
         program().display()
     );
     Ok(())
+}
+
+/// After `cachedisk allow-mount` changed the drive's `mount_users`: writes
+/// the stop request and the permission rule again from its settings, for
+/// the program and settings file its service runs with. Nothing else
+/// changes (whether the units start at boot, say).
+pub(crate) fn update_mount_permissions(cfg: &Config) -> Result<(), String> {
+    must_be_root()?;
+    let unit = unit_name(cfg);
+    let path = Path::new(UNIT_DIR).join(&unit);
+    let text = fs::read_to_string(&path).map_err(|_| format!("{unit} is not installed"))?;
+    let words = text.lines().find_map(|l| l.strip_prefix("ExecStart=")).map(split_systemd).unwrap_or_default();
+    let (Some(exe), Some(conf)) = (words.first(), config_arg(&words)) else {
+        return Err(format!("{} names no program and settings file", path.display()));
+    };
+    write_mount_permissions(cfg, Path::new(exe), &conf, &our_mount_units(&unit))?;
+    run_tool("systemctl", &["daemon-reload"])
 }
 
 fn start(args: &[String]) -> Result<(), String> {
@@ -603,12 +869,13 @@ fn start(args: &[String]) -> Result<(), String> {
 
 /// Starts the units without waiting on systemd (the service waits for the
 /// NAS as long as it takes), and follows the status file until the drive
-/// is served.
-fn start_units(cfg: &Config, units: &[String]) -> Result<(), String> {
+/// is served. Never asks for a password: an account without the right to
+/// start them gets an error.
+pub(crate) fn start_units(cfg: &Config, units: &[String]) -> Result<(), String> {
     let old_pid = read_status(&cfg.status_path).ok().and_then(|st| st.get("pid").cloned());
     let running = unit_state(&units[0]) == "active";
     let asked = status::unix(SystemTime::now());
-    let mut args = vec!["start", "--no-block"];
+    let mut args = vec!["--no-ask-password", "start", "--no-block"];
     args.extend(units.iter().map(String::as_str));
     run_tool("systemctl", &args)?;
     println!("Starting {}...", units[0]);
@@ -899,6 +1166,64 @@ mod tests {
         let r = udev_rule(&new);
         assert!(r.contains("ATTR{backend}==\"cachedisk:data:*\", SYMLINK+=\"cachedisk/data\"\n"), "{r}");
         assert_eq!(unit_name(&c), "cachedisk-data.service");
+    }
+
+    #[test]
+    fn the_stop_request_is_no_drive_and_never_fails() {
+        let c = cfg("data");
+        assert_eq!(stop_unit_name(&c), "cachedisk-data.stop.service");
+        // The drive list takes only files that start with MARK.
+        assert!(!STOP_MARK.starts_with(MARK));
+        let u = stop_unit(&c, Path::new("/usr/bin/cachedisk"), Path::new("/etc/cachedisk/my 100%.conf"));
+        assert!(u.starts_with(STOP_MARK), "{u}");
+        for line in [
+            "Type=oneshot",
+            "ExecStart=-\"/usr/bin/cachedisk\" stop -c \"/etc/cachedisk/my 100%%.conf\"",
+            "StartLimitIntervalSec=0",
+            "DefaultDependencies=no",
+        ] {
+            assert!(u.lines().any(|l| l == line), "{line}\n{u}");
+        }
+        // Started on request only.
+        assert!(!u.contains("[Install]"), "{u}");
+        let exec = u.lines().find_map(|l| l.strip_prefix("ExecStart=-")).unwrap();
+        assert_eq!(config_arg(&split_systemd(exec)), Some(PathBuf::from("/etc/cachedisk/my 100%.conf")));
+    }
+
+    #[test]
+    fn the_permission_rule_names_the_drives_units_alone() {
+        let mut c = cfg("data");
+        c.mount_users = vec!["alice".into(), "svc-b$".into()];
+        let r = polkit_rule(&c, &["srv-my\\x2ddisk.mount".to_string()]);
+        assert!(r.starts_with(RULE_MARK), "{r}");
+        for part in [
+            "action.id != \"org.freedesktop.systemd1.manage-units\"",
+            "[\"alice\", \"svc-b$\"].indexOf(subject.user) < 0",
+            // A backslash in a unit's name is a backslash in JavaScript.
+            "(unit == \"srv-my\\\\x2ddisk.mount\" && (verb == \"start\" || verb == \"stop\" || verb == \"reset-failed\"))",
+            "(unit == \"cachedisk-data.service\" && verb == \"start\")",
+            "(unit == \"cachedisk-data.stop.service\" && verb == \"start\")",
+            "return polkit.Result.YES;",
+        ] {
+            assert!(r.contains(part), "{part}\n{r}");
+        }
+        // The service itself is never stopped, nor any other verb allowed.
+        assert!(!r.contains("\"cachedisk-data.service\" && (verb"), "{r}");
+        assert_eq!(r.matches("polkit.Result.YES").count(), 1);
+        // Without a mount, the service and the stop request alone.
+        let r = polkit_rule(&c, &[]);
+        assert!(!r.contains(".mount"), "{r}");
+        assert_eq!(js_string("a\"b\\c\nd\u{2028}"), "\"a\\\"b\\\\c\\u000ad\\u2028\"");
+    }
+
+    #[test]
+    fn polkit_versions_that_read_rules() {
+        for v in ["0.106", "0.113", "0.120", "121", "124", "126\n"] {
+            assert!(polkit_takes_rules(v), "{v}");
+        }
+        for v in ["0.105", "0.96", "", "x", "version"] {
+            assert!(!polkit_takes_rules(v), "{v}");
+        }
     }
 
     #[test]

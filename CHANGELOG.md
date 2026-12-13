@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+- Linux gets the commands the app runs to set up and look after a drive:
+  `cachedisk setup` (and `setup-erase`), `mount`, `unmount`, `allow-mount`,
+  `resize-cache`, `grow` and `remove`. Each takes its request on standard
+  input (for those that need only the drive, its name on the command
+  line will do) and prints each step, then `done:` or `error:`. Setup
+  writes the drive's settings to /etc/cachedisk (the NAS secret in a file
+  of its own that only root reads), puts the cache in /var/lib/cachedisk
+  or a `cachedisk` folder on another SSD, makes a new \$disk volume where
+  asked, installs and starts the service, makes an ext4 (or XFS) file
+  system on a new drive, owned by the account that asked, and mounts it
+  with nosuid and nodev in a folder only root can change. If a step fails,
+  the steps before it are undone (an erase stays done).
+- Each of those commands, `prefetch` and `migrate` has a polkit action of
+  its own, which the Linux packages install: run through pkexec, as the
+  app will, the password prompt says what the command does and shows its
+  command line, which must name the drive (and for setup the volume). Run
+  that way, plain `setup` erases nothing that holds data; `setup-erase`
+  may.
+- A drive's new setting `mount_users` names the accounts that may mount,
+  unmount and prefetch it without a password. Setup puts the account that
+  asked there, and `sudo cachedisk allow-mount NAME` adds the account that
+  runs it. `cachedisk service install` turns it into a polkit rule that
+  lets those accounts start and stop that drive's units and nothing else,
+  and checks with polkit that it works (polkit 0.106 or newer: not Ubuntu
+  22.04); unmounting stops the drive through the new
+  `cachedisk-NAME.stop.service`. The drive's control channel lets them in
+  too.
+- Windows: when the app asks cachedisk to erase a NAS volume or to remove a
+  drive, cachedisk asks once more, in a Yes/No box of its own, before it
+  does.
+
 ## 0.3.0
 
 nasdisk is now $disk; the program is `cachedisk`. Drives set up with

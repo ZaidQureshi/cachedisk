@@ -22,13 +22,13 @@ const APP: &str = "cachedisk-app.exe";
 
 /// `cachedisk app-install [--pipe NAME]`.
 pub fn app_install(args: &[String]) -> Result<(), String> {
-    let text = if args.is_empty() { String::new() } else { read_request(args)? };
+    let text = if args.is_empty() { String::new() } else { read_request(args, false)?.no_names()? };
     finish(no_keys(&text).and_then(|()| imp::install()))
 }
 
 /// `cachedisk app-uninstall [--pipe NAME]`.
 pub fn app_uninstall(args: &[String]) -> Result<(), String> {
-    let text = if args.is_empty() { String::new() } else { read_request(args)? };
+    let text = if args.is_empty() { String::new() } else { read_request(args, false)?.no_names()? };
     finish(no_keys(&text).and_then(|()| imp::uninstall()))
 }
 

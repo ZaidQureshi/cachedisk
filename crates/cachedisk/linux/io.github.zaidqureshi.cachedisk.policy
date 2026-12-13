@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD polkit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/software/polkit/policyconfig-1.dtd">
+<!--
+  The password prompts of the $disk app on Linux: it runs
+  `pkexec /usr/bin/cachedisk COMMAND NAME [VOLUME]`, and each command has
+  an action of its own, so that the prompt says what the run does and
+  shows its command line. Every one asks for an administrator's password.
+  The packages install this file in /usr/share/polkit-1/actions.
+-->
+<policyconfig>
+  <vendor>$disk</vendor>
+  <vendor_url>https://github.com/ZaidQureshi/cachedisk</vendor_url>
+  <icon_name>drive-harddisk</icon_name>
+
+  <action id="io.github.zaidqureshi.cachedisk.setup">
+    <description>Set up a $disk drive</description>
+    <message>Authentication is required to set up a $disk drive on a NAS volume: $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/cachedisk</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">setup</annotate>
+  </action>
+
+  <action id="io.github.zaidqureshi.cachedisk.setup-erase">
+    <description>Erase a NAS volume and set up a $disk drive on it</description>
+    <message>Authentication is required to erase everything on a NAS volume and set up a $disk drive on it: $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/cachedisk</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">setup-erase</annotate>
+  </action>
+
+  <action id="io.github.zaidqureshi.cachedisk.remove">
+    <description>Remove a $disk drive</description>
+    <message>Authentication is required to remove a $disk drive (its NAS volume keeps what it holds): $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/cachedisk</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">remove</annotate>
+  </action>
+
+  <action id="io.github.zaidqureshi.cachedisk.resize-cache">
+    <description>Give a $disk drive a new cache</description>
+    <message>Authentication is required to give a $disk drive a new, empty cache: $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/cachedisk</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">resize-cache</annotate>
+  </action>
+
+  <action id="io.github.zaidqureshi.cachedisk.grow">
+    <description>Grow a $disk drive</description>
+    <message>Authentication is required to grow a $disk drive and its file system to fill its NAS volume: $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/cachedisk</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">grow</annotate>
+  </action>
+
+  <action id="io.github.zaidqureshi.cachedisk.mount">
+    <description>Mount a $disk drive</description>
+    <message>Authentication is required to mount a $disk drive: $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/cachedisk</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">mount</annotate>
+  </action>
+
+  <action id="io.github.zaidqureshi.cachedisk.unmount">
+    <description>Unmount a $disk drive</description>
+    <message>Authentication is required to unmount a $disk drive: $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/cachedisk</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">unmount</annotate>
+  </action>
+
+  <action id="io.github.zaidqureshi.cachedisk.allow-mount">
+    <description>Let an account mount a $disk drive without a password</description>
+    <message>Authentication is required to let your account mount and unmount a $disk drive without a password: $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/cachedisk</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">allow-mount</annotate>
+  </action>
+
+  <action id="io.github.zaidqureshi.cachedisk.prefetch">
+    <description>Load files into a $disk drive's cache</description>
+    <message>Authentication is required to load files into a $disk drive's SSD cache ahead of use: $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/cachedisk</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">prefetch</annotate>
+  </action>
+
+  <action id="io.github.zaidqureshi.cachedisk.migrate">
+    <description>Move drives from nasdisk to $disk</description>
+    <message>Authentication is required to move the drives set up by nasdisk to $disk: $(command_line)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/cachedisk</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">migrate</annotate>
+  </action>
+</policyconfig>

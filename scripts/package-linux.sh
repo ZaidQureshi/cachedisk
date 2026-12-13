@@ -8,8 +8,11 @@
 #
 # ARCH is x86_64 or arm64. Every package holds the same files:
 #   /usr/bin/cachedisk
+#   /usr/share/polkit-1/actions/io.github.zaidqureshi.cachedisk.policy
 #   /usr/share/doc/cachedisk/{README.md,INSTALL.md,CHANGELOG.md}
 #   /usr/share/licenses/cachedisk/{LICENSE-MIT,LICENSE-APACHE}
+# (the polkit policy names the password prompts of the app's commands,
+# which it runs through pkexec)
 # (the .deb adds /usr/share/doc/cachedisk/copyright, as Debian asks). The
 # packages run no scripts when they are installed or removed: a drive's
 # service is set up with `cachedisk service install`, which runs
@@ -59,6 +62,8 @@ trap 'rm -rf "$work"' EXIT
 stage() {
   local d=$1
   install -D -m 755 "$bin" "$d/usr/bin/cachedisk"
+  install -D -m 644 "$root/crates/cachedisk/linux/io.github.zaidqureshi.cachedisk.policy" \
+    "$d/usr/share/polkit-1/actions/io.github.zaidqureshi.cachedisk.policy"
   install -D -m 644 "$root/README.md" "$d/usr/share/doc/cachedisk/README.md"
   install -D -m 644 "$root/docs/linux.md" "$d/usr/share/doc/cachedisk/INSTALL.md"
   install -D -m 644 "$root/CHANGELOG.md" "$d/usr/share/doc/cachedisk/CHANGELOG.md"
@@ -89,7 +94,7 @@ mkdir -p "$deb/DEBIAN"
   echo "Installed-Size: $size_kib"
   # glibc 2.34 or newer (scripts/check-glibc.sh checks the program).
   echo "Depends: libc6 (>= 2.34), libgcc-s1"
-  echo "Recommends: systemd, udev, kmod"
+  echo "Recommends: systemd, udev, kmod, pkexec | policykit-1"
   echo "Section: admin"
   echo "Priority: optional"
   echo "Homepage: $url"
@@ -119,6 +124,7 @@ URL:            $url
 %global _build_id_links none
 Recommends:     systemd
 Recommends:     kmod
+Recommends:     polkit
 
 %description
 $description
@@ -128,6 +134,7 @@ cp -a $rpmtop/files/. %{buildroot}/
 
 %files
 %attr(0755,root,root) /usr/bin/cachedisk
+/usr/share/polkit-1/actions/io.github.zaidqureshi.cachedisk.policy
 %doc /usr/share/doc/cachedisk/README.md
 %doc /usr/share/doc/cachedisk/INSTALL.md
 %doc /usr/share/doc/cachedisk/CHANGELOG.md
@@ -164,6 +171,7 @@ license = Apache-2.0
 depend = glibc
 depend = gcc-libs
 optdepend = systemd: to serve drives from boot (cachedisk service install)
+optdepend = polkit: for the password prompts of the cachedisk app, and mounting without one
 EOF
 find "$pkg" -exec touch -h -d "@$epoch" {} +
 (
