@@ -92,7 +92,7 @@ pub fn tray_view(drives: &[DriveInfo], now: u64) -> TrayView {
 pub fn error_view(error: &str) -> TrayView {
     TrayView {
         icon: Icon::Problem,
-        tooltip: clip(&format!("cachedisk cannot list the drives: {error}"), TOOLTIP_MAX),
+        tooltip: clip(&format!("$disk cannot list the drives: {error}"), TOOLTIP_MAX),
         drives: Vec::new(),
     }
 }
@@ -121,9 +121,9 @@ pub fn clip(text: &str, max: usize) -> String {
 /// fit.
 fn tooltip(drives: &[TrayDrive]) -> String {
     if drives.is_empty() {
-        return "cachedisk: no drives yet".into();
+        return "$disk: no drives yet".into();
     }
-    let mut text = String::from("cachedisk");
+    let mut text = String::from("$disk");
     for (i, d) in drives.iter().enumerate() {
         let line = format!("\n{}: {}", d.title, d.state);
         let more = drives.len() - i - 1;
@@ -210,7 +210,7 @@ impl Watch {
                 out.push(Notice {
                     title: format!("{} cannot reach the NAS", v.title),
                     body: "Writes, and reads of what the cache holds, go on. Other reads wait until the NAS is \
-                           back. cachedisk keeps trying."
+                           back. $disk keeps trying."
                         .into(),
                     icon: Icon::Waiting,
                 });
@@ -235,8 +235,8 @@ impl Watch {
                 out.push(Notice {
                     title: format!("{} stopped", v.title),
                     body: why.map_or_else(
-                        || "Its service failed. Open cachedisk to see more.".into(),
-                        |e| format!("{}. Open cachedisk to see more.", e.trim_end_matches('.')),
+                        || "Its service failed. Open $disk to see more.".into(),
+                        |e| format!("{}. Open $disk to see more.", e.trim_end_matches('.')),
                     ),
                     icon: Icon::Problem,
                 });
@@ -246,7 +246,7 @@ impl Watch {
             if stuck && !told.stuck {
                 out.push(Notice {
                     title: format!("{} is not responding", v.title),
-                    body: "It has not reported for a while: cachedisk may be stuck. Open cachedisk to see more.".into(),
+                    body: "It has not reported for a while: $disk may be stuck. Open $disk to see more.".into(),
                     icon: Icon::Problem,
                 });
             }
@@ -363,7 +363,7 @@ pub fn menu(v: &TrayView, s: Settings, start_at_sign_in: bool, busy: &BTreeMap<S
         items.push(Item::Submenu { label: d.title.clone(), state, items: lines });
     }
     items.push(Item::Separator);
-    items.push(Item::Choice { label: "Open cachedisk".into(), does: Does::Window, checked: None, default: true });
+    items.push(Item::Choice { label: "Open $disk".into(), does: Does::Window, checked: None, default: true });
     items.push(Item::Separator);
     items.push(Item::Choice {
         label: "Notify me about problems".into(),
@@ -413,7 +413,7 @@ pub fn menu_text(items: &[Item]) -> String {
 /// What the tray says the first time it runs: where to find it.
 pub fn welcome() -> Notice {
     Notice {
-        title: "cachedisk is by the clock".into(),
+        title: "$disk is by the clock".into(),
         body: "Windows may keep its icon under the ^ arrow in the taskbar. Drag it next to the clock to keep your \
                drives in sight."
             .into(),
@@ -482,7 +482,7 @@ impl Settings {
         }
         let yes = |b: bool| if b { "yes" } else { "no" };
         let text = format!(
-            "# The cachedisk app's settings for this account.\nnotify = {}\nwelcomed = {}\n",
+            "# The $disk app's settings for this account.\nnotify = {}\nwelcomed = {}\n",
             yes(self.notify),
             yes(self.welcomed)
         );
@@ -551,7 +551,7 @@ mod tests {
             "icon: sending\n\
              drive: games | Games (G:) | Mounted, 1.2 GiB on its way to the NAS | open G:\\, unmount\n\
              drive: scratch | Scratch (S:) | Unmounted | mount\n\
-             tooltip: cachedisk\n\
+             tooltip: $disk\n\
              tooltip: Games (G:): Mounted, 1.2 GiB on its way to the NAS\n\
              tooltip: Scratch (S:): Unmounted\n"
         );
@@ -567,7 +567,7 @@ mod tests {
         let t = tray_view(&drives, NOW).tooltip;
         assert!(t.encode_utf16().count() <= TOOLTIP_MAX, "{t}");
         assert!(t.ends_with(" more"), "{t}");
-        assert!(t.lines().all(|l| l == "cachedisk" || l.contains("on its way") || l.ends_with(" more")), "{t}");
+        assert!(t.lines().all(|l| l == "$disk" || l.contains("on its way") || l.ends_with(" more")), "{t}");
     }
 
     #[test]
@@ -595,7 +595,7 @@ mod tests {
         failed.status.as_mut().unwrap().error = Some("the NAS volume is gone.".into());
         let n = w.look(&[failed.clone()], NOW);
         assert_eq!(n[0].title, "Games (G:) stopped");
-        assert_eq!(n[0].body, "the NAS volume is gone. Open cachedisk to see more.");
+        assert_eq!(n[0].body, "the NAS volume is gone. Open $disk to see more.");
         assert_eq!(n[0].icon, Icon::Problem);
         assert!(w.look(&[failed], NOW).is_empty());
         // Not responding, once.
@@ -620,7 +620,7 @@ mod tests {
              Scratch (S:): Unmounted >\n\
              \x20   Mount\n\
              ---\n\
-             Open cachedisk (default)\n\
+             Open $disk (default)\n\
              ---\n\
              [x] Notify me about problems\n\
              [x] Start when I sign in\n\
@@ -650,7 +650,7 @@ mod tests {
         assert!(menu_text(&menu(&tray_view(&[], NOW), on, true, &busy)).starts_with("(No drives yet)\n---\n"));
         let e = error_view("cannot run cachedisk.exe: not found");
         assert_eq!(e.icon, Icon::Problem);
-        assert_eq!(e.tooltip, "cachedisk cannot list the drives: cannot run cachedisk.exe: not found");
+        assert_eq!(e.tooltip, "$disk cannot list the drives: cannot run cachedisk.exe: not found");
         assert!(menu_text(&menu(&e, on, true, &busy)).starts_with("(Cannot list the drives)\n"));
     }
 

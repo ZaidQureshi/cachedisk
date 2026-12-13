@@ -27,8 +27,8 @@ fn main() {
         [16, 20, 24, 32, 40, 48, 64].into_iter().map(|size| (size, icon::app(size).rgba)).collect();
     let version = winres::Version {
         version: env!("CARGO_PKG_VERSION"),
-        description: "cachedisk",
-        product: "cachedisk",
+        description: "$disk",
+        product: "$disk",
         file_name: "cachedisk.exe",
     };
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("cachedisk.res");

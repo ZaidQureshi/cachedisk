@@ -40,6 +40,15 @@ fn installed() -> Result<Vec<Installed>, String> {
     Ok(Vec::new())
 }
 
+/// The drive a service named `prefix` + NAME serves, in lower case, if
+/// the service's name starts that way: Windows compares service names
+/// without regard to case.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn drive_of(service: &str, prefix: &str) -> Option<String> {
+    let rest = service.get(prefix.len()..)?;
+    (service[..prefix.len()].eq_ignore_ascii_case(prefix) && !rest.is_empty()).then(|| rest.to_ascii_lowercase())
+}
+
 /// The configuration file a command line names with `-c` or `--config`.
 pub(crate) fn config_arg(args: &[String]) -> Option<PathBuf> {
     args.windows(2).find(|w| w[0] == "-c" || w[0] == "--config").map(|w| PathBuf::from(&w[1]))
@@ -373,6 +382,17 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn service_names_give_their_drive() {
+        assert_eq!(drive_of("cachedisk-games", "cachedisk-"), Some("games".into()));
+        assert_eq!(drive_of("CacheDisk-Games", "cachedisk-"), Some("games".into()));
+        assert_eq!(drive_of("nasdisk-games", "nasdisk-"), Some("games".into()));
+        assert_eq!(drive_of("nasdisk-games", "cachedisk-"), None);
+        assert_eq!(drive_of("cachedisk-", "cachedisk-"), None);
+        assert_eq!(drive_of("cache", "cachedisk-"), None);
+        assert_eq!(drive_of("cachedisé-x", "cachedisk-"), None);
     }
 
     #[test]

@@ -125,7 +125,7 @@ fn service_unit(cfg: &Config, exe: &Path, conf: &Path) -> String {
     format!(
         "{MARK}
 [Unit]
-Description=cachedisk drive {name}
+Description=$disk drive {name}
 Documentation=https://github.com/ZaidQureshi/cachedisk/blob/main/docs/linux.md
 # A wait for the NAS must not hold up the boot: no ordering against the
 # boot targets, which the default dependencies would add.
@@ -171,7 +171,7 @@ fn mount_unit(cfg: &Config, at: &Path, options: &str) -> String {
     format!(
         "{MARK}
 [Unit]
-Description=cachedisk drive {name} at {at}
+Description=$disk drive {name} at {at}
 Documentation=https://github.com/ZaidQureshi/cachedisk/blob/main/docs/linux.md
 # Mounted once the drive serves, and never holding up the boot. Wants=,
 # not Requires=: systemd would unmount and mount again at every automatic

@@ -330,7 +330,7 @@ mod windows {
         if session == NO_CONSOLE_SESSION {
             return false;
         }
-        let title = wide("cachedisk");
+        let title = wide("$disk");
         let msg = wide(text);
         let icon = match level {
             Level::Info => MB_ICONINFORMATION,

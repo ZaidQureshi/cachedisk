@@ -13,11 +13,11 @@ use std::sync::Arc;
 
 const USAGE: &str = "Usage: cachedisk-app [--demo] [--uninstall | --tray | --tray-model]
 
-The cachedisk app: set up, mount and unmount cachedisk drives.
+The $disk app: set up, mount and unmount $disk drives.
 
   --demo        Show made-up drives; nothing on this computer changes
-  --uninstall   Open at Uninstall cachedisk (as Installed apps does)
-  --tray        Show cachedisk by the clock (Windows): how each drive is doing,
+  --uninstall   Open at Uninstall $disk (as Installed apps does)
+  --tray        Show $disk by the clock (Windows): how each drive is doing,
                 a menu to mount and unmount, notifications about problems
   --tray-model  Print what the icon by the clock shows, and exit
   -V, --version Print the version
@@ -106,8 +106,8 @@ fn main() {
         }
     }
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(if demo { "cachedisk (demo)" } else { "cachedisk" })
-        .with_app_id("cachedisk")
+        .with_title(if demo { "$disk (demo)" } else { "$disk" })
+        .with_app_id("io.github.zaidqureshi.cachedisk")
         .with_inner_size([900.0, 720.0])
         .with_min_inner_size([640.0, 480.0]);
     // On Windows the window's icons are set once it is there, drawn at the
@@ -140,7 +140,7 @@ fn main() {
         }),
     );
     if let Err(e) = result {
-        let text = format!("The cachedisk window cannot open: {e}");
+        let text = format!("The $disk window cannot open: {e}");
         if smoke_test {
             eprintln!("cachedisk-app: {text}");
         } else {
@@ -202,7 +202,7 @@ fn fail(text: &str) {
             fn MessageBoxW(window: *mut std::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
         }
         let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-        let (t, c) = (wide(text), wide("cachedisk"));
+        let (t, c) = (wide(text), wide("$disk"));
         const MB_ICONERROR: u32 = 0x10;
         // SAFETY: NUL-terminated strings; no owner window.
         unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONERROR) };

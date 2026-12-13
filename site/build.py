@@ -101,6 +101,13 @@ def slugify(text, seen):
     return s if n == 0 else f"{s}-{n}"
 
 
+def plain(inline):
+    """An inline token's text as it reads: "\\$disk" reads as "$disk"."""
+    kids = inline.children or []
+    return "".join(" " if k.type in ("softbreak", "hardbreak") else k.content for k in kids
+                   if k.type in ("text", "code_inline", "softbreak", "hardbreak")) or inline.content
+
+
 def take_section(markdown, heading):
     """The "## heading" section of a Markdown text, as a page of its own."""
     lines = markdown.splitlines()
@@ -180,7 +187,7 @@ class Site:
         seen, title = {}, None
         for i, tok in enumerate(tokens):
             if tok.type == "heading_open":
-                text = tokens[i + 1].content
+                text = plain(tokens[i + 1])
                 tok.attrSet("id", slugify(text, seen))
                 if tok.tag == "h1" and title is None:
                     title = text

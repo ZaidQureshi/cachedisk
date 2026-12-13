@@ -156,7 +156,9 @@ pub fn signal_serve(cfg: &crate::config::Config, r: Reason) -> Result<bool, Stri
     {
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
         let args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
-        let is_serve = args.first().is_some_and(|a| a.ends_with(b"cachedisk"))
+        // nasdisk: cachedisk's name before 0.3, which drives set up then
+        // run until `cachedisk migrate`.
+        let is_serve = args.first().is_some_and(|a| a.ends_with(b"cachedisk") || a.ends_with(b"nasdisk"))
             && args.iter().any(|a| *a == b"serve" || *a == b"service-run");
         if !is_serve {
             return Err(format!(
@@ -173,7 +175,8 @@ pub fn signal_serve(cfg: &crate::config::Config, r: Reason) -> Result<bool, Stri
         let mut path = [0u8; 4096];
         // SAFETY: a buffer of the size passed (PROC_PIDPATHINFO_MAXSIZE).
         let n = unsafe { proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-        if n > 0 && !path[..n as usize].ends_with(b"/cachedisk") {
+        let path = &path[..n.max(0) as usize];
+        if n > 0 && !(path.ends_with(b"/cachedisk") || path.ends_with(b"/nasdisk")) {
             return Err(format!(
                 "process {pid}, which the status file names, is not cachedisk; the cache is held by another program"
             ));

@@ -330,7 +330,7 @@ Write-Host "This account: $Sid, written as $Written"
 $StdDir = Join-Path $Out 'standard-user'
 New-Item -ItemType Directory -Force -Path $StdDir | Out-Null
 $Installed = Join-Path $env:ProgramFiles 'cachedisk'
-$Link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'cachedisk.lnk'
+$Link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) '$disk.lnk'
 $UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\cachedisk'
 # A download of another build: cachedisk.exe with a byte after its end, and a
 # stand-in for the app.
@@ -535,7 +535,7 @@ try {
     [IO.File]::WriteAllBytes($NewExe, [IO.File]::ReadAllBytes($Exe) + [byte[]](0))
     Copy-Item $Exe (Join-Path $Download 'cachedisk-app.exe')
     $r = Invoke-Cachedisk 'app-install' @('app-install') -Program $NewExe
-    $ok = $r.Code -eq 0 -and (Outcome $r) -match '^done: cachedisk \S+ is installed' -and
+    $ok = $r.Code -eq 0 -and (Outcome $r) -match '^done: \$disk \S+ is installed' -and
         (Get-FileHash (Join-Path $Installed 'cachedisk.exe')).Hash -eq (Get-FileHash $NewExe).Hash -and
         (Test-Path (Join-Path $Installed 'cachedisk-app.exe'))
     Result $ok 'app-install puts cachedisk and the app in Program Files, over the cachedisk.exe a drive runs' (Outcome $r)
@@ -544,9 +544,9 @@ try {
     $target = if (Test-Path $Link) { (New-Object -ComObject WScript.Shell).CreateShortcut($Link).TargetPath } else { '(no entry)' }
     Result ($target -eq (Join-Path $Installed 'cachedisk-app.exe')) 'the Start menu entry opens the installed app' $target
     $entry = Get-ItemProperty $UninstallKey -ErrorAction SilentlyContinue
-    $ok = $entry -and $entry.DisplayName -eq 'cachedisk' -and $entry.DisplayVersion -match '^\d+\.\d+\.\d+' -and
+    $ok = $entry -and $entry.DisplayName -eq '$disk' -and $entry.DisplayVersion -match '^\d+\.\d+\.\d+' -and
         $entry.UninstallString -eq "`"$(Join-Path $Installed 'cachedisk-app.exe')`" --uninstall"
-    Result $ok 'Installed apps lists cachedisk, and its Uninstall opens the app' $(if ($entry) { "$($entry.DisplayName) $($entry.DisplayVersion): $($entry.UninstallString)" })
+    Result $ok 'Installed apps lists $disk, and its Uninstall opens the app' $(if ($entry) { "$($entry.DisplayName) $($entry.DisplayVersion): $($entry.UninstallString)" })
     $svc = Get-Service 'cachedisk-e2e'
     Result ($svc.Status -eq 'Running' -and (Get-FileHash $file).Hash -eq $hash) 'the drive keeps running the old cachedisk.exe, with the file' "$($svc.Status)"
     $r = Invoke-Cachedisk 'app-uninstall-drives-left' @('app-uninstall')
@@ -595,7 +595,7 @@ try {
     # runs the files in Program Files.
     $r = Invoke-Cachedisk 'app-uninstall' @('app-uninstall') -Program $NewExe
     $left = @(Get-ChildItem $Installed -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*.old' } | ForEach-Object Name)
-    $ok = $r.Code -eq 0 -and (Outcome $r) -match '^done: cachedisk is uninstalled' -and -not (Test-Path $Link) -and
+    $ok = $r.Code -eq 0 -and (Outcome $r) -match '^done: \$disk is uninstalled' -and -not (Test-Path $Link) -and
         -not (Test-Path $UninstallKey) -and $left.Count -eq 0
     Result $ok 'app-uninstall takes cachedisk, the app and their entries away' "$(Outcome $r); left: $($left -join ', ')"
     # As Installed apps does it: the installed cachedisk runs the uninstall,

@@ -628,10 +628,10 @@ impl App {
                 self.mark(ui);
             }
             let title = match &self.screen {
-                Screen::Drives => "cachedisk".to_string(),
+                Screen::Drives => "$disk".to_string(),
                 Screen::Add => "Add a drive".to_string(),
                 Screen::Manage(name) => format!("Manage {name}"),
-                Screen::Uninstall => "Uninstall cachedisk".to_string(),
+                Screen::Uninstall => "Uninstall $disk".to_string(),
             };
             ui.label(RichText::new(title).family(theme::semibold()).size(18.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -693,7 +693,7 @@ impl App {
             let mut back = false;
             note_frame(ui, theme::accent(theme), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Once the drives are removed, cachedisk can be uninstalled.");
+                    ui.label("Once the drives are removed, $disk can be uninstalled.");
                     back = ui.button("Back to Uninstall").clicked();
                 });
             });
@@ -768,10 +768,7 @@ impl App {
                  needs attention.",
             );
             ui.add_space(2.0);
-            ui.add_enabled(
-                !pending,
-                Checkbox::new(&mut shown, "Show cachedisk by the clock and start it when I sign in"),
-            );
+            ui.add_enabled(!pending, Checkbox::new(&mut shown, "Show $disk by the clock and start it when I sign in"));
             ui.add_enabled(!pending && shown, Checkbox::new(&mut notify, "Notify me about problems with the drives"));
             ui.label(
                 RichText::new(
@@ -960,7 +957,7 @@ impl App {
                         .on_disabled_hover_text(if !self.windows {
                             "Comes to Linux and macOS later"
                         } else if cache.is_none() {
-                            "cachedisk cannot read where this drive's cache is"
+                            "$disk cannot read where this drive's cache is"
                         } else {
                             "Wait for the change under way"
                         })
@@ -1022,7 +1019,7 @@ impl App {
         card(ui, theme, |ui| {
             ui.label(RichText::new(format!("Remove {}?", d.name)).family(theme::semibold()).size(16.0));
             ui.label(
-                "cachedisk first writes everything the cache holds back to the NAS, then takes the drive off this \
+                "$disk first writes everything the cache holds back to the NAS, then takes the drive off this \
                  computer. The volume on the NAS keeps everything it holds: it can be set up again, here or on \
                  another computer.",
             );
@@ -1074,10 +1071,9 @@ impl App {
         let mut cancel = false;
         card(ui, theme, |ui| {
             ui.label(RichText::new(format!("Resize the cache of {}", d.name)).family(theme::semibold()).size(16.0));
-            let mut text =
-                "cachedisk first writes everything the cache holds back to the NAS, then makes a new, empty \
+            let mut text = "$disk first writes everything the cache holds back to the NAS, then makes a new, empty \
                             cache, which fills again as the drive is used."
-                    .to_string();
+                .to_string();
             if d.service_state == "running" {
                 text += " The drive is unmounted for a moment and mounted again: programs must close their files \
                          on it first.";
@@ -1273,42 +1269,42 @@ impl App {
         let (mut install, mut open, mut hide) = (false, false, false);
         card(ui, theme, |ui| {
             if let Some(done) = &c.done {
-                ui.label(RichText::new("cachedisk is installed").family(theme::semibold()).size(16.0));
+                ui.label(RichText::new("$disk is installed").family(theme::semibold()).size(16.0));
                 ui.label(format!(
-                    "{}. From now on, open cachedisk from the Start menu; this copy in {} is no longer needed.",
+                    "{}. From now on, open $disk from the Start menu; this copy in {} is no longer needed.",
                     capitalized(done),
                     i.here
                 ));
             } else if same_installed && c.error.is_none() && !c.running {
-                ui.label(RichText::new("cachedisk is installed on this PC").family(theme::semibold()).size(16.0));
+                ui.label(RichText::new("$disk is installed on this PC").family(theme::semibold()).size(16.0));
                 ui.label(format!(
                     "This copy runs from {}. The installed one is the same, and opens from the Start menu.",
                     i.here
                 ));
             } else {
-                ui.label(RichText::new("Install cachedisk on this PC").family(theme::semibold()).size(16.0));
+                ui.label(RichText::new("Install $disk on this PC").family(theme::semibold()).size(16.0));
                 ui.label(format!(
-                    "This copy runs from {}. Install puts cachedisk and this app in {}, and adds cachedisk to the Start \
+                    "This copy runs from {}. Install puts $disk and this app in {}, and adds $disk to the Start \
                      menu and to Installed apps. Windows asks for an administrator's permission once.",
                     i.here, i.folder
                 ));
                 if let Some(old) = &i.installed_version {
                     let mut text = match &i.version {
                         _ if i.same_cachedisk => {
-                            format!("cachedisk {old} is there already: Install puts this app beside it.")
+                            format!("$disk {old} is there already: Install puts this app beside it.")
                         }
                         Some(new) if new != old => {
-                            format!("cachedisk {old} is there now: Install replaces it with cachedisk {new}.")
+                            format!("$disk {old} is there now: Install replaces it with $disk {new}.")
                         }
                         // The same version built from other code (a test
                         // build), or one that does not say.
                         _ => format!(
-                            "cachedisk {old} is there now, built differently: Install replaces it with this copy's."
+                            "$disk {old} is there now, built differently: Install replaces it with this copy's."
                         ),
                     };
                     if !i.same_cachedisk && self.drives.iter().any(|d| d.service_state != "stopped") {
                         text += &format!(
-                            " Drives that are mounted keep running cachedisk {old} until they are unmounted or Windows \
+                            " Drives that are mounted keep running $disk {old} until they are unmounted or Windows \
                              restarts."
                         );
                     }
@@ -1316,7 +1312,7 @@ impl App {
                 }
                 ui.add_enabled(
                     !c.running,
-                    Checkbox::new(&mut self.install_tray, "Show cachedisk by the clock and start it when I sign in"),
+                    Checkbox::new(&mut self.install_tray, "Show $disk by the clock and start it when I sign in"),
                 );
                 steps(ui, theme, &self.progress, c.running, c.error.is_some());
                 if let Some(e) = &c.error {
@@ -1328,7 +1324,7 @@ impl App {
                 if c.done.is_some() || (same_installed && c.error.is_none() && !c.running) {
                     open = primary(ui, theme, "Open the installed app").clicked();
                 } else {
-                    let label = if c.error.is_some() { "Try again" } else { "Install cachedisk" };
+                    let label = if c.error.is_some() { "Try again" } else { "Install $disk" };
                     install = ui.add_enabled(!c.running, primary_button(theme, label)).clicked();
                 }
                 hide = ui.add_enabled(!c.running, Button::new("Not now")).clicked();
@@ -1362,15 +1358,15 @@ impl App {
         let (mut go, mut cancel, mut close, mut to_drives) = (false, false, false, false);
         card(ui, theme, |ui| {
             if let Some(done) = &c.done {
-                ui.label(RichText::new("cachedisk is uninstalled").family(theme::semibold()).size(17.0));
+                ui.label(RichText::new("$disk is uninstalled").family(theme::semibold()).size(17.0));
                 ui.label(format!("{}. You can close this window.", capitalized(done)));
                 ui.add_space(6.0);
                 close = primary(ui, theme, "Close").clicked();
                 return;
             }
-            ui.label(RichText::new("Uninstall cachedisk").family(theme::semibold()).size(17.0));
+            ui.label(RichText::new("Uninstall $disk").family(theme::semibold()).size(17.0));
             ui.label(format!(
-                "This takes cachedisk and this app off this PC: the programs in {folder}, the entry in the Start menu \
+                "This takes $disk and this app off this PC: the programs in {folder}, the entry in the Start menu \
                  and the one under Installed apps. Windows asks for an administrator's permission."
             ));
             if !self.loaded {
@@ -1404,7 +1400,7 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 cancel = ui.add_enabled(!c.running, Button::new("Cancel")).clicked();
-                go = ui.add_enabled(!c.running, danger_button(theme, "Uninstall cachedisk")).clicked();
+                go = ui.add_enabled(!c.running, danger_button(theme, "Uninstall $disk")).clicked();
                 if c.running && self.progress.is_empty() {
                     ui.spinner();
                     ui.label("Waiting for permission\u{2026}");
@@ -1476,7 +1472,7 @@ impl App {
     }
 
     fn step_nas(&mut self, ui: &mut Ui, theme: Theme) {
-        Self::step_heading(ui, "Which NAS?", "cachedisk asks the NAS which volumes it offers over iSCSI.", theme);
+        Self::step_heading(ui, "Which NAS?", "$disk asks the NAS which volumes it offers over iSCSI.", theme);
         let w = &mut self.wizard;
         labelled_text(ui, theme, "NAS address (name or IP address)", &mut w.host, false);
         labelled_text(ui, theme, "Port", &mut w.port, false);
@@ -1518,7 +1514,7 @@ impl App {
         Self::step_heading(
             ui,
             "Which volume?",
-            "The volume becomes the drive. A volume that is already a cachedisk drive keeps what it holds.",
+            "The volume becomes the drive. A volume that is already a $disk drive keeps what it holds.",
             theme,
         );
         let w = &mut self.wizard;
@@ -1533,8 +1529,8 @@ impl App {
             let what = match (&v.in_use_by, &v.contents) {
                 (Some(d), _) => format!("used by the drive {d} on this computer"),
                 (None, Contents::Blank) => "blank".to_string(),
-                (None, Contents::Cachedisk(label)) if label.is_empty() => "already a cachedisk drive".to_string(),
-                (None, Contents::Cachedisk(label)) => format!("already a cachedisk drive (\"{label}\")"),
+                (None, Contents::Cachedisk(label)) if label.is_empty() => "already a $disk drive".to_string(),
+                (None, Contents::Cachedisk(label)) => format!("already a $disk drive (\"{label}\")"),
                 (None, Contents::Other(x)) => format!("holds other data ({x}), which would be erased"),
                 (None, Contents::Unknown(why)) => format!("cannot be used: {why}"),
             };
@@ -1777,7 +1773,7 @@ impl App {
                 ),
             );
         } else {
-            ui.label("The volume is already a cachedisk drive: what it holds stays.");
+            ui.label("The volume is already a $disk drive: what it holds stays.");
         }
         let w = &mut self.wizard;
         steps(ui, theme, &self.progress, w.setting_up, w.error.is_some());
@@ -1853,10 +1849,10 @@ fn whole_volume_cache_gib(size: u64, log_for: impl Fn(u64) -> u64) -> u64 {
 
 /// The name a drive on a volume gets at first: the volume's name in lower
 /// case, without the "cachedisk-" its NAS target may start with (as
-/// scripts/setup-drive.ps1 names them).
+/// scripts/setup-drive.ps1 names them; "nasdisk-" before the rename).
 fn suggested_name(v: &NasVolume) -> String {
     let name = v.short_name().to_ascii_lowercase();
-    match name.strip_prefix("cachedisk-") {
+    match name.strip_prefix("cachedisk-").or_else(|| name.strip_prefix("nasdisk-")) {
         Some(rest) if !rest.is_empty() => rest.to_string(),
         _ => name,
     }
@@ -2275,6 +2271,7 @@ mod tests {
         assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:cachedisk-apptest", 0, "")), "apptest");
         assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:Games", 0, "")), "games");
         assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:cachedisk-", 0, "")), "cachedisk-");
+        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:nasdisk-games", 0, "")), "games");
         assert_eq!(capitalized(&suggested_name(&volume("iqn.x:cachedisk-apptest", 0, ""))), "Apptest");
     }
 

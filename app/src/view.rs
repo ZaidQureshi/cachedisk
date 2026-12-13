@@ -214,7 +214,7 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
         if let Some(e) = &d.status_error {
             if e.contains("os error 5") || e.contains("ermission denied") {
                 notes.push(
-                    "Update cachedisk to see this drive's details: its status file is for administrators only.".into(),
+                    "Update $disk to see this drive's details: its status file is for administrators only.".into(),
                 );
             } else if running {
                 notes.push(format!("No status: {e}"));
@@ -222,7 +222,7 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
         }
     }
     if health == Health::Problem && pill == "Not responding" {
-        notes.push("The drive has not reported for a while: cachedisk may be stuck.".into());
+        notes.push("The drive has not reported for a while: $disk may be stuck.".into());
     }
     if d.start_at_boot == Some(false) {
         notes.push("Mount at startup is off".into());
@@ -380,7 +380,7 @@ mod tests {
         d.status_error = Some(r"cannot read C:\x.status: Access is denied. (os error 5)".into());
         let v = drive_view(&d, 101);
         assert_eq!(v.pill, "Running");
-        assert!(v.notes[0].starts_with("Update cachedisk"));
+        assert!(v.notes[0].starts_with("Update $disk"));
     }
 
     #[test]

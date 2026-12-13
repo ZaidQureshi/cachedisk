@@ -649,26 +649,26 @@ fn install_from_where_it_was_unzipped() {
     let (opened, tray) = (backend.opened.clone(), backend.tray.clone());
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    assert!(has(&h, "Install cachedisk on this PC"));
+    assert!(has(&h, "Install $disk on this PC"));
     assert!(has(&h, r"This copy runs from C:\Users\sam\Downloads\cachedisk-v0.2.0-windows-x64."));
-    assert!(has(&h, r"Install puts cachedisk and this app in C:\Program Files\cachedisk"));
+    assert!(has(&h, r"Install puts $disk and this app in C:\Program Files\cachedisk"));
     // Asked before the icon by the clock stays: ticked to start with.
-    let tick = h.get_by_label("Show cachedisk by the clock and start it when I sign in");
+    let tick = h.get_by_label("Show $disk by the clock and start it when I sign in");
     assert_eq!(tick.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     snapshot(&mut h, "drives-install");
-    h.get_by_label("Install cachedisk").click();
+    h.get_by_label("Install $disk").click();
     h.run();
-    assert!(has(&h, "cachedisk is installed"));
+    assert!(has(&h, "$disk is installed"));
     assert!(has(
         &h,
         concat!(
-            "cachedisk ",
+            "$disk ",
             env!("CARGO_PKG_VERSION"),
             r" is installed in C:\Program Files\cachedisk, with an entry in the Start menu; ",
             "its icon is by the clock."
         )
     ));
-    assert!(has(&h, "From now on, open cachedisk from the Start menu"));
+    assert!(has(&h, "From now on, open $disk from the Start menu"));
     assert_eq!(tray.lock().unwrap().1, ["shown: true"]);
     h.get_by_label("Open the installed app").click();
     h.run();
@@ -681,14 +681,14 @@ fn install_without_the_icon_by_the_clock() {
     let tray = backend.tray.clone();
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    h.get_by_label("Show cachedisk by the clock and start it when I sign in").click();
+    h.get_by_label("Show $disk by the clock and start it when I sign in").click();
     h.run();
-    h.get_by_label("Install cachedisk").click();
+    h.get_by_label("Install $disk").click();
     h.run();
     assert!(has(
         &h,
         concat!(
-            "cachedisk ",
+            "$disk ",
             env!("CARGO_PKG_VERSION"),
             r" is installed in C:\Program Files\cachedisk, with an entry in the Start menu."
         )
@@ -712,7 +712,7 @@ fn the_installed_app_has_settings_for_its_icon_by_the_clock() {
     assert_eq!(tray.lock().unwrap().1, ["notify: false"]);
     assert_eq!(h.get_by_label(notify).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
     // Hidden, it cannot notify: that box waits until it shows again.
-    h.get_by_label("Show cachedisk by the clock and start it when I sign in").click();
+    h.get_by_label("Show $disk by the clock and start it when I sign in").click();
     h.run();
     assert_eq!(tray.lock().unwrap().1, ["notify: false", "shown: false"]);
     assert!(h.get_by_label(notify).accesskit_node().is_disabled());
@@ -731,13 +731,13 @@ fn install_over_another_version_says_what_changes() {
     backend.install_fails = true;
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    assert!(has(&h, "cachedisk 0.1.0 is there now: Install replaces it with cachedisk 0.2.0."));
+    assert!(has(&h, "$disk 0.1.0 is there now: Install replaces it with $disk 0.2.0."));
     // games is mounted.
     assert!(has(
         &h,
-        "Drives that are mounted keep running cachedisk 0.1.0 until they are unmounted or Windows restarts."
+        "Drives that are mounted keep running $disk 0.1.0 until they are unmounted or Windows restarts."
     ));
-    h.get_by_label("Install cachedisk").click();
+    h.get_by_label("Install $disk").click();
     h.run();
     assert!(has(&h, r"Copying cachedisk and the app to C:\Program Files\cachedisk: failed"));
     assert!(has(&h, "being used by another process"));
@@ -745,7 +745,7 @@ fn install_over_another_version_says_what_changes() {
     // Not now: the card goes until the app opens again.
     h.get_by_label("Not now").click();
     h.run();
-    assert!(!has(&h, "Install cachedisk on this PC"));
+    assert!(!has(&h, "Install $disk on this PC"));
     assert!(has(&h, "NAS connected"));
 }
 
@@ -753,9 +753,9 @@ fn install_over_another_version_says_what_changes() {
 fn the_same_version_installed_opens_from_the_start_menu() {
     let mut h = harness_with(Arc::new(Unzipped::new(Some("0.2.0"), "0.2.0")), Theme::Light);
     h.run();
-    assert!(has(&h, "cachedisk is installed on this PC"));
+    assert!(has(&h, "$disk is installed on this PC"));
     assert!(has(&h, "The installed one is the same, and opens from the Start menu."));
-    assert!(h.query_by_label("Install cachedisk").is_none());
+    assert!(h.query_by_label("Install $disk").is_none());
 }
 
 #[test]
@@ -765,12 +765,12 @@ fn the_same_version_built_differently_is_replaced() {
     (backend.state.same_cachedisk, backend.state.same_app) = (false, false);
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    assert!(has(&h, "cachedisk 0.2.0 is there now, built differently: Install replaces it with this copy's."));
+    assert!(has(&h, "$disk 0.2.0 is there now, built differently: Install replaces it with this copy's."));
     assert!(has(
         &h,
-        "Drives that are mounted keep running cachedisk 0.2.0 until they are unmounted or Windows restarts."
+        "Drives that are mounted keep running $disk 0.2.0 until they are unmounted or Windows restarts."
     ));
-    assert!(h.query_by_label("Install cachedisk").is_some());
+    assert!(h.query_by_label("Install $disk").is_some());
 }
 
 #[test]
@@ -779,9 +779,9 @@ fn the_same_cachedisk_installed_gets_the_app_beside_it() {
     backend.state.same_app = false;
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    assert!(has(&h, "cachedisk 0.2.0 is there already: Install puts this app beside it."));
+    assert!(has(&h, "$disk 0.2.0 is there already: Install puts this app beside it."));
     assert!(!has(&h, "keep running"));
-    assert!(h.query_by_label("Install cachedisk").is_some());
+    assert!(h.query_by_label("Install $disk").is_some());
 }
 
 #[test]
@@ -790,8 +790,8 @@ fn the_installed_app_offers_no_install() {
     backend.state.is_installed = true;
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    assert!(!has(&h, "Install cachedisk"));
-    assert!(!has(&h, "cachedisk is installed"));
+    assert!(!has(&h, "Install $disk"));
+    assert!(!has(&h, "$disk is installed"));
 }
 
 #[test]
@@ -799,13 +799,13 @@ fn uninstall_waits_until_the_drives_are_removed() {
     let mut h = harness();
     h.state_mut().screen = Screen::Uninstall;
     h.run();
-    assert!(has(&h, "Uninstall cachedisk"));
+    assert!(has(&h, "Uninstall $disk"));
     assert!(has(&h, "Remove the drives first: games and scratch."));
-    assert!(h.query_by_role_and_label(Role::Button, "Uninstall cachedisk").is_none());
+    assert!(h.query_by_role_and_label(Role::Button, "Uninstall $disk").is_none());
     snapshot(&mut h, "uninstall-drives-left");
     h.get_by_label("Go to the drives").click();
     h.run();
-    assert!(has(&h, "Once the drives are removed, cachedisk can be uninstalled."));
+    assert!(has(&h, "Once the drives are removed, $disk can be uninstalled."));
     for _ in 0..2 {
         h.query_all_by_label("Manage").next().unwrap().click();
         h.run();
@@ -819,12 +819,12 @@ fn uninstall_waits_until_the_drives_are_removed() {
     h.run();
     assert!(has(&h, r"the programs in C:\Program Files\cachedisk"));
     snapshot(&mut h, "uninstall");
-    h.get_by_role_and_label(Role::Button, "Uninstall cachedisk").click();
+    h.get_by_role_and_label(Role::Button, "Uninstall $disk").click();
     h.run();
-    assert!(has(&h, "cachedisk is uninstalled"));
+    assert!(has(&h, "$disk is uninstalled"));
     assert!(has(
         &h,
-        "cachedisk is uninstalled; Windows deletes its last files when it restarts. You can close this window."
+        "$disk is uninstalled; Windows deletes its last files when it restarts. You can close this window."
     ));
 }
 

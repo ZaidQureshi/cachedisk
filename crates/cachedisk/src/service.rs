@@ -7,7 +7,7 @@
 use crate::admin::parse_args;
 use crate::config::Config;
 use crate::drive::{Drive, NasLoginState};
-use crate::drives::{config_arg, split_command_line, Installed};
+use crate::drives::{config_arg, drive_of, split_command_line, Installed};
 use crate::events::{self, Alerts, Level};
 use crate::serve::{self, Cx, Host};
 use crate::shutdown::{self, Reason};
@@ -254,10 +254,14 @@ fn scm(access: u32) -> Result<Sc, String> {
     Ok(Sc(h))
 }
 
+/// The start of every drive's service name.
+const PREFIX: &str = "cachedisk-";
+
 /// The service's name for a configuration.
 pub(crate) fn service_name(cfg: &Config) -> String {
-    format!("cachedisk-{}", cfg.name)
+    format!("{PREFIX}{}", cfg.name)
 }
+
 
 /// Opens the configuration's service; `None` if it is not installed.
 fn open_service(cfg: &Config, access: u32) -> Result<Option<Sc>, String> {
@@ -363,7 +367,7 @@ fn cachedisk_services(m: &Sc) -> Result<Vec<(String, u32, u32)>, String> {
         for e in entries {
             // SAFETY: the name is a NUL-terminated string in the buffer.
             let name = unsafe { from_wide(e.name) };
-            if name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("cachedisk-")) && name.len() > 8 {
+            if drive_of(&name, PREFIX).is_some() {
                 out.push((name, e.current_state, e.process_id));
             }
         }
@@ -415,7 +419,7 @@ pub(crate) fn installed() -> Result<Vec<Installed>, String> {
             }
         };
         out.push(Installed {
-            name: service[8..].to_ascii_lowercase(),
+            name: drive_of(&service, PREFIX).unwrap_or_default(),
             state: match state {
                 SERVICE_STOPPED => "stopped",
                 SERVICE_START_PENDING => "starting",
@@ -486,7 +490,7 @@ fn install(args: &[String]) -> Result<(), String> {
     events::register_source().map_err(|e| format!("cannot register the event log source: {e}"))?;
 
     let binary = wide(format!("\"{}\" service-run -c \"{}\"", dest.display(), config.display()));
-    let display = wide(format!("cachedisk {}", cfg.name));
+    let display = wide(format!("$disk {}", cfg.name));
     let deps: Vec<u16> = "MSiSCSI\0\0".encode_utf16().collect();
     let m = scm(SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE)?;
     let wname = wide(&name);
@@ -544,7 +548,7 @@ fn install(args: &[String]) -> Result<(), String> {
     }
     let s = Sc(h);
     let description = wide(format!(
-        "Serves the cachedisk drive {:?}: the NAS volume cached on {}. Stop it with cachedisk stop -c \"{}\" (it \
+        "Serves the $disk drive {:?}: the NAS volume cached on {}. Stop it with cachedisk stop -c \"{}\" (it \
          refuses while a program has the drive open; Windows' own Stop is off for that reason).",
         cfg.name,
         cfg.cache_path.display(),

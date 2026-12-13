@@ -154,16 +154,16 @@ mod imp {
     /// Uninstall button there opens the app, which asks to uninstall).
     const ADD_ENTRIES: &str = r#"
 $ErrorActionPreference = 'Stop'
-$link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'cachedisk.lnk'
+$link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) '$disk.lnk'
 $s = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
 $s.TargetPath = $env:CACHEDISK_APP
 $s.WorkingDirectory = $env:CACHEDISK_DIR
-$s.Description = 'Set up, mount and unmount cachedisk drives'
+$s.Description = 'Set up, mount and unmount $disk drives'
 $s.Save()
 $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\cachedisk'
 New-Item -Path $key -Force | Out-Null
 $text = [ordered]@{
-    DisplayName = 'cachedisk'
+    DisplayName = '$disk'
     DisplayVersion = $env:CACHEDISK_VERSION
     Publisher = 'The cachedisk authors'
     InstallLocation = $env:CACHEDISK_DIR
@@ -180,7 +180,7 @@ $link
 
     const REMOVE_ENTRIES: &str = r#"
 $ErrorActionPreference = 'Stop'
-$link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'cachedisk.lnk'
+$link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) '$disk.lnk'
 if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
 $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\cachedisk'
 if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }
@@ -215,7 +215,7 @@ if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force
         let program_in_use = install_program(&exe, &program, &delete_at_restart)?;
         let app_in_use = install_program(&app, &installed_app, &delete_at_restart)?;
 
-        step("Adding cachedisk to the Start menu and to Installed apps");
+        step("Adding $disk to the Start menu and to Installed apps");
         let size_kb =
             [&program, &installed_app].iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum::<u64>()
                 / 1024;
@@ -233,7 +233,7 @@ if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force
         println!("Start menu entry: {}", link.trim());
 
         let mut done =
-            format!("cachedisk {} is installed in {d}, with an entry in the Start menu", env!("CARGO_PKG_VERSION"));
+            format!("$disk {} is installed in {d}, with an entry in the Start menu", env!("CARGO_PKG_VERSION"));
         if program_in_use {
             done += "; drives that are mounted keep running the cachedisk they started with until they are unmounted \
                      or Windows restarts";
@@ -256,7 +256,7 @@ if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force
             ));
         }
 
-        step("Removing cachedisk from the Start menu and from Installed apps");
+        step("Removing $disk from the Start menu and from Installed apps");
         powershell(REMOVE_ENTRIES, &[])?;
 
         let dir = folder();
@@ -290,9 +290,9 @@ if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force
         // Empty once no drives are left, unless something else is kept there.
         let _ = std::fs::remove_dir(program_data());
         Ok(if later == 0 {
-            "cachedisk is uninstalled".into()
+            "$disk is uninstalled".into()
         } else {
-            "cachedisk is uninstalled; Windows deletes its last files when it restarts".into()
+            "$disk is uninstalled; Windows deletes its last files when it restarts".into()
         })
     }
 }

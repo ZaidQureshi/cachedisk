@@ -75,8 +75,8 @@ const TRAY_MUTEX: &str = r"Local\cachedisk-tray";
 /// Held by the window that is open.
 const WINDOW_MUTEX: &str = r"Local\cachedisk-window";
 /// The open window's title and class (winit's own class name).
-const WINDOW_TITLE: &str = "cachedisk";
-const DEMO_WINDOW_TITLE: &str = "cachedisk (demo)";
+const WINDOW_TITLE: &str = "$disk";
+const DEMO_WINDOW_TITLE: &str = "$disk (demo)";
 const WINDOW_CLASS: &str = "Window Class";
 /// What starts the tray when this account signs in.
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -667,7 +667,7 @@ pub fn run(backend: Arc<dyn Backend>, opts: Options) -> Result<(), String> {
         // InitialTooltip, under HKCU\Control Panel\NotifyIconSettings): the
         // program's name alone. The first look, a moment later, fills in
         // the drives.
-        view: TrayView { icon: Icon::Off, tooltip: "cachedisk".into(), drives: Vec::new() },
+        view: TrayView { icon: Icon::Off, tooltip: "$disk".into(), drives: Vec::new() },
         drives: Vec::new(),
         settings: Settings::load(),
         busy: BTreeMap::new(),
@@ -1202,7 +1202,7 @@ impl Tray {
         };
         if let Some(e) = failed {
             self.queue(
-                Notice { title: "cachedisk could not do that".into(), body: sentence(&e), icon: Icon::Problem },
+                Notice { title: "$disk could not do that".into(), body: sentence(&e), icon: Icon::Problem },
                 true,
             );
         }

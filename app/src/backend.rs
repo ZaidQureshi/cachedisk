@@ -1095,13 +1095,13 @@ impl Backend for Demo {
         for s in [
             "Checking the files",
             r"Copying cachedisk and the app to C:\Program Files\cachedisk",
-            "Adding cachedisk to the Start menu and to Installed apps",
+            "Adding $disk to the Start menu and to Installed apps",
         ] {
             progress(s);
             self.pause();
         }
         Ok(format!(
-            r"cachedisk {} is installed in C:\Program Files\cachedisk, with an entry in the Start menu",
+            r"$disk {} is installed in C:\Program Files\cachedisk, with an entry in the Start menu",
             env!("CARGO_PKG_VERSION")
         ))
     }
@@ -1117,13 +1117,12 @@ impl Backend for Demo {
                 names.join(", ")
             ));
         }
-        for s in
-            ["Removing cachedisk from the Start menu and from Installed apps", r"Deleting C:\Program Files\cachedisk"]
+        for s in ["Removing $disk from the Start menu and from Installed apps", r"Deleting C:\Program Files\cachedisk"]
         {
             progress(s);
             self.pause();
         }
-        Ok("cachedisk is uninstalled; Windows deletes its last files when it restarts".into())
+        Ok("$disk is uninstalled; Windows deletes its last files when it restarts".into())
     }
 
     fn now(&self) -> u64 {
@@ -1415,7 +1414,7 @@ mod tests {
         }
         steps.borrow_mut().clear();
         let done = demo.uninstall(&|s| steps.borrow_mut().push(s.to_string())).unwrap();
-        assert!(done.starts_with("cachedisk is uninstalled"), "{done}");
+        assert!(done.starts_with("$disk is uninstalled"), "{done}");
         assert_eq!(steps.borrow().len(), 3);
     }
 
