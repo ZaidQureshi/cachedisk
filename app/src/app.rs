@@ -5,7 +5,10 @@
 //! prompt) happens on threads of its own; the window keeps drawing, and
 //! picks the answers up as they come.
 
-use crate::backend::{Backend, CacheChange, Contents, Install, NasAddress, NasVolume, Plan, PrefetchTarget, TrayState};
+use crate::backend::{
+    Backend, CacheChange, Contents, FileSystem, Install, NasAddress, NasVolume, Plan, Platform, PrefetchTarget,
+    TrayState,
+};
 use crate::icon;
 use crate::model::{DriveInfo, DriveList, Game, GameLine, GameNote, GameShare, LocalDisk, Status};
 use crate::theme;
@@ -67,7 +70,8 @@ enum Reply {
         drive: String,
         result: Result<String, String>,
     },
-    Volumes(Result<Vec<NasVolume>, String>),
+    /// The NAS's volumes, and this computer's iSCSI name.
+    Volumes(Result<Vec<NasVolume>, String>, Option<String>),
     SetUp(Result<String, String>),
     Removed {
         drive: String,
@@ -124,7 +128,10 @@ fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str), send: &dyn Fn(Rep
         Job::Mount(d) => Reply::Changed { result: b.mount(&d), drive: d.name },
         Job::Unmount(d) => Reply::Changed { result: b.unmount(&d), drive: d.name },
         Job::AllowMount(d) => Reply::Changed { result: b.allow_mount(&d), drive: d.name },
-        Job::FindVolumes(nas) => Reply::Volumes(b.find_volumes(&nas)),
+        Job::FindVolumes(nas) => {
+            let found = b.find_volumes(&nas);
+            Reply::Volumes(found, b.initiator_name())
+        }
         Job::SetUp(plan) => Reply::SetUp(b.set_up(&plan, progress)),
         Job::Remove(d, delete_cache) => Reply::Removed { result: b.remove(&d, delete_cache, progress), drive: d.name },
         Job::ResizeCache(d, change) => Reply::Resized { result: b.resize_cache(&d, &change, progress), drive: d.name },
@@ -228,6 +235,12 @@ struct Wizard {
     name: String,
     mount_at: String,
     label: String,
+    /// The file system a new drive gets (Linux: ext4 or XFS).
+    file_system: Option<FileSystem>,
+    /// The folder last checked, and what is wrong with it (Linux, macOS).
+    folder_check: Option<(String, Result<(), String>)>,
+    /// This computer's iSCSI name, as the look for volumes said.
+    initiator: Option<String>,
     at_startup: bool,
     setting_up: bool,
     error: Option<String>,
@@ -253,6 +266,9 @@ impl Default for Wizard {
             name: String::new(),
             mount_at: String::new(),
             label: String::new(),
+            file_system: None,
+            folder_check: None,
+            initiator: None,
             at_startup: true,
             setting_up: false,
             error: None,
@@ -351,8 +367,16 @@ struct Message {
 pub struct App {
     worker: Worker,
     demo: bool,
+    /// Which system's screens it shows.
+    platform: Platform,
     /// Drives get letters (Windows) rather than folders.
     windows: bool,
+    /// The file systems a new drive can get, the usual one first (looked
+    /// at again as Add a drive opens).
+    file_systems: Vec<FileSystem>,
+    /// Whether setup may erase a volume that holds data from here (looked
+    /// at again as Add a drive opens).
+    may_erase: bool,
     /// Refresh by itself (off in tests, where time stands still).
     live: bool,
     drives: Vec<DriveInfo>,
@@ -421,11 +445,14 @@ impl App {
 
     fn build(backend: Arc<dyn Backend>, live: bool) -> App {
         let (tx, rx) = channel();
-        let (demo, windows) = (backend.is_demo(), backend.windows());
+        let (demo, platform) = (backend.is_demo(), backend.platform());
         App {
             worker: Worker { backend, tx, rx, threads: live, ctx: None },
             demo,
-            windows,
+            platform,
+            windows: platform.letters(),
+            file_systems: Vec::new(),
+            may_erase: true,
             live,
             drives: Vec::new(),
             nasdisk_drives: Vec::new(),
@@ -562,9 +589,10 @@ impl App {
                     self.drives_pending = false;
                     self.refresh();
                 }
-                Reply::Volumes(r) => {
+                Reply::Volumes(r, initiator) => {
                     let w = &mut self.wizard;
                     w.finding = false;
+                    w.initiator = initiator.or(w.initiator.take());
                     match r {
                         Ok(mut v) => {
                             for x in v.iter_mut() {
@@ -849,7 +877,9 @@ impl App {
     }
 
     fn open_add(&mut self) {
-        self.wizard = Wizard::default();
+        self.file_systems = self.worker.backend.file_systems();
+        self.may_erase = self.worker.backend.may_erase();
+        self.wizard = Wizard { file_system: self.file_systems.first().copied(), ..Wizard::default() };
         self.screen = Screen::Add;
         self.local_disks = None;
         self.worker.send(Job::LocalDisks);
@@ -970,10 +1000,10 @@ impl App {
                     list_names(&names),
                     if self.windows { "at the same letter" } else { "where it was mounted" },
                     if one { "the drive" } else { "the drives" },
-                    if self.windows {
-                        "Windows asks for an administrator's permission once."
-                    } else {
-                        "It asks for administrator permission once."
+                    match self.platform {
+                        Platform::Windows => "Windows asks for an administrator's permission once.",
+                        Platform::Linux => "It asks for the password once.",
+                        Platform::MacOs => "It asks for administrator permission once.",
                     }
                 ));
             }
@@ -1040,7 +1070,7 @@ impl App {
     /// permission to mount and unmount.
     fn drives_note(&self) -> String {
         let manage = "Manage shows a drive's settings, cache and write log.";
-        if !self.windows {
+        if self.platform == Platform::MacOs {
             return format!("Mount and Unmount ask for administrator permission. {manage}");
         }
         let asking: Vec<&str> =
@@ -1048,10 +1078,8 @@ impl App {
         if asking.is_empty() {
             return manage.to_string();
         }
-        format!(
-            "Mount and Unmount ask for administrator permission for {}; Manage can stop that. {manage}",
-            list_names(&asking)
-        )
+        let what = if self.windows { "administrator permission" } else { "the password" };
+        format!("Mount and Unmount ask for {what} for {}; Manage can stop that. {manage}", list_names(&asking))
     }
 
     fn change(&mut self, name: &str, mount: bool) {
@@ -1185,26 +1213,34 @@ impl App {
             let cache = cache_now(&d);
             card(ui, theme, |ui| {
                 ui.label(RichText::new("Changes").family(theme::semibold()).size(16.0));
-                if self.windows && !d.mount_without_admin {
-                    ui.label(format!(
-                        "Mounting and unmounting {name} asks for administrator permission each time: it was set up \
-                         by hand or by another account. Allowing this account to do it asks once more."
-                    ));
+                let changes = self.platform.changes_drives();
+                if changes && !d.mount_without_admin {
+                    ui.label(if self.windows {
+                        format!(
+                            "Mounting and unmounting {name} asks for administrator permission each time: it was set \
+                             up by hand or by another account. Allowing this account to do it asks once more."
+                        )
+                    } else {
+                        format!(
+                            "Mounting and unmounting {name} asks for the password each time: it was set up by hand \
+                             or by another account. Allowing this account to do it asks once more."
+                        )
+                    });
                     allow = ui.add_enabled(!busy, Button::new("Mount and unmount without asking")).clicked();
                     ui.add_space(6.0);
                 }
-                if !self.windows {
+                if !changes {
                     ui.label(
-                        RichText::new("Resizing the cache and growing the drive come to Linux and macOS later.")
+                        RichText::new("Resizing the cache and growing the drive come to macOS later.")
                             .color(theme::weak(theme)),
                     );
                 }
                 ui.horizontal_wrapped(|ui| {
-                    let resize = ui
-                        .add_enabled(self.windows && cache.is_some() && !busy, Button::new("Resize the cache\u{2026}"));
+                    let resize =
+                        ui.add_enabled(changes && cache.is_some() && !busy, Button::new("Resize the cache\u{2026}"));
                     ask_resize = resize
-                        .on_disabled_hover_text(if !self.windows {
-                            "Comes to Linux and macOS later"
+                        .on_disabled_hover_text(if !changes {
+                            "Comes to macOS later"
                         } else if cache.is_none() {
                             "$disk cannot read where this drive's cache is"
                         } else {
@@ -1212,11 +1248,11 @@ impl App {
                         })
                         .clicked();
                     ask_grow = ui
-                        .add_enabled(self.windows && !busy, Button::new("Grow the drive\u{2026}"))
-                        .on_disabled_hover_text(if self.windows {
+                        .add_enabled(changes && !busy, Button::new("Grow the drive\u{2026}"))
+                        .on_disabled_hover_text(if changes {
                             "Wait for the change under way"
                         } else {
-                            "Comes to Linux and macOS later"
+                            "Comes to macOS later"
                         })
                         .clicked();
                     ask_remove = ui.add_enabled(!busy, Button::new("Remove\u{2026}")).clicked();
@@ -1280,6 +1316,7 @@ impl App {
         // use its control channel. Linux and macOS: an administrator's
         // password, each time.
         let allowed = !self.windows || d.mount_without_admin;
+        let platform = self.platform;
         let pending = self.prefetching.contains(&name) || self.busy.contains(&name);
         let job = d.status.as_ref().and_then(|s| s.prefetch.clone());
         let active = job.as_ref().filter(|p| p.active()).map(|p| p.label.clone());
@@ -1408,7 +1445,16 @@ impl App {
                     ))
                     .color(weak),
                 );
-            } else if !windows {
+            } else if platform == Platform::Linux && !d.mount_without_admin {
+                ui.label(
+                    RichText::new(format!(
+                        "To see how much of each game is on the SSD, and to prefetch without a password, let this \
+                         account mount and unmount {name} without asking (Changes, above). Until then, Prefetch \
+                         asks for the password."
+                    ))
+                    .color(weak),
+                );
+            } else if platform == Platform::MacOs {
                 let mut t = String::new();
                 if channel_note.is_some() {
                     t += "Only an administrator can see how much of each game is on the SSD, for now. ";
@@ -2026,6 +2072,7 @@ impl App {
             "The volume becomes the drive. A volume that is already a $disk drive keeps what it holds.",
             theme,
         );
+        let may_erase = self.may_erase;
         let w = &mut self.wizard;
         let volumes = match &w.volumes {
             Some(Ok(v)) => v.clone(),
@@ -2050,13 +2097,44 @@ impl App {
                 w.erase_ok = false;
             }
         }
+        if let Some(iqn) = w.initiator.clone() {
+            // What to let in on a NAS that lets only some computers in.
+            let refused = volumes.is_empty() || volumes.iter().any(|v| matches!(v.contents, Contents::Unknown(_)));
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let text = if refused {
+                    format!(
+                        "If the NAS lets only some computers in, allow this one's iSCSI name for the volume on the \
+                         NAS, then go back and look again: {iqn}"
+                    )
+                } else {
+                    format!("This computer logs in to the NAS as {iqn}")
+                };
+                ui.label(RichText::new(text).color(theme::weak(theme)));
+                if ui.small_button("Copy").on_hover_text("Copy the name").clicked() {
+                    ui.ctx().copy_text(iqn.clone());
+                }
+            });
+        }
         let chosen = w.volume.and_then(|i| volumes.get(i)).filter(|v| v.usable());
         let erases = chosen.is_some_and(|v| matches!(v.contents, Contents::Other(_)));
-        if erases {
+        if erases && may_erase {
             ui.add_space(4.0);
             ui.checkbox(&mut w.erase_ok, RichText::new("Erase everything on this volume").color(theme::danger(theme)));
+        } else if erases {
+            // Linux, run from the release archive: polkit's generic
+            // password prompt would not say that setup erases.
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "This $disk was not installed from its packages, so the password prompt could not say that \
+                     setting up erases this volume. Install the cachedisk and cachedisk-app packages, or erase it \
+                     in a terminal with sudo cachedisk setup-erase (see INSTALL.md).",
+                )
+                .color(theme::danger(theme)),
+            );
         }
-        let ok = chosen.is_some() && (!erases || w.erase_ok);
+        let ok = chosen.is_some() && (!erases || (may_erase && w.erase_ok));
         match next_back(ui, theme, ok, true) {
             Some(true) => {
                 if let Some(v) = chosen {
@@ -2193,20 +2271,76 @@ impl App {
                 .labelled_by(l.id);
         } else {
             labelled_text(ui, theme, "Mount at (a folder)", &mut w.mount_at, false);
+            // Checked as it is typed: once for each new path.
+            let at = w.mount_at.trim().to_string();
+            if w.folder_check.as_ref().is_none_or(|(p, _)| *p != at) {
+                let r = if at.is_empty() { Ok(()) } else { self.worker.backend.check_mount_folder(&at) };
+                w.folder_check = Some((at.clone(), r));
+            }
+            match &w.folder_check {
+                Some((_, Err(why))) => {
+                    ui.colored_label(theme::danger(theme), why);
+                }
+                _ if !at.is_empty() => {
+                    ui.label(
+                        RichText::new("The drive's files appear in this folder. $disk makes it if it is not there.")
+                            .color(theme::weak(theme)),
+                    );
+                }
+                _ => {}
+            }
         }
         let formats = w.volume.and_then(|i| match &w.volumes {
             Some(Ok(v)) => v.get(i).map(|v| !matches!(v.contents, Contents::Cachedisk(_))),
             _ => None,
         });
-        let label_ok = formats != Some(true) || valid_label(w.label.trim());
+        let fs = w.file_system.unwrap_or(if self.windows { FileSystem::Ntfs } else { FileSystem::Ext4 });
+        if formats == Some(true) && !self.windows {
+            ui.add_space(2.0);
+            if self.file_systems.len() > 1 {
+                ui.label("File system");
+                ui.horizontal(|ui| {
+                    for &f in &self.file_systems {
+                        let text = if f == FileSystem::Ext4 { "ext4 (recommended)" } else { f.name() };
+                        if ui.radio(w.file_system == Some(f), text).clicked() {
+                            w.file_system = Some(f);
+                        }
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "ext4 is on every Linux system. XFS skips the one-time background write that ext4 makes on \
+                         a new drive.",
+                    )
+                    .color(theme::weak(theme)),
+                );
+            } else {
+                ui.label(
+                    RichText::new("File system: ext4 (XFS too, once its tools, xfsprogs, are installed)")
+                        .color(theme::weak(theme)),
+                );
+            }
+        }
+        let label = w.label.trim();
+        let label_ok = formats != Some(true) || (valid_label(label) && label.len() <= fs.max_label());
         if formats == Some(true) {
             labelled_text(ui, theme, "Label", &mut w.label, false);
             if !label_ok {
-                ui.colored_label(theme::danger(theme), "At most 32 characters, without \" \\ / * ? < > |");
+                let text = if fs == FileSystem::Ntfs {
+                    "At most 32 characters, without \" \\ / * ? < > |".to_string()
+                } else {
+                    format!(
+                        "At most {} characters for {} (an accented letter counts as two), without \" \\ / * ? < > |",
+                        fs.max_label(),
+                        fs.name()
+                    )
+                };
+                ui.colored_label(theme::danger(theme), text);
             }
         }
         ui.checkbox(&mut w.at_startup, "Mount when the computer starts");
-        let ok = name_ok && label_ok && !w.mount_at.trim().is_empty();
+        let folder_ok = self.windows || w.folder_check.as_ref().is_none_or(|(_, r)| r.is_ok());
+        let ok = name_ok && label_ok && folder_ok && !w.mount_at.trim().is_empty();
         match next_back(ui, theme, ok, true) {
             Some(true) => w.step = 4,
             Some(false) => w.step = 2,
@@ -2241,6 +2375,7 @@ impl App {
             write_log: if w.fast_writes { w.log.bytes(cache_size) } else { 0 },
             mount_at: w.mount_at.trim().to_string(),
             label: w.label.trim().to_string(),
+            file_system: w.file_system.unwrap_or(if self.windows { FileSystem::Ntfs } else { FileSystem::Ext4 }),
             at_startup: w.at_startup,
         })
     }
@@ -2273,14 +2408,21 @@ impl App {
         });
         ui.add_space(6.0);
         if plan.format {
+            let new = if self.windows { "a new".to_string() } else { format!("a new {}", plan.file_system.name()) };
             ui.colored_label(
                 theme::danger(theme),
                 format!(
-                    "Set up erases the volume {} and makes a new file system on it, labelled \"{}\".",
+                    "Set up erases the volume {} and makes {new} file system on it, labelled \"{}\".",
                     plan.volume.short_name(),
                     plan.label
                 ),
             );
+            if self.platform == Platform::Linux && matches!(plan.volume.contents, Contents::Other(_)) {
+                ui.label(
+                    RichText::new("The password prompt asks to erase everything on the volume.")
+                        .color(theme::weak(theme)),
+                );
+            }
         } else {
             ui.label("The volume is already a $disk drive: what it holds stays.");
         }

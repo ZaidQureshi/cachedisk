@@ -32,6 +32,22 @@
 - Windows: when the app asks cachedisk to erase a NAS volume or to remove a
   drive, cachedisk asks once more, in a Yes/No box of its own, before it
   does.
+- The \$disk app comes to Linux, as the `cachedisk-app` package (.deb,
+  .rpm and Arch, x86-64 and ARM64) beside the program's, with a menu entry
+  and icon. It sets drives up, mounts and unmounts them, resizes their
+  cache, grows and removes them; each change runs `cachedisk` through
+  pkexec, so the desktop's password prompt says what it does, and mounting
+  a drive you set up asks for nothing. A new drive gets ext4 or XFS and a
+  folder such as `/mnt/NAME`. The app is light or dark as the desktop is set,
+  draws GNOME's title bar on Wayland and keeps to one window. The Linux
+  archives hold it too; run from there, its password prompt is polkit's
+  generic one, so erasing a volume that holds data is left to `sudo
+  cachedisk setup-erase` in a terminal (through pkexec, `setup-erase` now
+  erases only as the packaged `/usr/bin/cachedisk`).
+- A change (setup, remove, resize-cache, grow, migrate) no longer stops
+  part way when nothing reads what it prints any more, as when the app's
+  window closes while it runs, on Linux and Windows: it finishes, or
+  undoes what it did, as it would have.
 
 ## 0.3.0
 

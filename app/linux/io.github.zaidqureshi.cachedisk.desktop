@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=$disk
+GenericName=Network Disk
+Comment=Set up, mount and unmount disks stored on a NAS, with an SSD cache
+Exec=cachedisk-app
+Icon=io.github.zaidqureshi.cachedisk
+Terminal=false
+Categories=System;Filesystem;
+Keywords=cachedisk;cache;disk;drive;NAS;iSCSI;SSD;mount;
+StartupNotify=true
+StartupWMClass=io.github.zaidqureshi.cachedisk

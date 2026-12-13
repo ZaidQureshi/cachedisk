@@ -6,10 +6,10 @@
 //! differently.
 
 use cachedisk_app::app::Screen;
-use cachedisk_app::backend::{Backend, CacheChange, Demo, Install, NasAddress, NasVolume, Plan, TrayState};
+use cachedisk_app::backend::{Backend, CacheChange, Demo, Install, NasAddress, NasVolume, Plan, Platform, TrayState};
 use cachedisk_app::model::{DriveInfo, DriveList, LocalDisk, Status};
 use cachedisk_app::{theme, App};
-use eframe::egui::{self, accesskit::Role, Theme};
+use eframe::egui::{self, accesskit, accesskit::Role, Theme};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, SnapshotOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +34,7 @@ fn harness_sized(backend: Arc<dyn Backend>, theme_: Theme, height: f32) -> Harne
 /// The demo as it looks on Windows (drive letters), the system the
 /// screenshots show.
 fn harness() -> Harness<'static, App> {
-    harness_with(Arc::new(Demo::at(NOW, true)), Theme::Light)
+    harness_with(Arc::new(Demo::at(NOW, Platform::Windows)), Theme::Light)
 }
 
 /// Compares with the snapshot on Linux; elsewhere only draws it.
@@ -74,7 +74,7 @@ fn the_drives_screen_shows_each_drive() {
 
 #[test]
 fn the_drives_screen_in_dark() {
-    let mut h = harness_with(Arc::new(Demo::at(NOW, true)), Theme::Dark);
+    let mut h = harness_with(Arc::new(Demo::at(NOW, Platform::Windows)), Theme::Dark);
     h.run();
     assert!(has(&h, "NAS connected"));
     snapshot(&mut h, "drives-dark");
@@ -216,8 +216,8 @@ impl Backend for LoginFails {
              on the NAS first"
             .into())
     }
-    fn windows(&self) -> bool {
-        true
+    fn platform(&self) -> Platform {
+        Platform::Windows
     }
 }
 
@@ -231,7 +231,7 @@ struct FromNasdisk {
 
 impl FromNasdisk {
     fn new(refused: bool) -> FromNasdisk {
-        FromNasdisk { demo: Demo::at(NOW, true), moved: AtomicBool::new(false), refused }
+        FromNasdisk { demo: Demo::at(NOW, Platform::Windows), moved: AtomicBool::new(false), refused }
     }
 }
 
@@ -289,8 +289,8 @@ impl Backend for FromNasdisk {
     fn now(&self) -> u64 {
         self.demo.now()
     }
-    fn windows(&self) -> bool {
-        true
+    fn platform(&self) -> Platform {
+        Platform::Windows
     }
 }
 
@@ -325,7 +325,7 @@ fn a_move_that_is_refused_says_why() {
 
 #[test]
 fn a_set_up_that_fails_shows_where() {
-    let mut h = harness_with(Arc::new(LoginFails(Demo::at(NOW, true))), Theme::Light);
+    let mut h = harness_with(Arc::new(LoginFails(Demo::at(NOW, Platform::Windows))), Theme::Light);
     to_the_drive_step(&mut h);
     h.get_by_label("Next").click();
     h.run();
@@ -482,7 +482,7 @@ fn add_a_drive_with_a_bigger_write_log() {
 
 #[test]
 fn a_resize_that_fails_says_why() {
-    let mut h = harness_with(Arc::new(LoginFails(Demo::at(NOW, true))), Theme::Light);
+    let mut h = harness_with(Arc::new(LoginFails(Demo::at(NOW, Platform::Windows))), Theme::Light);
     h.run();
     h.query_all_by_label("Manage").next().unwrap().click();
     h.run();
@@ -521,7 +521,7 @@ fn grow_a_drive() {
 
 #[test]
 fn growing_before_the_volume_is_bigger_says_so() {
-    let mut h = harness_with(Arc::new(LoginFails(Demo::at(NOW, true))), Theme::Light);
+    let mut h = harness_with(Arc::new(LoginFails(Demo::at(NOW, Platform::Windows))), Theme::Light);
     h.run();
     h.query_all_by_label("Manage").next().unwrap().click();
     h.run();
@@ -556,9 +556,175 @@ fn to_the_drive_step(h: &mut Harness<'_, App>) {
     assert!(has(h, "The drive"));
 }
 
+/// The Linux demo, as the screenshots of the Linux screens show it.
+fn linux() -> Harness<'static, App> {
+    harness_with(Arc::new(Demo::at(NOW, Platform::Linux)), Theme::Light)
+}
+
+/// Types over what a text field holds.
+fn type_into(h: &mut Harness<'_, App>, label: &str, text: &str) {
+    h.get_by_role_and_label(Role::TextInput, label).focus();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, label).type_text(text);
+    h.run();
+}
+
+#[test]
+fn linux_shows_the_drives_with_their_folders() {
+    let mut h = linux();
+    h.run();
+    for text in ["/mnt/games", "Mount and Unmount ask for the password for games; Manage can stop that."] {
+        assert!(has(&h, text), "{text:?} is missing");
+    }
+    snapshot(&mut h, "linux-drives");
+    h.query_all_by_label("Manage").next().unwrap().click();
+    h.run();
+    // Linux resizes, grows and removes from the app.
+    for button in ["Resize the cache\u{2026}", "Grow the drive\u{2026}", "Remove\u{2026}"] {
+        assert!(!h.get_by_label(button).accesskit_node().is_disabled(), "{button} is greyed out");
+    }
+    assert!(!has(&h, "come to Linux"));
+    snapshot(&mut h, "linux-manage");
+}
+
+#[test]
+fn linux_checks_the_folder_as_it_is_typed() {
+    let mut h = linux();
+    to_the_drive_step(&mut h);
+    let folder = "Mount at (a folder)";
+    assert!(has(&h, "The drive's files appear in this folder."));
+    for (path, why) in [
+        ("/home/alex/media", "is one of the system's folders"),
+        ("/media/alex/media", "Only root may change the folders above a drive"),
+        ("/mnt/games", "Something is mounted there already."),
+        ("mnt/media", "Give a full path"),
+    ] {
+        type_into(&mut h, folder, path);
+        assert!(has(&h, why), "{path}: {why:?} is missing");
+        assert!(h.get_by_label("Next").accesskit_node().is_disabled(), "{path}");
+    }
+    type_into(&mut h, folder, "/srv/drives/media");
+    assert!(!h.get_by_label("Next").accesskit_node().is_disabled());
+    h.get_by_label("Next").click();
+    h.run();
+    assert!(has(&h, "media at /srv/drives/media"));
+}
+
+#[test]
+fn linux_makes_ext4_or_xfs_with_a_label_that_fits() {
+    let mut h = linux();
+    to_the_drive_step(&mut h);
+    assert_eq!(h.get_by_label("ext4 (recommended)").accesskit_node().toggled(), Some(accesskit::Toggled::True));
+    snapshot(&mut h, "linux-add-drive");
+    // XFS takes 12 characters, ext4 16.
+    type_into(&mut h, "Label", "Media Library");
+    assert!(!h.get_by_label("Next").accesskit_node().is_disabled());
+    h.get_by_label("XFS").click();
+    h.run();
+    assert!(has(&h, "At most 12 characters for XFS"));
+    assert!(h.get_by_label("Next").accesskit_node().is_disabled());
+    type_into(&mut h, "Label", "Media");
+    h.get_by_label("Next").click();
+    h.run();
+    assert!(has(&h, "Set up erases the volume media and makes a new XFS file system on it, labelled \"Media\"."));
+    snapshot(&mut h, "linux-add-review");
+    h.get_by_label("Set up").click();
+    h.run();
+    assert!(has(&h, "Done: the drive media is set up and mounted at /mnt/media."));
+    h.query_all_by_label("Manage").nth(2).unwrap().click();
+    h.run();
+    assert!(has(&h, "/mnt/media, XFS"));
+}
+
+#[test]
+fn the_volume_step_shows_this_computers_iscsi_name() {
+    let mut h = linux();
+    h.run();
+    h.get_by_label("Add a drive").click();
+    h.run();
+    type_into(&mut h, "NAS address (name or IP address)", "nas.local");
+    h.get_by_label("Find volumes").click();
+    h.run();
+    assert!(has(&h, "This computer logs in to the NAS as iqn.2026-12.local.cachedisk.client:desktop"));
+    assert!(h.query_by_label("Copy").is_some());
+}
+
+/// The Linux demo, run from the release archive: setup may not erase a
+/// volume that holds data (polkit's generic password prompt would not say
+/// so).
+struct FromTheArchive(Demo);
+
+impl Backend for FromTheArchive {
+    fn drives(&self) -> Result<Vec<DriveInfo>, String> {
+        self.0.drives()
+    }
+    fn status(&self, path: &str) -> Result<Status, String> {
+        self.0.status(path)
+    }
+    fn local_disks(&self) -> Result<Vec<LocalDisk>, String> {
+        self.0.local_disks()
+    }
+    fn mount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.0.mount(d)
+    }
+    fn unmount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.0.unmount(d)
+    }
+    fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.0.allow_mount(d)
+    }
+    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
+        self.0.find_volumes(nas)
+    }
+    fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.0.set_up(plan, progress)
+    }
+    fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.0.remove(d, delete_cache, progress)
+    }
+    fn resize_cache(&self, d: &DriveInfo, c: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.0.resize_cache(d, c, progress)
+    }
+    fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.0.grow(d, progress)
+    }
+    fn platform(&self) -> Platform {
+        Platform::Linux
+    }
+    fn may_erase(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn linux_from_the_archive_leaves_erasing_to_a_terminal() {
+    let mut h = harness_with(Arc::new(FromTheArchive(Demo::at(NOW, Platform::Linux))), Theme::Light);
+    h.run();
+    h.get_by_label("Add a drive").click();
+    h.run();
+    let address = "NAS address (name or IP address)";
+    h.get_by_role_and_label(Role::TextInput, address).focus();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, address).type_text("nas.local");
+    h.run();
+    h.get_by_label("Find volumes").click();
+    h.run();
+    h.get_by_label_contains("backup: 2 TiB").click();
+    h.run();
+    assert!(has(&h, "erase it in a terminal with sudo cachedisk setup-erase"));
+    assert_eq!(h.query_all_by_label("Erase everything on this volume").count(), 0);
+    assert!(h.get_by_label("Next").accesskit_node().is_disabled());
+    // A blank volume needs no erasing.
+    h.get_by_label_contains("media: 4 TiB, blank").click();
+    h.run();
+    assert!(!h.get_by_label("Next").accesskit_node().is_disabled());
+}
+
 #[test]
 fn linux_and_macos_mount_at_a_folder() {
-    let mut h = harness_with(Arc::new(Demo::at(NOW, false)), Theme::Light);
+    let mut h = harness_with(Arc::new(Demo::at(NOW, Platform::Linux)), Theme::Light);
     to_the_drive_step(&mut h);
     assert!(h.query_by_label("Drive letter").is_none());
     let folder = h.get_by_role_and_label(Role::TextInput, "Mount at (a folder)");
@@ -649,7 +815,7 @@ struct Unzipped {
 impl Unzipped {
     fn new(installed_version: Option<&str>, version: &str) -> Unzipped {
         Unzipped {
-            demo: Demo::at(NOW, true),
+            demo: Demo::at(NOW, Platform::Windows),
             state: Install {
                 here: r"C:\Users\sam\Downloads\cachedisk-v0.2.0-windows-x64".into(),
                 folder: r"C:\Program Files\cachedisk".into(),
@@ -740,8 +906,8 @@ impl Backend for Unzipped {
     fn now(&self) -> u64 {
         self.demo.now()
     }
-    fn windows(&self) -> bool {
-        true
+    fn platform(&self) -> Platform {
+        Platform::Windows
     }
 }
 
@@ -937,8 +1103,8 @@ fn cancel_leaves_uninstall() {
 
 /// The Manage screen of the games drive, tall enough to show its Prefetch
 /// card whole.
-fn manage_games(windows: bool) -> Harness<'static, App> {
-    let mut h = harness_sized(Arc::new(Demo::at(NOW, windows)), Theme::Light, 1300.0);
+fn manage_games(platform: Platform) -> Harness<'static, App> {
+    let mut h = harness_sized(Arc::new(Demo::at(NOW, platform)), Theme::Light, 1300.0);
     h.run();
     h.query_all_by_label("Manage").next().unwrap().click();
     h.run();
@@ -951,7 +1117,7 @@ fn prefetch_buttons(h: &Harness<'_, App>) -> Vec<bool> {
 
 #[test]
 fn manage_lists_the_steam_games_of_the_drive() {
-    let mut h = manage_games(true);
+    let mut h = manage_games(Platform::Windows);
     for text in ["Steam games", r"In G:\SteamLibrary", "Skyward Raid", "Iron Harbor", "Ember Hollow (update pending)"] {
         assert!(has(&h, text), "{text:?} is missing");
     }
@@ -973,7 +1139,7 @@ fn manage_lists_the_steam_games_of_the_drive() {
 
 #[test]
 fn prefetch_a_game_then_cancel_it() {
-    let mut h = manage_games(true);
+    let mut h = manage_games(Platform::Windows);
     h.get_by_label("Mount and unmount without asking").click();
     h.run();
     h.query_all_by_role_and_label(Role::Button, "Prefetch").next().unwrap().click();
@@ -992,7 +1158,7 @@ fn prefetch_a_game_then_cancel_it() {
 
 #[test]
 fn prefetch_a_folder_of_the_drive() {
-    let mut h = manage_games(true);
+    let mut h = manage_games(Platform::Windows);
     h.get_by_label("Mount and unmount without asking").click();
     h.run();
     h.get_by_label("Prefetch a folder\u{2026}").click();
@@ -1028,11 +1194,20 @@ fn prefetch_a_folder_of_the_drive() {
 }
 
 #[test]
-fn linux_counts_the_games_and_asks_for_a_password_to_prefetch() {
-    let mut h = manage_games(false);
-    for text in ["In /mnt/games/SteamLibrary", "12% on the SSD", "Prefetch asks for an administrator's password."] {
+fn linux_asks_for_a_password_to_prefetch_until_the_account_may_mount() {
+    let mut h = manage_games(Platform::Linux);
+    // Set up by hand: Prefetch asks for the password, and the drive's
+    // channel does not count what is on the SSD for this account.
+    for text in ["In /mnt/games/SteamLibrary", "Until then, Prefetch asks for the password."] {
         assert!(has(&h, text), "{text:?} is missing");
     }
+    assert!(!has(&h, "12% on the SSD"));
+    assert_eq!(prefetch_buttons(&h), [true, true, true, true, true]);
+    assert!(has(&h, "Mounting and unmounting games asks for the password each time"));
+    h.get_by_label("Mount and unmount without asking").click();
+    h.run();
+    assert!(has(&h, "12% on the SSD"));
+    assert!(!has(&h, "Prefetch asks for the password"));
     assert_eq!(prefetch_buttons(&h), [true, false, true, true, true]);
     h.get_by_label("Prefetch a folder\u{2026}").click();
     h.run();

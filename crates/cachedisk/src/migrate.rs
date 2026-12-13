@@ -57,6 +57,10 @@ pub fn migrate(args: &[String]) -> Result<(), String> {
     // With --pipe the app sends an empty request, once the user has said yes.
     let piped = !rest.is_empty();
     let text = if piped { read_request(&rest, false)?.no_names()? } else { String::new() };
+    if yes {
+        // As read_request does: nobody reading what it prints does not stop it.
+        crate::relay::start();
+    }
     finish(no_keys(&text).and_then(|()| run(yes || piped)))
 }
 

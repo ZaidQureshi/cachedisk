@@ -29,11 +29,16 @@
 #   resize      a new cache of another size; the drive is mounted again
 #   remove      everything is written back; nothing is left behind
 #   keep        setup on the volume again keeps what it holds
+#   unread      a remove whose output nobody reads past its first line (as
+#               when the app's window closes mid-way) finishes all the same
 #   undo        a setup whose service cannot start (another program holds
 #               the volume's lock) undoes everything it did
 #   erase       plain setup refuses to erase the volume (only setup-erase
-#               may) and leaves nothing behind; setup-erase makes a new
-#               drive, with XFS, that mounts when asked, not at startup
+#               may), and so does setup-erase from a copy of cachedisk that
+#               is not /usr/bin/cachedisk (polkit's generic prompt, as for
+#               the release archive); each leaves nothing behind;
+#               setup-erase makes a new drive, with XFS, that mounts when
+#               asked, not at startup
 #
 # The cache goes on the root file system; if its disk says it is a hard
 # disk (as a cloud machine's virtual disk can), which setup refuses for a
@@ -53,6 +58,8 @@ NAME=e2esetup
 U1=e2euser
 U2=e2euser2
 EXE=/usr/bin/cachedisk
+# A copy elsewhere, as the release archive runs: polkit's generic prompt.
+COPY=/usr/local/sbin/cachedisk-e2e-copy
 POLICY=/usr/share/polkit-1/actions/io.github.zaidqureshi.cachedisk.policy
 TEST_RULE=/etc/polkit-1/rules.d/10-cachedisk-e2e.rules
 NAS_SECRET=/run/cachedisk-setup-e2e-chap.txt
@@ -235,7 +242,7 @@ cleanup() {
   rmdir /etc/cachedisk 2> /dev/null
   if [ -n "$INSTALLED" ]; then
     rm -f /usr/bin/cachedisk /usr/share/polkit-1/actions/io.github.zaidqureshi.cachedisk.policy \
-      /etc/polkit-1/rules.d/10-cachedisk-e2e.rules
+      /etc/polkit-1/rules.d/10-cachedisk-e2e.rules /usr/local/sbin/cachedisk-e2e-copy
     systemctl try-restart polkit 2> /dev/null
   fi
   if [ -n "$USERS_ADDED" ]; then
@@ -257,10 +264,13 @@ if [ ! -d /sys/module/nbd ]; then modprobe nbd 2> /dev/null && NBD_LOADED=yes; f
 INSTALLED=yes
 install -m 0755 "$BIN" "$EXE"
 install -m 0644 "$POLICY_SRC" "$POLICY"
+install -D -m 0755 "$BIN" "$COPY"
 cat > "$TEST_RULE" << EOF
 // cachedisk's setup test (scripts/e2e-linux-setup.sh) stands in for the
 // password prompts. It removes this file at the end.
 polkit.addRule(function (action, subject) {
+  if (action.id == "org.freedesktop.policykit.exec" && action.lookup("program") == "$COPY" &&
+      subject.user == "$U1") return polkit.Result.YES;
   if (action.id.indexOf("io.github.zaidqureshi.cachedisk.") != 0) return polkit.Result.NOT_HANDLED;
   if (subject.user == "$U1") return polkit.Result.YES;
   if (subject.user == "$U2" && action.id == "io.github.zaidqureshi.cachedisk.allow-mount") return polkit.Result.YES;
@@ -384,7 +394,9 @@ else
 fi
 (cd "$MNT" && exec setpriv --reuid="$UID1" --regid="$GID1" --init-groups sleep 300) &
 HOLDER=$!
-wait_for 5 sh -c "[ \"\$(readlink /proc/$HOLDER/cwd)\" = '$MNT' ]"
+# Until it is sleep, the process is still root's shell or setpriv, which
+# the account's unmount cannot see.
+wait_for 5 sh -c "[ \"\$(cat /proc/$HOLDER/comm)\" = sleep ] && [ \"\$(readlink /proc/$HOLDER/cwd)\" = '$MNT' ]"
 run_as "$U1" "$EXE" unmount "$NAME" < /dev/null > "$OUT/unmount-busy.txt" 2>&1
 rc=$?
 if [ $rc != 0 ] && grep -q "in use at $MNT by sleep (process $HOLDER)" "$OUT/unmount-busy.txt" && mountpoint -q "$MNT" &&
@@ -471,13 +483,16 @@ if [ $rc = 0 ] && grep -q "keeping what it holds" "$OUT/setup-keep.txt" &&
 else
   result FAIL keep "exit $rc: $(said setup-keep 3)"
 fi
-elevated "$U1" remove "$NAME" < /dev/null > "$OUT/remove-2.txt" 2>&1
-rc=$?
+# Removing again, and nobody reads past the first line remove prints, as
+# when the app's window closes mid-way: what it prints next has nowhere to
+# go, and it must finish all the same.
+elevated "$U1" remove "$NAME" < /dev/null 2> "$OUT/remove-2-errors.txt" | head -n 1 > "$OUT/remove-2.txt"
+rc=${PIPESTATUS[0]}
 left=$(leftovers)
-if [ $rc = 0 ] && [ -z "$left" ]; then
-  result PASS "remove again" "nothing is left behind"
+if [ "$rc" = 0 ] && grep -q "^step: " "$OUT/remove-2.txt" && [ -z "$left" ]; then
+  result PASS unread "remove, read no further than its first line: done all the same; nothing is left behind"
 else
-  result FAIL "remove again" "exit $rc, left: $(echo $left): $(said remove-2 3)"
+  result FAIL unread "exit $rc, left: $(echo $left): $(said remove-2 1) $(said remove-2-errors 3)"
 fi
 
 # A setup that fails once the service is installed: another cachedisk
@@ -506,6 +521,17 @@ if [ $rc != 0 ] && grep -q "erasing it needs cachedisk setup-erase" "$OUT/setup-
   result PASS "erase refused" "plain setup refuses to erase the volume that holds a drive, and leaves nothing behind"
 else
   result FAIL "erase refused" "exit $rc, left: $(echo $left): $(said setup-refused 2)"
+fi
+request "format = yes" |
+  runuser -u "$U1" -- sh -c 'pkexec --disable-internal-agent "$@"; exit $?' sh "$COPY" setup-erase "$NAME" "$TARGET" \
+  > "$OUT/setup-erase-copy.txt" 2>&1
+rc=$?
+left=$(leftovers)
+if [ $rc != 0 ] && grep -q "erase it with sudo cachedisk setup-erase in a terminal" "$OUT/setup-erase-copy.txt" &&
+  [ -z "$left" ]; then
+  result PASS "erase refused (copy)" "setup-erase from a copy that is not /usr/bin/cachedisk (polkit's generic prompt) refuses to erase, and leaves nothing behind"
+else
+  result FAIL "erase refused (copy)" "exit $rc, left: $(echo $left): $(said setup-erase-copy 2)"
 fi
 request "format = yes" "file_system = xfs" "label = e2exfs" "at_startup = no" |
   elevated "$U1" setup-erase "$NAME" "$TARGET" > "$OUT/setup-erase.txt" 2>&1

@@ -17,7 +17,8 @@ client) is needed, and nothing listens on any network port.
 `cachedisk serve` runs the drive in a terminal until you stop it;
 `cachedisk service install` makes it a systemd service that serves the drive
 from boot and mounts it (step 6). `cachedisk setup` does all of it in one
-go. The NAS volume format and the cache are the same as on Windows.
+go, and the \$disk app does it in a window (see The app). The NAS volume
+format and the cache are the same as on Windows.
 
 ## What you need
 
@@ -74,6 +75,35 @@ The release program needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12,
 Fedora 35, RHEL 9 or later). Or build it yourself: `cargo build --release`,
 then copy `target/release/cachedisk`.
 
+### The app
+
+The \$disk app sets drives up, mounts and unmounts them, resizes their
+cache, grows them and removes them in a window. It is a package of its
+own, `cachedisk-app`, beside the program's in each release and for the same
+distributions: `cachedisk-app_X.Y.Z_amd64.deb`,
+`cachedisk-app-X.Y.Z-1.x86_64.rpm`, `cachedisk-app-X.Y.Z-1-x86_64.pkg.tar.zst`
+and their ARM64 twins. Install it with the program's package, the same way
+(`sudo apt install ./cachedisk_X.Y.Z_amd64.deb
+./cachedisk-app_X.Y.Z_amd64.deb`), then open **\$disk** from the
+desktop's menu. It needs a desktop session (Wayland or X11) that can draw
+with Vulkan or OpenGL ES; Mesa's software drawing will do.
+
+The app runs as you. Each change it makes runs `cachedisk` through pkexec,
+so the desktop's password prompt asks for an administrator's password and
+says what the change does (see Password prompts). Mounting and unmounting
+a drive you set up asks for nothing (see Mounting without a password),
+except on Ubuntu 22.04. The app is light or dark as the desktop is set,
+draws GNOME's title bar on Wayland, and keeps to one window: opening it
+again brings that window forward (on Wayland the desktop flags it for
+your attention instead).
+
+The archive holds the app too: `./cachedisk-app` in its folder runs it,
+with the `cachedisk` beside it. It then has no menu entry or icon, and its
+password prompt is polkit's generic one, which names the program instead
+of saying what the change does. So from there the app does not erase a
+volume that holds data; `sudo cachedisk setup-erase` in a terminal does
+(see the next section).
+
 ## Set a drive up with one command
 
 `cachedisk setup` does steps 3 to 6 below in one go, as the app does on
@@ -125,7 +155,8 @@ To erase a volume that holds data, run `sudo cachedisk setup-erase` with
 `format = yes` (and `erase_other_data = yes` for data that is not a \$disk
 volume). Plain `setup` run with sudo in a terminal may erase too; run
 through pkexec, as the app runs it, it refuses, because its password prompt
-does not say that it erases.
+does not say that it erases. Through pkexec, `setup-erase` erases only as
+the packaged `/usr/bin/cachedisk`, the one program whose prompt says so.
 
 Then:
 
@@ -377,7 +408,8 @@ sudo cachedisk detach -c /etc/cachedisk/data.conf
 sudo cachedisk service uninstall -c /etc/cachedisk/data.conf
 ```
 
-Then delete the cache file and `/usr/local/bin/cachedisk`. The data stays
+Then delete the cache file and `/usr/local/bin/cachedisk` (or remove the
+`cachedisk` and `cachedisk-app` packages). The data stays
 on the NAS volume; to use it again, set \$disk up with the same volume
 and skip `image-format`. `sudo cachedisk remove data` does all of this but
 the last step.

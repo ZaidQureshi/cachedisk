@@ -92,6 +92,8 @@ pub struct Plan {
     /// Windows: the drive letter; elsewhere the folder to mount it at.
     pub mount_at: String,
     pub label: String,
+    /// The file system a new drive gets.
+    pub file_system: FileSystem,
     pub at_startup: bool,
     /// Erase the volume and make a new file system on it.
     pub format: bool,
@@ -159,6 +161,125 @@ pub struct TrayState {
     pub shown: bool,
     /// It notifies about problems.
     pub notify: bool,
+}
+
+/// Which system's screens the app shows: the one it runs on, or, in the
+/// demo and the tests, any of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Windows,
+    Linux,
+    MacOs,
+}
+
+impl Platform {
+    /// The system the app runs on.
+    pub fn this() -> Platform {
+        if cfg!(windows) {
+            Platform::Windows
+        } else if cfg!(target_os = "macos") {
+            Platform::MacOs
+        } else {
+            Platform::Linux
+        }
+    }
+
+    /// From its name, as `--demo=NAME` gives it.
+    pub fn named(name: &str) -> Option<Platform> {
+        match name.to_ascii_lowercase().as_str() {
+            "windows" => Some(Platform::Windows),
+            "linux" => Some(Platform::Linux),
+            "macos" | "mac" => Some(Platform::MacOs),
+            _ => None,
+        }
+    }
+
+    /// Drives get letters (Windows) rather than folders.
+    pub fn letters(self) -> bool {
+        self == Platform::Windows
+    }
+
+    /// The app sets drives up, resizes their caches, grows and removes
+    /// them (macOS: later).
+    pub fn changes_drives(self) -> bool {
+        self != Platform::MacOs
+    }
+}
+
+/// The file system setup makes on a new drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileSystem {
+    /// Windows.
+    Ntfs,
+    /// Linux, unless asked otherwise.
+    Ext4,
+    Xfs,
+}
+
+impl FileSystem {
+    /// As people read it.
+    pub fn name(self) -> &'static str {
+        match self {
+            FileSystem::Ntfs => "NTFS",
+            FileSystem::Ext4 => "ext4",
+            FileSystem::Xfs => "XFS",
+        }
+    }
+
+    /// As `cachedisk setup` takes it.
+    pub fn request(self) -> &'static str {
+        match self {
+            FileSystem::Ntfs => "ntfs",
+            FileSystem::Ext4 => "ext4",
+            FileSystem::Xfs => "xfs",
+        }
+    }
+
+    /// The longest label it takes, in bytes (NTFS: 32 characters).
+    pub fn max_label(self) -> usize {
+        match self {
+            FileSystem::Ntfs => 32 * 4,
+            FileSystem::Ext4 => 16,
+            FileSystem::Xfs => 12,
+        }
+    }
+}
+
+/// The program for a file system tool, where root's tools are (as
+/// cachedisk setup looks for it).
+#[cfg(target_os = "linux")]
+fn tool_installed(name: &str) -> bool {
+    ["/usr/sbin", "/sbin", "/usr/bin", "/bin"].iter().any(|d| Path::new(d).join(name).is_file())
+}
+
+/// The folders at the top of the tree that a drive may not be mounted
+/// under (cachedisk setup refuses them too), besides /lib*.
+const SYSTEM_FOLDERS: [&str; 14] =
+    ["bin", "boot", "dev", "etc", "home", "proc", "root", "run", "sbin", "snap", "sys", "tmp", "usr", "var"];
+
+/// What is wrong with a folder to mount a drive at, from its path alone:
+/// a full, plain path, not under the system's folders or `home`. The
+/// folder itself is looked at by [`Backend::check_mount_folder`].
+pub fn mount_path_problem(at: &str, home: Option<&str>) -> Option<String> {
+    if !at.starts_with('/') {
+        return Some("Give a full path, starting with /: /mnt/media, say.".into());
+    }
+    if at == "/" || at.split('/').skip(1).any(|c| c.is_empty() || c == "." || c == "..") {
+        return Some("Give a full path such as /mnt/media, without . or .., and without / at the end.".into());
+    }
+    if at.len() > 200 || at.chars().any(|c| c.is_control() || matches!(c, '%' | '\\' | '"')) {
+        return Some("The path is longer than 200 bytes, or holds a control character, %, \\ or \".".into());
+    }
+    let first = at[1..].split('/').next().unwrap_or("");
+    if SYSTEM_FOLDERS.contains(&first) || first.starts_with("lib") {
+        return Some(format!("/{first} is one of the system's folders: use /mnt or /srv, say."));
+    }
+    if let Some(home) = home.map(|h| h.trim_end_matches('/')).filter(|h| !h.is_empty()) {
+        if at == home || at.starts_with(&format!("{home}/")) {
+            return Some("That is in your home folder: use /mnt or /srv, say.".into());
+        }
+    }
+    None
 }
 
 /// Where facts come from and changes go.
@@ -261,9 +382,38 @@ pub trait Backend: Send + Sync {
     fn is_demo(&self) -> bool {
         false
     }
-    /// Whether drives get letters (Windows) rather than folders.
-    fn windows(&self) -> bool {
-        cfg!(windows)
+    /// Which system's screens to show.
+    fn platform(&self) -> Platform {
+        Platform::this()
+    }
+    /// The file systems a new drive can get here, the usual one first.
+    fn file_systems(&self) -> Vec<FileSystem> {
+        match self.platform() {
+            Platform::Windows => vec![FileSystem::Ntfs],
+            Platform::Linux => vec![FileSystem::Ext4],
+            Platform::MacOs => Vec::new(),
+        }
+    }
+    /// Whether setup may erase a volume that holds data from here. On Linux
+    /// only the packaged /usr/bin/cachedisk with its polkit actions may
+    /// (`packaged_prompt`): any other copy gets polkit's generic password
+    /// prompt, which does not say that it erases, so erasing is left to a
+    /// terminal.
+    fn may_erase(&self) -> bool {
+        true
+    }
+    /// Whether a new drive may be mounted at this folder (Linux, macOS):
+    /// what is wrong with it, if anything. cachedisk setup checks it again.
+    fn check_mount_folder(&self, at: &str) -> Result<(), String> {
+        match mount_path_problem(at, None) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
+    }
+    /// The iSCSI name this computer logs in to the NAS with, once a look
+    /// for volumes has told it.
+    fn initiator_name(&self) -> Option<String> {
+        None
     }
 }
 
@@ -272,11 +422,13 @@ pub trait Backend: Send + Sync {
 /// The real thing: the `cachedisk` program on this computer.
 pub struct System {
     cachedisk: PathBuf,
+    /// This computer's iSCSI name, as the last look for volumes said.
+    initiator: Mutex<Option<String>>,
 }
 
 impl System {
     pub fn new() -> System {
-        System { cachedisk: find_cachedisk() }
+        System { cachedisk: find_cachedisk(), initiator: Mutex::new(None) }
     }
 
     /// The program the app runs.
@@ -317,28 +469,49 @@ impl System {
         }
     }
 
+    /// Runs cachedisk as this account; on Linux, if this account may not
+    /// (polkit or the drive's channel said no), once more as root, behind
+    /// the password prompt.
+    fn run_or_ask(&self, args: &[&str]) -> Result<String, String> {
+        match self.run(args) {
+            Err(e) if cfg!(target_os = "linux") && needs_password(&e) => crate::elevate::run(&self.cachedisk, args),
+            other => other.map(|out| out.trim().to_string()),
+        }
+    }
+
     fn config(d: &DriveInfo) -> Result<&str, String> {
         d.config.as_deref().ok_or_else(|| format!("the service {} names no configuration file", d.service))
     }
 
     /// `cachedisk mount` or `unmount` for the drive: as this account where it
     /// needs no administrator rights for them, else through the system's
-    /// prompt.
+    /// prompt. On Linux whether it needs them is only a hint (polkit
+    /// decides): it tries as this account first, and asks for the password
+    /// if this account may not.
     fn drive_request(&self, command: &str, d: &DriveInfo) -> Result<String, String> {
         let request = format!("name = {}\n", d.name);
+        let name = [d.name.as_str()];
+        if cfg!(target_os = "linux") {
+            return match self.run_request(command, &name, &request) {
+                Err(e) if needs_password(&e) => {
+                    crate::elevate::run_with_request(&self.cachedisk, command, &name, &request, &|_| {})
+                }
+                other => other,
+            };
+        }
         if d.mount_without_admin {
-            self.run_request(command, &request)
+            self.run_request(command, &name, &request)
         } else {
-            crate::elevate::run_with_request(&self.cachedisk, command, &request, &|_| {})
+            crate::elevate::run_with_request(&self.cachedisk, command, &name, &request, &|_| {})
         }
     }
 
-    /// Runs `cachedisk COMMAND` as this account with a request on its
-    /// standard input, and returns what its `done:` line says, or its
+    /// Runs `cachedisk COMMAND NAMED...` as this account with a request on
+    /// its standard input, and returns what its `done:` line says, or its
     /// `error:` line as the error.
-    fn run_request(&self, command: &str, request: &str) -> Result<String, String> {
+    fn run_request(&self, command: &str, named: &[&str], request: &str) -> Result<String, String> {
         let mut cmd = Command::new(&self.cachedisk);
-        cmd.arg(command).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.arg(command).args(named).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -388,6 +561,18 @@ pub fn find_cachedisk() -> PathBuf {
     } else {
         PathBuf::from(exe)
     }
+}
+
+/// Where the Linux packages put cachedisk, and its polkit actions.
+pub const PACKAGED_CACHEDISK: &str = "/usr/bin/cachedisk";
+pub const POLKIT_ACTIONS: &str = "/usr/share/polkit-1/actions/io.github.zaidqureshi.cachedisk.policy";
+
+/// Whether pkexec asks with cachedisk's own password prompts for `program`,
+/// which say what each change does: only for the packaged program with its
+/// polkit actions in place. Any other copy (from the release archive, say)
+/// gets polkit's generic prompt, which names the program instead.
+pub fn packaged_prompt(program: &Path) -> bool {
+    program == Path::new(PACKAGED_CACHEDISK) && Path::new(POLKIT_ACTIONS).is_file()
 }
 
 /// Where cachedisk installs itself on Windows.
@@ -492,7 +677,10 @@ impl Backend for System {
         // away once its program is gone.
         #[cfg(windows)]
         let tray_was_on = crate::tray_windows::old_starts_at_sign_in();
-        let done = crate::elevate::run_with_request(&self.cachedisk, "migrate", "", progress)?;
+        // On Windows the request through the app's pipe says yes; elsewhere
+        // --yes does (the person said yes on the Move card).
+        let yes: &[&str] = if cfg!(windows) { &[] } else { &["--yes"] };
+        let done = crate::elevate::run_with_request(&self.cachedisk, "migrate", yes, "", progress)?;
         move_nasdisk_settings();
         #[cfg(windows)]
         {
@@ -519,7 +707,7 @@ impl Backend for System {
     }
 
     fn mount(&self, d: &DriveInfo) -> Result<String, String> {
-        if cfg!(windows) {
+        if !cfg!(target_os = "macos") {
             return self.drive_request("mount", d);
         }
         let conf = System::config(d)?;
@@ -528,7 +716,7 @@ impl Backend for System {
     }
 
     fn unmount(&self, d: &DriveInfo) -> Result<String, String> {
-        if cfg!(windows) {
+        if !cfg!(target_os = "macos") {
             return self.drive_request("unmount", d);
         }
         let conf = System::config(d)?;
@@ -538,7 +726,7 @@ impl Backend for System {
 
     fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
         let request = format!("name = {}\n", d.name);
-        crate::elevate::run_with_request(&self.cachedisk, "allow-mount", &request, &|_| {})
+        crate::elevate::run_with_request(&self.cachedisk, "allow-mount", &[&d.name], &request, &|_| {})
     }
 
     fn games(&self, d: &DriveInfo, each: &mut dyn FnMut(GameLine)) -> Result<(), String> {
@@ -590,14 +778,15 @@ impl Backend for System {
             }
             PrefetchTarget::Folder(path) => vec![path.as_str()],
         };
-        if cfg!(windows) {
+        if !cfg!(target_os = "macos") {
             // The accounts allowed to mount and unmount the drive may use
-            // its channel.
+            // its channel (on Linux, those its mount_users names); others
+            // give the password.
             let mut args = vec!["prefetch", "--background", "--drive", d.name.as_str()];
             args.extend(target);
-            return self.run(&args).map(|out| out.trim().to_string());
+            return self.run_or_ask(&args);
         }
-        // Linux and macOS: root only, for now.
+        // macOS: root only, for now.
         let conf = System::config(d)?;
         let mut args = vec!["prefetch", "--background", "-c", conf];
         args.extend(target);
@@ -607,8 +796,8 @@ impl Backend for System {
 
     fn cancel_prefetch(&self, d: &DriveInfo, job: u64) -> Result<String, String> {
         let job = job.to_string();
-        if cfg!(windows) {
-            return self.run(&["prefetch", "--cancel", job.as_str(), "--drive", d.name.as_str()]);
+        if !cfg!(target_os = "macos") {
+            return self.run_or_ask(&["prefetch", "--cancel", job.as_str(), "--drive", d.name.as_str()]);
         }
         let conf = System::config(d)?;
         crate::elevate::run(&self.cachedisk, &["prefetch", "--cancel", job.as_str(), "-c", conf])?;
@@ -628,26 +817,65 @@ impl Backend for System {
         let text = self.run_with_input(&args, secret.as_deref())?;
         let found: NasFind =
             serde_json::from_str(&text).map_err(|e| format!("cannot read what cachedisk nas-find printed: {e}"))?;
+        if !found.initiator.is_empty() {
+            *self.initiator.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.initiator);
+        }
         Ok(found.volumes.into_iter().map(volume_from).collect())
     }
 
     fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
         let request = setup_request(plan)?;
-        crate::elevate::run_with_request(&self.cachedisk, "setup", &request, progress)
+        let command = setup_command(plan, Platform::this());
+        let named = [plan.name.as_str(), plan.volume.target.as_str()];
+        crate::elevate::run_with_request(&self.cachedisk, command, &named, &request, progress)
     }
 
     fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String> {
         let request = format!("name = {}\ndelete_cache = {}\n", d.name, yes(delete_cache));
-        crate::elevate::run_with_request(&self.cachedisk, "remove", &request, progress)
+        crate::elevate::run_with_request(&self.cachedisk, "remove", &[&d.name], &request, progress)
     }
 
     fn resize_cache(&self, d: &DriveInfo, change: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
         let request = resize_request(&d.name, change)?;
-        crate::elevate::run_with_request(&self.cachedisk, "resize-cache", &request, progress)
+        crate::elevate::run_with_request(&self.cachedisk, "resize-cache", &[&d.name], &request, progress)
     }
 
     fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
-        crate::elevate::run_with_request(&self.cachedisk, "grow", &format!("name = {}\n", d.name), progress)
+        let request = format!("name = {}\n", d.name);
+        crate::elevate::run_with_request(&self.cachedisk, "grow", &[&d.name], &request, progress)
+    }
+
+    fn may_erase(&self) -> bool {
+        self.platform() != Platform::Linux || packaged_prompt(&self.cachedisk)
+    }
+
+    fn file_systems(&self) -> Vec<FileSystem> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut v = vec![FileSystem::Ext4];
+            if tool_installed("mkfs.xfs") {
+                v.push(FileSystem::Xfs);
+            }
+            v
+        }
+        #[cfg(windows)]
+        return vec![FileSystem::Ntfs];
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Vec::new()
+    }
+
+    fn check_mount_folder(&self, at: &str) -> Result<(), String> {
+        let home = std::env::var("HOME").ok();
+        if let Some(why) = mount_path_problem(at, home.as_deref()) {
+            return Err(why);
+        }
+        #[cfg(unix)]
+        mount_folder_problem(Path::new(at))?;
+        Ok(())
+    }
+
+    fn initiator_name(&self) -> Option<String> {
+        self.initiator.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn install_state(&self) -> Option<Install> {
@@ -677,7 +905,7 @@ impl Backend for System {
     }
 
     fn install(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
-        crate::elevate::run_with_request(&self.cachedisk, "app-install", "", progress)
+        crate::elevate::run_with_request(&self.cachedisk, "app-install", &[], "", progress)
     }
 
     fn uninstall(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
@@ -687,7 +915,7 @@ impl Backend for System {
         let shown = crate::tray_windows::starts_at_sign_in();
         #[cfg(windows)]
         let _ = crate::tray_windows::show(None);
-        let result = crate::elevate::run_with_request(&self.cachedisk, "app-uninstall", "", progress);
+        let result = crate::elevate::run_with_request(&self.cachedisk, "app-uninstall", &[], "", progress);
         #[cfg(windows)]
         match &result {
             Err(_) if shown => {
@@ -758,6 +986,67 @@ pub fn resize_request(name: &str, change: &CacheChange) -> Result<String, String
     Ok(text)
 }
 
+/// The command a plan runs as: on Linux, `setup-erase` when it erases a
+/// volume that holds data (its password prompt says so; plain `setup`
+/// through pkexec may not erase one), else `setup`.
+pub fn setup_command(plan: &Plan, platform: Platform) -> &'static str {
+    let erases = plan.format && matches!(plan.volume.contents, Contents::Other(_));
+    if erases && platform == Platform::Linux {
+        "setup-erase"
+    } else {
+        "setup"
+    }
+}
+
+/// Whether a command run as this account failed only because this account
+/// may not do it without a password (Linux: polkit said no).
+pub fn needs_password(e: &str) -> bool {
+    e.starts_with("this account may not")
+        || (e.contains("control channel cannot be reached") && e.contains("mount_users"))
+}
+
+/// What is wrong with a folder to mount a new drive at, as far as this
+/// account can see: every folder above it must be root's and closed to
+/// other writers (the service mounts it there as root), and a folder there
+/// already must be an empty one with nothing mounted on it.
+#[cfg(unix)]
+fn mount_folder_problem(at: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut have = at;
+    while std::fs::symlink_metadata(have).is_err() {
+        have = have.parent().ok_or("There is no folder above it.")?;
+    }
+    let real = std::fs::canonicalize(have).map_err(|e| format!("{}: {e}", have.display()))?;
+    let mut up = Some(real.as_path());
+    while let Some(x) = up {
+        let m = std::fs::metadata(x).map_err(|e| format!("{}: {e}", x.display()))?;
+        if m.uid() != 0 || m.permissions().mode() & 0o022 != 0 {
+            return Err(format!(
+                "Only root may change the folders above a drive, and {} is not one of those: use /mnt or /srv, say.",
+                x.display()
+            ));
+        }
+        up = x.parent();
+    }
+    if have == at {
+        let m = std::fs::symlink_metadata(at).map_err(|e| format!("{}: {e}", at.display()))?;
+        if !m.is_dir() {
+            return Err("That is not a folder.".into());
+        }
+        if std::fs::read_dir(at).map_err(|e| format!("{}: {e}", at.display()))?.next().is_some() {
+            return Err("The folder is not empty.".into());
+        }
+        let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        let real_at = std::fs::canonicalize(at).unwrap_or_else(|_| at.to_path_buf());
+        // Spaces and the like are written as \NNN there.
+        let unescape = |s: &str| s.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\");
+        if mounts.lines().filter_map(|l| l.split(' ').nth(1)).any(|m| Path::new(&unescape(m)) == real_at) {
+            return Err("Something is mounted there already.".into());
+        }
+    }
+    Ok(())
+}
+
 fn yes(b: bool) -> &'static str {
     if b {
         "yes"
@@ -790,6 +1079,11 @@ pub fn setup_request(plan: &Plan) -> Result<String, String> {
     if !plan.label.is_empty() {
         pairs.push(("label", plan.label.clone()));
     }
+    // NTFS goes without saying (and older Windows cachedisk programs do
+    // not know the key).
+    if plan.file_system != FileSystem::Ntfs {
+        pairs.push(("file_system", plan.file_system.request().into()));
+    }
     let mut text = String::new();
     for (k, v) in pairs {
         if v.contains(['\n', '\r']) {
@@ -810,6 +1104,8 @@ const TIB: u64 = 1 << 40;
 pub struct Demo {
     state: Mutex<DemoState>,
     fixed_time: Option<u64>,
+    platform: Platform,
+    /// Drives get letters.
     windows: bool,
 }
 
@@ -827,17 +1123,24 @@ impl Demo {
     /// Demo drives whose numbers move on with the clock, as this system
     /// shows them.
     pub fn new() -> Demo {
+        Demo::showing(Platform::this())
+    }
+
+    /// The same, as another system shows them (`--demo=linux` on Windows,
+    /// say).
+    pub fn showing(platform: Platform) -> Demo {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        Demo::make(now, None, cfg!(windows))
+        Demo::make(now, None, platform)
     }
 
-    /// Demo drives at a time that stands still, as Windows shows them
-    /// (`windows`: drive letters) or as Linux does (folders).
-    pub fn at(now: u64, windows: bool) -> Demo {
-        Demo::make(now, Some(now), windows)
+    /// Demo drives at a time that stands still, as a system shows them:
+    /// drive letters on Windows, folders elsewhere.
+    pub fn at(now: u64, platform: Platform) -> Demo {
+        Demo::make(now, Some(now), platform)
     }
 
-    fn make(now: u64, fixed_time: Option<u64>, windows: bool) -> Demo {
+    fn make(now: u64, fixed_time: Option<u64>, platform: Platform) -> Demo {
+        let windows = platform.letters();
         Demo {
             state: Mutex::new(DemoState {
                 drives: demo_drives(now, windows),
@@ -846,6 +1149,7 @@ impl Demo {
                 prefetching: None,
             }),
             fixed_time,
+            platform,
             windows,
         }
     }
@@ -1125,9 +1429,10 @@ impl Backend for Demo {
         else {
             return Err(format!("no drive called {} is being served", d.name));
         };
-        // As on Windows: only the accounts allowed to start the drive's
-        // service may use its channel, which counts what is on the SSD.
-        let counted = !self.windows || drive.mount_without_admin;
+        // As cachedisk does: only the accounts allowed to start the drive's
+        // service (on Linux, those its mount_users names) may use its
+        // channel, which counts what is on the SSD.
+        let counted = self.platform == Platform::MacOs || drive.mount_without_admin;
         let service = drive.service.clone();
         let games: Vec<(Game, GameShare)> = s.games.iter().filter(|(g, _)| g.drive == d.name).cloned().collect();
         drop(s);
@@ -1136,15 +1441,20 @@ impl Backend for Demo {
         }
         if !counted {
             if let Some((g, _)) = games.first() {
+                let why = if self.windows {
+                    format!(
+                        "only administrators, and accounts allowed to start the drive's service {service}, may use \
+                         its control channel; run this from an elevated prompt"
+                    )
+                } else {
+                    "only root, the user the drive runs as and the accounts its mount_users setting names may use \
+                     this drive's control channel"
+                        .to_string()
+                };
                 each(GameLine::Note(GameNote {
                     library: Some(g.library.clone()),
                     appid: None,
-                    text: format!(
-                        "the drive {}'s control channel cannot be reached: only administrators, and accounts \
-                         allowed to start the drive's service {service}, may use its control channel; run this \
-                         from an elevated prompt",
-                        d.name
-                    ),
+                    text: format!("the drive {}'s control channel cannot be reached: {why}", d.name),
                 }));
             }
         }
@@ -1259,18 +1569,32 @@ impl Backend for Demo {
         if self.lock().drives.iter().any(|d| d.name == plan.name) {
             return Err(format!("there is a drive called {} already", plan.name));
         }
-        let mut steps =
-            vec!["Checking the request", "Writing the drive's settings", "Logging in to the volume on the NAS"];
-        if plan.format {
-            steps.push("Erasing the volume and making a new cachedisk volume");
+        let mut steps: Vec<String> = vec!["Checking the request".into(), "Writing the drive's settings".into()];
+        if self.windows {
+            steps.push("Logging in to the volume on the NAS".into());
+            if plan.format {
+                steps.push("Erasing the volume and making a new cachedisk volume".into());
+            }
+            steps.extend([
+                "Creating the cache".into(),
+                "Installing and starting the drive's service".into(),
+                "Letting this account mount and unmount the drive".into(),
+            ]);
+            steps.push(if plan.format { "Making a file system on the drive" } else { "Mounting the drive" }.into());
+        } else {
+            // As cachedisk setup says them on Linux.
+            steps.push(format!("Logging in to {} on the NAS", plan.volume.target));
+            if plan.format {
+                steps.push("Erasing the volume and making a new cachedisk volume".into());
+            }
+            steps.push(format!("Creating the cache: {} on {}", crate::view::size(plan.cache_size), plan.cache_root));
+            steps.push("Installing and starting the drive's service".into());
+            if plan.format {
+                steps.push(format!("Making an {} file system on the drive", plan.file_system.name()));
+            }
+            steps.push(format!("Mounting the drive at {}", plan.mount_at));
         }
-        steps.extend([
-            "Creating the cache",
-            "Installing and starting the drive's service",
-            "Letting this account mount and unmount the drive",
-        ]);
-        steps.push(if plan.format { "Making a file system on the drive" } else { "Mounting the drive" });
-        for step in steps {
+        for step in &steps {
             progress(step);
             self.pause();
         }
@@ -1310,7 +1634,7 @@ impl Backend for Demo {
             volumes: vec![crate::model::Volume {
                 at: plan.mount_at.clone(),
                 label: Some(plan.label.clone()),
-                file_system: Some(if self.windows { "NTFS" } else { "ext4" }.into()),
+                file_system: Some(plan.file_system.name().into()),
                 size_bytes: Some(plan.volume.size),
                 free_bytes: Some(plan.volume.size - plan.volume.size / 100),
             }],
@@ -1480,8 +1804,47 @@ impl Backend for Demo {
         true
     }
 
-    fn windows(&self) -> bool {
-        self.windows
+    fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    fn file_systems(&self) -> Vec<FileSystem> {
+        match self.platform {
+            Platform::Windows => vec![FileSystem::Ntfs],
+            Platform::Linux => vec![FileSystem::Ext4, FileSystem::Xfs],
+            Platform::MacOs => Vec::new(),
+        }
+    }
+
+    /// As on a Linux desktop of someone called alex: /mnt and /srv are
+    /// root's, /mnt/games holds the games drive, /media/alex is theirs.
+    fn check_mount_folder(&self, at: &str) -> Result<(), String> {
+        if let Some(why) = mount_path_problem(at, Some("/home/alex")) {
+            return Err(why);
+        }
+        if at == "/media/alex" || at.starts_with("/media/alex/") {
+            return Err(
+                "Only root may change the folders above a drive, and /media/alex is not one of those: use /mnt or \
+                 /srv, say."
+                    .into(),
+            );
+        }
+        let s = self.lock();
+        if s.drives.iter().flat_map(|d| &d.volumes).any(|v| v.at == at) || at == "/srv/fast" || at == "/srv/archive" {
+            return Err("Something is mounted there already.".into());
+        }
+        Ok(())
+    }
+
+    fn initiator_name(&self) -> Option<String> {
+        Some(
+            if self.windows {
+                "iqn.1991-05.com.microsoft:desktop"
+            } else {
+                "iqn.2026-12.local.cachedisk.client:desktop"
+            }
+            .into(),
+        )
     }
 }
 
@@ -1593,6 +1956,7 @@ mod tests {
             write_log: GIB,
             mount_at: "P:".into(),
             label: "Pipe test".into(),
+            file_system: FileSystem::Ntfs,
             at_startup: false,
             format: true,
         };
@@ -1638,7 +2002,7 @@ mod tests {
 
     #[test]
     fn the_demo_mounts_and_unmounts() {
-        let demo = Demo::at(1_000, true);
+        let demo = Demo::at(1_000, Platform::Windows);
         let drives = demo.drives().unwrap();
         assert_eq!(drives.len(), 2);
         let scratch = drives.iter().find(|d| d.name == "scratch").unwrap().clone();
@@ -1684,6 +2048,7 @@ mod tests {
             write_log: 12 * GIB,
             mount_at: "M:".into(),
             label: "Media".into(),
+            file_system: FileSystem::Ntfs,
             at_startup: true,
             format: true,
         };
@@ -1698,11 +2063,109 @@ mod tests {
         assert!(!setup_request(&no_chap).unwrap().contains("chap"));
         let sneaky = Plan { label: "a\nformat = yes".into(), ..plan.clone() };
         assert!(setup_request(&sneaky).unwrap_err().contains("line break"));
+        // Linux: the file system goes in the request, and erasing a volume
+        // that holds data is a command of its own.
+        let linux = Plan {
+            cache_root: "/".into(),
+            mount_at: "/mnt/media".into(),
+            file_system: FileSystem::Xfs,
+            ..plan.clone()
+        };
+        let text = setup_request(&linux).unwrap();
+        assert!(text.contains("cache_dir = /\n") && text.ends_with("label = Media\nfile_system = xfs\n"), "{text}");
+        assert_eq!(setup_command(&linux, Platform::Linux), "setup-erase");
+        assert_eq!(setup_command(&linux, Platform::Windows), "setup");
+        let blank = Plan { volume: NasVolume { contents: Contents::Blank, ..linux.volume.clone() }, ..linux.clone() };
+        assert_eq!(setup_command(&blank, Platform::Linux), "setup");
+        let kept = Plan {
+            volume: NasVolume { contents: Contents::Cachedisk("Media".into()), ..linux.volume.clone() },
+            format: false,
+            ..linux
+        };
+        assert_eq!(setup_command(&kept, Platform::Linux), "setup");
+    }
+
+    #[test]
+    fn only_the_packaged_cachedisk_gets_its_own_password_prompts() {
+        assert!(!packaged_prompt(Path::new("/home/me/cachedisk-v1.0.0-linux-x86_64/cachedisk")));
+        assert!(!packaged_prompt(Path::new("/usr/local/bin/cachedisk")));
+        assert_eq!(packaged_prompt(Path::new(PACKAGED_CACHEDISK)), Path::new(POLKIT_ACTIONS).is_file());
+    }
+
+    #[test]
+    fn mount_folders_are_checked_by_their_path() {
+        assert_eq!(mount_path_problem("/mnt/media", Some("/home/alex")), None);
+        assert_eq!(mount_path_problem("/srv/drives/media", None), None);
+        for bad in ["mnt/media", "/", "/mnt/", "/mnt//media", "/mnt/./media", "/mnt/../etc", "/mnt/50%", "/mnt/a\\b"] {
+            assert!(mount_path_problem(bad, None).is_some(), "{bad}");
+        }
+        for system in ["/etc/media", "/usr/local/media", "/lib64/x", "/var/media", "/home/media", "/tmp/m"] {
+            assert!(mount_path_problem(system, None).unwrap().contains("system's folders"), "{system}");
+        }
+        let home = mount_path_problem("/data/alex/drive", Some("/data/alex/")).unwrap();
+        assert!(home.contains("home folder"), "{home}");
+        assert_eq!(mount_path_problem("/data/alexander", Some("/data/alex")), None);
+    }
+
+    #[test]
+    fn a_password_is_asked_for_only_when_this_account_may_not() {
+        assert!(needs_password(
+            "this account may not mount and unmount the drive media without a password (sudo cachedisk allow-mount \
+             media lets it)"
+        ));
+        assert!(needs_password(
+            "the drive media's control channel cannot be reached: only root, the user the drive runs as and the \
+             accounts its mount_users setting names may use this drive's control channel"
+        ));
+        assert!(!needs_password("the drive media's control channel cannot be reached: the drive is not being served"));
+        assert!(!needs_password("the drive is in use at /mnt/media by bash (process 12); close them and try again"));
+    }
+
+    /// What the demo shows as Linux does: folders, ext4 or XFS, and the
+    /// steps of the Linux setup.
+    #[test]
+    fn the_demo_sets_up_as_linux_does() {
+        let demo = Demo::at(1_000, Platform::Linux);
+        assert_eq!(demo.platform(), Platform::Linux);
+        assert_eq!(demo.file_systems(), [FileSystem::Ext4, FileSystem::Xfs]);
+        assert!(demo.check_mount_folder("/mnt/media").is_ok());
+        assert!(demo.check_mount_folder("/mnt/games").unwrap_err().contains("mounted there"));
+        assert!(demo.check_mount_folder("/home/alex/media").unwrap_err().contains("system's folders"));
+        assert!(demo.check_mount_folder("/media/alex/x").unwrap_err().contains("Only root"));
+        let steps = std::cell::RefCell::new(Vec::new());
+        let plan = Plan {
+            name: "media".into(),
+            nas: NasAddress { host: "nas".into(), port: 3260, ..NasAddress::default() },
+            volume: NasVolume {
+                target: "iqn.2005-10.org.freenas.ctl:media".into(),
+                size: 4 * TIB,
+                serial: "6589cfc000000a1b".into(),
+                contents: Contents::Blank,
+                in_use_by: None,
+            },
+            cache_root: "/srv/fast".into(),
+            cache_size: 200 * GIB,
+            write_log: 8 * GIB,
+            mount_at: "/mnt/media".into(),
+            label: "Media".into(),
+            file_system: FileSystem::Xfs,
+            at_startup: true,
+            format: true,
+        };
+        demo.set_up(&plan, &|s| steps.borrow_mut().push(s.to_string())).unwrap();
+        let steps = steps.into_inner();
+        assert_eq!(
+            steps[steps.len() - 2..],
+            ["Making an XFS file system on the drive", "Mounting the drive at /mnt/media"]
+        );
+        let d = demo.drives().unwrap().into_iter().find(|d| d.name == "media").unwrap();
+        assert_eq!(d.volumes[0].file_system.as_deref(), Some("XFS"));
+        assert!(demo.initiator_name().unwrap().starts_with("iqn.2026-12.local.cachedisk.client:"));
     }
 
     #[test]
     fn the_demo_sets_up_and_removes_with_steps() {
-        let demo = Demo::at(1_000, true);
+        let demo = Demo::at(1_000, Platform::Windows);
         let steps = std::cell::RefCell::new(Vec::new());
         let plan = Plan {
             name: "media".into(),
@@ -1713,6 +2176,7 @@ mod tests {
             write_log: 4 * GIB,
             mount_at: "M:".into(),
             label: "Media".into(),
+            file_system: FileSystem::Ntfs,
             at_startup: true,
             format: true,
         };
@@ -1741,7 +2205,7 @@ mod tests {
 
     #[test]
     fn the_demo_resizes_a_cache_with_steps() {
-        let demo = Demo::at(1_000, true);
+        let demo = Demo::at(1_000, Platform::Windows);
         let steps = std::cell::RefCell::new(Vec::new());
         let scratch = demo.drives().unwrap().into_iter().find(|d| d.name == "scratch").unwrap();
         let change = CacheChange { cache_root: Some(r"C:\".into()), cache_size: 300 * GIB, write_log: 0 };
@@ -1766,7 +2230,7 @@ mod tests {
 
     #[test]
     fn the_demo_grows_a_drive_with_steps() {
-        let demo = Demo::at(1_000, true);
+        let demo = Demo::at(1_000, Platform::Windows);
         let steps = std::cell::RefCell::new(Vec::new());
         let games = demo.drives().unwrap().into_iter().find(|d| d.name == "games").unwrap();
         let done = demo.grow(&games, &|s| steps.borrow_mut().push(s.to_string())).unwrap();
@@ -1779,7 +2243,7 @@ mod tests {
 
     #[test]
     fn the_demo_uninstalls_once_no_drives_are_left() {
-        let demo = Demo::at(1_000, true);
+        let demo = Demo::at(1_000, Platform::Windows);
         let steps = std::cell::RefCell::new(Vec::new());
         let e = demo.uninstall(&|s| steps.borrow_mut().push(s.to_string())).unwrap_err();
         assert!(e.starts_with("remove the drives first: games, "), "{e}");

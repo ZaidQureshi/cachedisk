@@ -46,6 +46,7 @@ mod prefetch;
 mod probe;
 mod ramdisk;
 mod readtree;
+mod relay;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod rootfiles;
 mod serve;
@@ -458,13 +459,15 @@ fn main() -> ExitCode {
         }
         Some(other) => Err(format!("unknown command {other:?}\n\n{USAGE}")),
     };
-    match result {
+    let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("cachedisk: {e}");
             ExitCode::FAILURE
         }
-    }
+    };
+    relay::finish();
+    code
 }
 
 /// Parses sizes such as `4096`, `256K`, `16M`, `8G` or `2TiB` (powers of 2).
