@@ -451,15 +451,16 @@ enum Undo {
 
 fn execute(plan: Plan) -> Result<String, String> {
     let mut undo = Vec::new();
-    match steps(&plan, &mut undo) {
-        Ok(()) => {}
-        Err(e) => {
-            if !undo.is_empty() {
-                step("Undoing what was done");
-                undo_all(&plan, undo);
-            }
+    if let Err(e) = steps(&plan, &mut undo) {
+        if undo.is_empty() {
             return Err(e);
         }
+        // Not a step of its own: the step that failed stays the last one.
+        println!("Undoing what was done.");
+        return Err(match undo_all(&plan, undo) {
+            0 => format!("{} (everything is as it was before)", e.trim_end_matches('.')),
+            n => format!("{}; {n} of the steps that undo it failed, as said above", e.trim_end_matches('.')),
+        });
     }
     // Every drive runs under its new service: the old ones go, then the
     // old program. Nothing here is undone; what fails is said.
@@ -517,7 +518,7 @@ fn steps(plan: &Plan, undo: &mut Vec<Undo>) -> Result<(), String> {
     // For the end-to-end tests: a step that fails here must leave
     // everything as it was.
     if std::env::var_os("CACHEDISK_MIGRATE_FAIL").is_some_and(|v| v == "start") {
-        return Err("stopped before starting the new services, as CACHEDISK_MIGRATE_FAIL=start asks (a test)".into());
+        return Err("stopped before starting the new services, as CACHEDISK_MIGRATE_FAIL=start asks".into());
     }
     for d in plan.drives.iter().filter(|d| d.old.running) {
         step(&format!("Starting {} and mounting the drive", os::new_service(&d.cfg_new)));
@@ -526,7 +527,9 @@ fn steps(plan: &Plan, undo: &mut Vec<Undo>) -> Result<(), String> {
     Ok(())
 }
 
-fn undo_all(plan: &Plan, undo: Vec<Undo>) {
+/// Undoes in reverse; returns how many steps failed, which it says.
+fn undo_all(plan: &Plan, undo: Vec<Undo>) -> usize {
+    let mut failed = 0;
     for u in undo.into_iter().rev() {
         let r = match u {
             Undo::Installed(i) => os::uninstall_new(&plan.drives[i]),
@@ -537,8 +540,10 @@ fn undo_all(plan: &Plan, undo: Vec<Undo>) {
         };
         if let Err(e) = r {
             println!("Could not undo a step: {e}");
+            failed += 1;
         }
     }
+    failed
 }
 
 /// Writes a file over in place: it keeps its permissions (on Windows the

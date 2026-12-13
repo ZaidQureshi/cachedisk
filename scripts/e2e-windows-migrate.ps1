@@ -275,7 +275,7 @@ try {
         Remove-Item Env:CACHEDISK_MIGRATE_FAIL
     }
     $why = Test-AsBefore
-    Result ($r.Code -ne 0 -and $r.Out -match 'step: Undoing what was done' -and $r.Out -notmatch 'Could not undo' -and -not $why) 'undo: a step that fails puts everything back' "$(Outcome $r) $why"
+    Result ($r.Code -ne 0 -and (Outcome $r) -match 'everything is as it was before' -and $r.Out -notmatch 'Could not undo' -and -not $why) 'undo: a step that fails puts everything back' "$(Outcome $r) $why"
 
     # migrate.
     $r = Invoke-Program 'migrate' $New @('migrate', '--yes')

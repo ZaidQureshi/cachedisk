@@ -210,8 +210,8 @@ fi
 out=$(CACHEDISK_MIGRATE_FAIL=start "$BIN" migrate --yes 2>&1)
 rc=$?
 echo "$out" >> "$LOG"
-if [ $rc != 0 ] && echo "$out" | grep -q "Undoing what was done" && ! echo "$out" | grep -q "Could not undo" &&
-  as_before; then
+if [ $rc != 0 ] && echo "$out" | grep -q "^error: .*(everything is as it was before)" &&
+  ! echo "$out" | grep -q "Could not undo" && as_before; then
   result PASS "undo" "the old units serve and mount the drive again, with every file"
 else
   result FAIL "undo" "exit $rc: $(echo "$out" | tail -n 4 | tr '\n' ' ')"
