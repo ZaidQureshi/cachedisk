@@ -1,7 +1,7 @@
 //! What a drive's card says, worked out from what nasdisk reports: plain
 //! functions, so tests can check the wording without drawing anything.
 
-use crate::model::{DriveInfo, Status};
+use crate::model::{DriveInfo, GameShare, Prefetch, Status};
 
 /// Sizes as people read them: `8 TiB`, `1.1 TiB`, `612 GiB`, `310 MiB`.
 pub fn size(b: u64) -> String {
@@ -30,6 +30,75 @@ pub fn percent(part: u64, whole: u64) -> u64 {
         99
     } else {
         p.min(100)
+    }
+}
+
+/// A time left as people say it: `45 s`, `7 min`, `1 h 20 min`.
+pub fn duration(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs} s"),
+        60..=3599 => format!("{} min", (secs + 30) / 60),
+        _ => {
+            let m = (secs + 30) / 60;
+            match m % 60 {
+                0 => format!("{} h", m / 60),
+                r => format!("{} h {r} min", m / 60),
+            }
+        }
+    }
+}
+
+/// What a drive's prefetch job is doing, for its Manage screen; and how far
+/// it got, for its bar (while it runs).
+pub fn prefetch_view(p: &Prefetch) -> Bar {
+    let done = p.done().min(p.total);
+    let of = format!("{} of {}", size(done), size(p.total));
+    let fraction = p.active().then(|| if p.total == 0 { 1.0 } else { done as f32 / p.total as f32 });
+    let mut text = match p.state.as_str() {
+        "queued" => format!("{} waits for the prefetch before it", p.label),
+        "waiting-for-nas" => format!("Prefetching {}: waiting for the NAS, {of}", p.label),
+        "running" if p.rate > 0 => format!(
+            "Prefetching {}: {of}, {}/s, about {} left",
+            p.label,
+            size(p.rate),
+            duration(p.total.saturating_sub(done) / p.rate)
+        ),
+        "running" => format!("Prefetching {}: {of}", p.label),
+        "done" => {
+            let mut t = format!("{} is on the SSD: {} fetched from the NAS", p.label, size(p.fetched));
+            if p.skipped > 0 {
+                t += &format!(", {} was there already", size(p.skipped));
+            }
+            if p.missed > 0 {
+                t += &format!("; {} could not be fetched (prefetch it again to retry)", size(p.missed));
+            }
+            t
+        }
+        "cancelled" => format!("Prefetch of {} cancelled, {} fetched", p.label, size(p.fetched)),
+        _ => {
+            // The status file's line says why: `failed: label, ... (why)`.
+            let why = p.text.rsplit_once(" (").map(|(_, w)| w.trim_end_matches(')').to_string());
+            format!("Prefetch of {} failed{}", p.label, why.map_or(String::new(), |w| format!(": {w}")))
+        }
+    };
+    if p.active() && p.queued > 0 {
+        text += &format!(", {} more waiting", p.queued);
+    }
+    Bar { fraction, text }
+}
+
+/// A game's bar: how much of it is on the SSD, once counted.
+pub fn game_bar(share: Option<&GameShare>, counting: bool) -> Bar {
+    match share {
+        Some(s) if s.on_disk > 0 => Bar {
+            fraction: Some((s.on_ssd as f64 / s.on_disk as f64) as f32),
+            text: format!("{}% on the SSD", percent(s.on_ssd, s.on_disk)),
+        },
+        // Its blocks could not be found: prefetch reads it instead.
+        Some(s) if s.read_files > 0 => Bar { fraction: None, text: "Not known".into() },
+        Some(_) => Bar { fraction: Some(1.0), text: "100% on the SSD".into() },
+        None if counting => Bar { fraction: None, text: "Counting\u{2026}".into() },
+        None => Bar { fraction: None, text: String::new() },
     }
 }
 
@@ -389,5 +458,61 @@ mod tests {
         assert_eq!(short_place("/mnt/data"), "/mnt/data");
         assert_eq!(cache_place("/var/lib/nasdisk/c.bin"), "/var/lib/nasdisk");
         assert_eq!(cache_place("/c.bin"), "/");
+    }
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+
+    fn job(state: &str, total: u64, fetched: u64, skipped: u64, rate: u64) -> Prefetch {
+        Prefetch {
+            job: 3,
+            state: state.into(),
+            label: "Skyward Raid".into(),
+            total,
+            fetched,
+            skipped,
+            rate,
+            ..Prefetch::default()
+        }
+    }
+
+    #[test]
+    fn a_prefetch_job_says_how_far_it_got() {
+        const GIB: u64 = 1 << 30;
+        let b = prefetch_view(&job("running", 100 * GIB, 30 * GIB, 10 * GIB, 300 << 20));
+        assert_eq!(b.text, "Prefetching Skyward Raid: 40 GiB of 100 GiB, 300 MiB/s, about 3 min left");
+        assert_eq!(b.fraction, Some(0.4));
+        let mut q = job("queued", GIB, 0, 0, 0);
+        q.queued = 2;
+        assert_eq!(prefetch_view(&q).text, "Skyward Raid waits for the prefetch before it, 2 more waiting");
+        let b = prefetch_view(&job("done", 100 * GIB, 90 * GIB, 10 * GIB, 0));
+        assert_eq!(b.text, "Skyward Raid is on the SSD: 90 GiB fetched from the NAS, 10 GiB was there already");
+        assert_eq!(b.fraction, None);
+        assert_eq!(
+            prefetch_view(&job("cancelled", GIB, 0, 0, 0)).text,
+            "Prefetch of Skyward Raid cancelled, 0 bytes fetched"
+        );
+        let mut f = job("failed", GIB, 0, 0, 0);
+        f.text = "failed: Skyward Raid, 0 bytes fetched, 0 bytes already on the SSD, in 2 s (the NAS failed)".into();
+        assert_eq!(prefetch_view(&f).text, "Prefetch of Skyward Raid failed: the NAS failed");
+        assert_eq!(
+            (duration(45), duration(420), duration(4_800), duration(7_200)),
+            ("45 s".into(), "7 min".into(), "1 h 20 min".into(), "2 h".into())
+        );
+    }
+
+    #[test]
+    fn a_game_shows_its_share_on_the_ssd() {
+        let s = |on_disk, on_ssd, read_files| GameShare { on_disk, on_ssd, read_files, ..GameShare::default() };
+        assert_eq!(
+            game_bar(Some(&s(1000, 415, 0)), false),
+            Bar { fraction: Some(0.415), text: "42% on the SSD".into() }
+        );
+        assert_eq!(game_bar(Some(&s(100_000, 99_999, 0)), false).text, "99% on the SSD");
+        assert_eq!(game_bar(Some(&s(0, 0, 4)), false).text, "Not known");
+        assert_eq!(game_bar(None, true).text, "Counting\u{2026}");
+        assert_eq!(game_bar(None, false).fraction, None);
     }
 }

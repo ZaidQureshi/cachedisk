@@ -16,7 +16,10 @@ First public release.
   cache ahead of use; the service fetches it in the background at the
   NAS's lowest priority and keeps it like data used often. Ranges come
   from NTFS on Windows and from ext4 and XFS on Linux; elsewhere the files
-  are read through.
+  are read through. `nasdisk games` lists the Steam games on the drives
+  with how much of each is on the SSD, and `prefetch --game` loads one; the
+  app does both on a drive's Manage screen, and the icon by the clock
+  shows the job and says when a game is on the SSD.
 - Linux client (experimental): an iSCSI initiator built into nasdisk, the
   drive as `/dev/nbdN` through the kernel's NBD driver, and a systemd
   service; builds for x86_64 and arm64.

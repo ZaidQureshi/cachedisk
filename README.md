@@ -118,6 +118,8 @@ even its first start reads at SSD speed:
 
 ```
 nasdisk prefetch "G:\SteamLibrary\steamapps\common\Some Game"
+nasdisk games                                        # Steam games on the drives, and how much is on the SSD
+nasdisk prefetch --game "Some Game"                  # a Steam game, by name or app id
 nasdisk prefetch --status                            # jobs of the drives being served
 ```
 
@@ -133,6 +135,16 @@ LVM or LUKS on the drive, and macOS). It finds the drive from the paths
 /etc/nasdisk, name the drive with `-c`). On Windows administrators may
 use it, and accounts allowed to start the drive's service; on Linux and
 macOS, root.
+
+`nasdisk games` finds the Steam libraries on the drives being served (a
+`steamapps` folder up to three folders deep, as Steam keeps one on each
+drive) and lists their games from Steam's own manifests, most recently
+played first, with their size and how much of each is on the SSD.
+`--game` prefetches a game with its workshop items and shader cache (and
+its Proton prefix on Linux). Neither signs in to Steam or reads the
+registry. The app has both on a drive's Manage screen, with a folder list
+for a folder of the drive; the icon by the clock shows a prefetch under
+way and says when it is done.
 
 ## Code
 
