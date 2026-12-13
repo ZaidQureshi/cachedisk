@@ -29,6 +29,8 @@
 #   resize      a new cache of another size; the drive is mounted again
 #   remove      everything is written back; nothing is left behind
 #   keep        setup on the volume again keeps what it holds
+#   unread      a remove whose output nobody reads past its first line (as
+#               when the app's window closes mid-way) finishes all the same
 #   undo        a setup whose service cannot start (another program holds
 #               the volume's lock) undoes everything it did
 #   erase       plain setup refuses to erase the volume (only setup-erase
@@ -471,13 +473,16 @@ if [ $rc = 0 ] && grep -q "keeping what it holds" "$OUT/setup-keep.txt" &&
 else
   result FAIL keep "exit $rc: $(said setup-keep 3)"
 fi
-elevated "$U1" remove "$NAME" < /dev/null > "$OUT/remove-2.txt" 2>&1
-rc=$?
+# Removing again, and nobody reads past the first line remove prints, as
+# when the app's window closes mid-way: what it prints next has nowhere to
+# go, and it must finish all the same.
+elevated "$U1" remove "$NAME" < /dev/null 2> "$OUT/remove-2-errors.txt" | head -n 1 > "$OUT/remove-2.txt"
+rc=${PIPESTATUS[0]}
 left=$(leftovers)
-if [ $rc = 0 ] && [ -z "$left" ]; then
-  result PASS "remove again" "nothing is left behind"
+if [ "$rc" = 0 ] && grep -q "^step: " "$OUT/remove-2.txt" && [ -z "$left" ]; then
+  result PASS unread "remove, read no further than its first line: done all the same; nothing is left behind"
 else
-  result FAIL "remove again" "exit $rc, left: $(echo $left): $(said remove-2 3)"
+  result FAIL unread "exit $rc, left: $(echo $left): $(said remove-2 1) $(said remove-2-errors 3)"
 fi
 
 # A setup that fails once the service is installed: another cachedisk
