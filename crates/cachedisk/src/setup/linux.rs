@@ -230,12 +230,18 @@ fn probe(head: &[u8]) -> Option<FileSystem> {
     }
 }
 
+/// The device in the status file's `drive` line, which says where it is
+/// mounted too: `/dev/nbd0 (not mounted)`, `/dev/nbd0 mounted at /mnt/a`.
+fn device_of(drive: &str) -> Option<&str> {
+    drive.split(' ').next().filter(|d| d.starts_with("/dev/nbd"))
+}
+
 /// The drive's device while it is served: /dev/nbdN, from its status file.
 fn served_device(cfg: &Config) -> Result<String, String> {
     read_status(&cfg.status_path)?
         .get("drive")
-        .filter(|d| d.starts_with("/dev/nbd"))
-        .cloned()
+        .and_then(|d| device_of(d))
+        .map(str::to_string)
         .ok_or_else(|| "the service does not say which device the drive is".into())
 }
 
@@ -627,6 +633,10 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
     crate::admin::cache_create(&with_conf(&conf, &[]))?;
 
     step("Installing and starting the drive's service");
+    // What the service leaves beside the settings goes after it.
+    for f in [cfg.status_path.clone(), cfg.log_path.clone(), PathBuf::from(crate::control::channel_name(&cfg))] {
+        done.push(Undo::File(f));
+    }
     done.push(Undo::Service(conf.clone()));
     systemd::command(&with_conf(&conf, &["install", "--start"]))?;
 
@@ -1044,6 +1054,15 @@ mod tests {
         head[511] = 0xAA;
         head[512..520].copy_from_slice(b"EFI PART");
         assert_eq!(probe(&head), None);
+    }
+
+    #[test]
+    fn the_device_from_the_status_files_drive_line() {
+        assert_eq!(device_of("/dev/nbd0 (not mounted)"), Some("/dev/nbd0"));
+        assert_eq!(device_of("/dev/nbd12 mounted at /srv/media, /mnt/x"), Some("/dev/nbd12"));
+        assert_eq!(device_of("/dev/nbd3"), Some("/dev/nbd3"));
+        assert_eq!(device_of("logged in, disk 5"), None);
+        assert_eq!(device_of(""), None);
     }
 
     #[test]
