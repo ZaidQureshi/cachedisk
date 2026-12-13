@@ -108,3 +108,8 @@ On macOS:
 grep macos-universal SHA256SUMS.txt | shasum -a 256 -c
 gh attestation verify cachedisk-vX.Y.Z-macos-universal.tar.gz --repo ZaidQureshi/cachedisk
 ```
+
+Releases up to 0.2.0 were made while the repository was still called
+nasdisk. Their files are named `nasdisk-…`, and their attestations name the
+repository `ZaidQureshi/nasdisk`, so check them with
+`--repo ZaidQureshi/nasdisk`.
