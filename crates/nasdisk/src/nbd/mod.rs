@@ -23,6 +23,7 @@ mod qos;
 pub(crate) mod server;
 
 use crate::config::{Config, CpuWake};
+use crate::localdisks::unescape;
 use iscsi_target::{debug, info, warn, TargetStats};
 use nasdisk_engine::Engine;
 use server::Server;
@@ -570,23 +571,6 @@ fn mount_points(index: u32) -> Vec<String> {
             devs.iter().any(|(d, _)| d == num).then(|| unescape(at))
         })
         .collect()
-}
-
-/// Mount points in mountinfo escape space, tab, newline and backslash.
-pub(crate) fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
-            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
-            i += 4;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Why the device cannot be detached now, if it cannot.

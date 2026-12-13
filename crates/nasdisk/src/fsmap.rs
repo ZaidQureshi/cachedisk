@@ -203,14 +203,14 @@ mod imp {
                 continue;
             };
             let m = Mount {
-                fstype: crate::nbd::unescape(fstype),
-                source: crate::nbd::unescape(source),
+                fstype: crate::localdisks::unescape(fstype),
+                source: crate::localdisks::unescape(source),
                 options: r.next().unwrap_or("").to_string(),
             };
             if *num == want {
                 return Some(m);
             }
-            let at = PathBuf::from(crate::nbd::unescape(at));
+            let at = PathBuf::from(crate::localdisks::unescape(at));
             let depth = at.components().count();
             // A later mount on the same place hides the earlier one.
             if path.starts_with(&at) && best.as_ref().map_or(true, |b| depth >= b.0) {
