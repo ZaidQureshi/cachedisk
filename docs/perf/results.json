@@ -1,19 +1,164 @@
 {
   "charts": [
     {
+      "name": "game-read",
+      "title": "Reading a whole game: 154.7 GiB in 7,525 files",
+      "subtitle": "Call of Duty on Windows, every file read with 8 threads, no file cache in memory. Higher is better.",
+      "unit": "MiB/s",
+      "series": [
+        {
+          "key": "nas",
+          "label": "From the NAS (prefetch, 2.5 GbE)"
+        },
+        {
+          "key": "disk",
+          "label": "$disk SSD cache"
+        },
+        {
+          "key": "local",
+          "label": "Local SSD (NTFS)"
+        }
+      ],
+      "groups": [
+        {
+          "label": "Whole game\n8 threads",
+          "values": {
+            "nas": 273,
+            "disk": 4274,
+            "local": 8882
+          }
+        }
+      ]
+    },
+    {
+      "name": "windows-small",
+      "title": "Windows: small random reads, cached vs local SSD",
+      "subtitle": "DiskSpd, 4 KiB random reads, no file cache in memory; median of 3 rounds. Higher is better.",
+      "unit": "IOPS",
+      "series": [
+        {
+          "key": "disk",
+          "label": "$disk 0.2.0 (SSD cache)"
+        },
+        {
+          "key": "local",
+          "label": "Local SSD (NTFS file)"
+        }
+      ],
+      "groups": [
+        {
+          "label": "4 KiB, QD 1\n1 thread",
+          "values": {
+            "disk": 6100,
+            "local": 11800
+          }
+        },
+        {
+          "label": "4 KiB, QD 4\n1 thread",
+          "values": {
+            "disk": 22100,
+            "local": 47300
+          }
+        },
+        {
+          "label": "4 KiB, QD 32\n1 thread",
+          "values": {
+            "disk": 67700,
+            "local": 151000
+          }
+        },
+        {
+          "label": "4 KiB, QD 32\n4 threads",
+          "values": {
+            "disk": 99200,
+            "local": 505000
+          }
+        }
+      ]
+    },
+    {
+      "name": "windows-large",
+      "title": "Windows: large reads, cached vs local SSD",
+      "subtitle": "DiskSpd, no file cache in memory; median of 3 rounds. Higher is better.",
+      "unit": "MiB/s",
+      "series": [
+        {
+          "key": "disk",
+          "label": "$disk 0.2.0 (SSD cache)"
+        },
+        {
+          "key": "local",
+          "label": "Local SSD (NTFS file)"
+        }
+      ],
+      "groups": [
+        {
+          "label": "64 KiB random\nQD 16, 2 threads",
+          "values": {
+            "disk": 1105,
+            "local": 6074
+          }
+        },
+        {
+          "label": "1 MiB sequential\nQD 8, 1 thread",
+          "values": {
+            "disk": 4057,
+            "local": 10243
+          }
+        },
+        {
+          "label": "1 MiB sequential\nQD 8, 4 threads",
+          "values": {
+            "disk": 4225,
+            "local": 10775
+          }
+        }
+      ]
+    },
+    {
       "name": "linux-small",
       "title": "Linux: small random reads, cached vs local SSD",
       "subtitle": "fio, 4 KiB random reads, direct I/O; average of 3 rounds. Higher is better.",
       "unit": "IOPS",
       "series": [
-        {"key": "nas", "label": "$disk 0.1.0"},
-        {"key": "disk", "label": "$disk 0.2.0 (SSD cache)"},
-        {"key": "local", "label": "Local SSD (ext4 file)"}
+        {
+          "key": "nas",
+          "label": "$disk 0.1.0"
+        },
+        {
+          "key": "disk",
+          "label": "$disk 0.2.0 (SSD cache)"
+        },
+        {
+          "key": "local",
+          "label": "Local SSD (ext4 file)"
+        }
       ],
       "groups": [
-        {"label": "4 KiB, QD 4\n1 job", "values": {"nas": 9298, "disk": 53699, "local": 82525}},
-        {"label": "4 KiB, QD 32\n1 job", "values": {"nas": 119339, "disk": 254106, "local": 313922}},
-        {"label": "4 KiB, QD 32\n4 jobs", "values": {"nas": 123649, "disk": 307466, "local": 843737}}
+        {
+          "label": "4 KiB, QD 4\n1 job",
+          "values": {
+            "nas": 9298,
+            "disk": 53699,
+            "local": 82525
+          }
+        },
+        {
+          "label": "4 KiB, QD 32\n1 job",
+          "values": {
+            "nas": 119339,
+            "disk": 254106,
+            "local": 313922
+          }
+        },
+        {
+          "label": "4 KiB, QD 32\n4 jobs",
+          "values": {
+            "nas": 123649,
+            "disk": 307466,
+            "local": 843737
+          }
+        }
       ]
     },
     {
@@ -22,14 +167,44 @@
       "subtitle": "fio, 1 MiB sequential reads; average of 3 rounds. Higher is better.",
       "unit": "MiB/s",
       "series": [
-        {"key": "nas", "label": "$disk 0.1.0"},
-        {"key": "disk", "label": "$disk 0.2.0 (SSD cache)"},
-        {"key": "local", "label": "Local SSD (ext4 file)"}
+        {
+          "key": "nas",
+          "label": "$disk 0.1.0"
+        },
+        {
+          "key": "disk",
+          "label": "$disk 0.2.0 (SSD cache)"
+        },
+        {
+          "key": "local",
+          "label": "Local SSD (ext4 file)"
+        }
       ],
       "groups": [
-        {"label": "1 MiB, QD 8\n1 job, direct", "values": {"nas": 2484, "disk": 4831, "local": 7038}},
-        {"label": "1 MiB, QD 8\n4 jobs, direct", "values": {"nas": 1922, "disk": 5019, "local": 6499}},
-        {"label": "1 MiB\nbuffered", "values": {"nas": 1005, "disk": 2316, "local": 2908}}
+        {
+          "label": "1 MiB, QD 8\n1 job, direct",
+          "values": {
+            "nas": 2484,
+            "disk": 4831,
+            "local": 7038
+          }
+        },
+        {
+          "label": "1 MiB, QD 8\n4 jobs, direct",
+          "values": {
+            "nas": 1922,
+            "disk": 5019,
+            "local": 6499
+          }
+        },
+        {
+          "label": "1 MiB\nbuffered",
+          "values": {
+            "nas": 1005,
+            "disk": 2316,
+            "local": 2908
+          }
+        }
       ]
     }
   ]

@@ -48,11 +48,13 @@ def fmt(v, unit):
 
 
 def nice_max(v):
-    for m in (1, 2, 2.5, 5, 10):
-        step = m * 10 ** (len(str(int(v))) - 1)
-        if step * 4 >= v:
-            return step * 4, step
-    return v, v / 4
+    """The axis end and tick step: 3 to 5 ticks of 1, 2, 2.5 or 5 x 10^k."""
+    k = 10 ** (len(str(int(v))) - 2)
+    for step in (m * k * t for t in (1, 10, 100) for m in (1, 2, 2.5, 5)):
+        if step * 5 >= v:
+            n = -(-v // step)
+            return n * step, step
+    return v, v
 
 
 def chart(spec, mode):
@@ -74,15 +76,16 @@ def chart(spec, mode):
     ]
     if mode == "auto":
         lt, dk = THEMES["light"], THEMES["dark"]
-        css = [f".bg{{fill:{lt['bg']}}}.ink{{fill:{lt['ink']}}}.mu{{fill:{lt['muted']}}}.gr{{stroke:{lt['grid']}}}"]
-        css += [f".s-{k}{{fill:{c['light']}}}" for k, c in SERIES.items()]
-        css.append("@media (prefers-color-scheme: dark){" + f".bg{{fill:{dk['bg']}}}.ink{{fill:{dk['ink']}}}.mu{{fill:{dk['muted']}}}.gr{{stroke:{dk['grid']}}}")
-        css += [f".s-{k}{{fill:{c['dark']}}}" for k, c in SERIES.items()]
+        # Class names start with "pc-": the website inlines these charts.
+        css = [f".pc-bg{{fill:{lt['bg']}}}.pc-ink{{fill:{lt['ink']}}}.pc-mu{{fill:{lt['muted']}}}.pc-gr{{stroke:{lt['grid']}}}"]
+        css += [f".pc-s-{k}{{fill:{c['light']}}}" for k, c in SERIES.items()]
+        css.append("@media (prefers-color-scheme: dark){" + f".pc-bg{{fill:{dk['bg']}}}.pc-ink{{fill:{dk['ink']}}}.pc-mu{{fill:{dk['muted']}}}.pc-gr{{stroke:{dk['grid']}}}")
+        css += [f".pc-s-{k}{{fill:{c['dark']}}}" for k, c in SERIES.items()]
         css.append("}")
         out.append("<style>" + "".join(css) + "</style>")
 
         def paint(kind):
-            return f'class="{kind}"'
+            return f'class="pc-{kind}"'
     else:
         t = THEMES[mode]
         colours = {"bg": t["bg"], "ink": t["ink"], "mu": t["muted"]}
