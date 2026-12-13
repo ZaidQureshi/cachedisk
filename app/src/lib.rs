@@ -9,6 +9,8 @@ pub mod backend;
 pub mod elevate;
 #[path = "../../crates/cachedisk/icon/icon.rs"]
 pub mod icon;
+#[cfg(target_os = "linux")]
+pub mod linux_desktop;
 pub mod model;
 pub mod theme;
 pub mod tray;

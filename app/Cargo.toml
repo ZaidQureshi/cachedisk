@@ -51,6 +51,14 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# On Linux: the desktop's light or dark setting and one window at a time,
+# over D-Bus with the zbus that accesskit already brings (the blocking API
+# adds no crates); and a title bar in GNOME's look, which GNOME leaves to
+# each app on Wayland, drawn by the winit that eframe already uses.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+winit = { version = "0.30.13", default-features = false, features = ["wayland-csd-adwaita"] }
+
 [dev-dependencies]
 egui_kittest = { version = "=0.38.0", features = ["wgpu", "snapshot"] }
 

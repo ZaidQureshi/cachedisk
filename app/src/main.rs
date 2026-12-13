@@ -11,6 +11,10 @@ use cachedisk_app::{icon, theme, tray, App, Window};
 use eframe::egui;
 use std::sync::Arc;
 
+/// The app's id: its Wayland app id, its .desktop file's name and (on
+/// Linux) its name on the session bus.
+const APP_ID: &str = "io.github.zaidqureshi.cachedisk";
+
 const USAGE: &str = "Usage: cachedisk-app [--demo[=SYSTEM]] [--uninstall | --tray | --tray-model]
 
 The $disk app: set up, mount and unmount $disk drives.
@@ -111,6 +115,17 @@ fn main() {
             None => return,
         }
     };
+    #[cfg(target_os = "linux")]
+    let linux_window = if demo || uninstall || smoke_test {
+        None
+    } else {
+        match cachedisk_app::linux_desktop::window_instance() {
+            Some(w) => Some(w),
+            None => return,
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let window_slot = linux_window.as_ref().map(|w| w.slot.clone());
     // The installed app brings its icon by the clock along, if it is set to
     // show and does not run (closed from its menu, say).
     #[cfg(windows)]
@@ -121,7 +136,7 @@ fn main() {
     }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(if demo { "$disk (demo)" } else { "$disk" })
-        .with_app_id("io.github.zaidqureshi.cachedisk")
+        .with_app_id(APP_ID)
         .with_inner_size([900.0, 720.0])
         .with_min_inner_size([640.0, 480.0]);
     // On Windows the window's icons are set once it is there, drawn at the
@@ -145,6 +160,15 @@ fn main() {
                     cachedisk_app::tray_windows::set_window_icons(w.hwnd.get());
                 }
             }
+            #[cfg(target_os = "linux")]
+            {
+                use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+                let wayland = matches!(cc.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)));
+                if let Some(s) = &window_slot {
+                    s.set(&cc.egui_ctx, wayland);
+                }
+                cachedisk_app::linux_desktop::follow_color_scheme(&cc.egui_ctx);
+            }
             theme::install(&cc.egui_ctx);
             let mut app = App::new(backend);
             if uninstall {
@@ -153,6 +177,8 @@ fn main() {
             Ok(Box::new(Window { app, smoke_test: smoke_test.then_some(0) }))
         }),
     );
+    #[cfg(target_os = "linux")]
+    drop(linux_window);
     if let Err(e) = result {
         let text = format!("The $disk window cannot open: {e}");
         if smoke_test {
