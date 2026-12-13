@@ -148,6 +148,42 @@ pub struct Status {
     pub stop_refused_unix_ms: Option<u64>,
     pub error: Option<String>,
     pub updated_unix: Option<u64>,
+    /// The prefetch job running, or the last one to finish.
+    pub prefetch: Option<Prefetch>,
+}
+
+/// A prefetch job, from the status file's `prefetch_*` lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Prefetch {
+    pub job: u64,
+    /// queued, running, waiting-for-nas, done, cancelled or failed.
+    pub state: String,
+    /// What it loads: a game's name, a folder's.
+    pub label: String,
+    pub total: u64,
+    pub fetched: u64,
+    /// Found on the SSD already.
+    pub skipped: u64,
+    /// Could not be fetched.
+    pub missed: u64,
+    /// Bytes per second.
+    pub rate: u64,
+    /// Jobs waiting behind it.
+    pub queued: u64,
+    /// The status file's own line for people.
+    pub text: String,
+}
+
+impl Prefetch {
+    /// Bytes done: fetched, found on the SSD, or given up.
+    pub fn done(&self) -> u64 {
+        self.fetched + self.skipped + self.missed
+    }
+
+    /// Still under way (or waiting its turn).
+    pub fn active(&self) -> bool {
+        matches!(self.state.as_str(), "queued" | "running" | "waiting-for-nas")
+    }
 }
 
 impl Status {
@@ -176,6 +212,18 @@ impl Status {
             stop_refused_unix_ms: num("stop_refused_unix_ms"),
             error: text("error"),
             updated_unix: num("updated_unix"),
+            prefetch: num("prefetch_job").map(|job| Prefetch {
+                job,
+                state: text("prefetch_state").unwrap_or_default(),
+                label: text("prefetch_label").unwrap_or_default(),
+                total: num("prefetch_total_bytes").unwrap_or(0),
+                fetched: num("prefetch_fetched_bytes").unwrap_or(0),
+                skipped: num("prefetch_skipped_bytes").unwrap_or(0),
+                missed: num("prefetch_missed_bytes").unwrap_or(0),
+                rate: num("prefetch_rate_bytes").unwrap_or(0),
+                queued: num("prefetch_queued").unwrap_or(0),
+                text: text("prefetch").unwrap_or_default(),
+            }),
         }
     }
 
@@ -313,6 +361,67 @@ mod tests {
     }
 }
 
+/// A line of `cachedisk games --json`: a game with its size (all of them
+/// first), then how much of a game is on the SSD, notes, and the end.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(tag = "event", rename_all = "lowercase")]
+pub enum GameLine {
+    Game(Game),
+    Share(GameShare),
+    Note(GameNote),
+    Done {
+        #[serde(default)]
+        games: u64,
+    },
+    /// A line of a newer cachedisk.
+    #[serde(other)]
+    Other,
+}
+
+/// A Steam game on a drive.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Game {
+    pub drive: String,
+    /// The Steam library: the folder holding steamapps.
+    pub library: String,
+    pub appid: u64,
+    pub name: String,
+    pub installdir: String,
+    /// What Steam says it takes.
+    pub size: u64,
+    pub last_played: Option<u64>,
+    /// Steam has it installed (else an update is due or under way).
+    pub installed: bool,
+    pub folders: Vec<String>,
+}
+
+/// How much of a game is on the SSD.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GameShare {
+    pub library: String,
+    pub appid: u64,
+    pub files: u64,
+    /// Its files' sizes, with its workshop items and shader cache.
+    pub bytes: u64,
+    /// Its blocks on the disk, and those on the SSD.
+    pub on_disk: u64,
+    pub on_ssd: u64,
+    /// Files whose blocks cannot be found: read through the file system.
+    pub read_files: u64,
+}
+
+/// Something cachedisk games could not do (count a library's games, read a
+/// manifest).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GameNote {
+    pub library: Option<String>,
+    pub appid: Option<u64>,
+    pub text: String,
+}
+
 /// `cachedisk nas-find --json`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -346,4 +455,57 @@ pub struct FoundContents {
     pub label: String,
     /// What other data looks like: "an NTFS file system".
     pub what: String,
+}
+
+#[cfg(test)]
+mod game_tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_cachedisk_games_prints() {
+        let lines = [
+            r#"{"event":"game","drive":"games","library":"G:\\SteamLibrary","appid":1938090,"name":"Call of Duty®","installdir":"Call of Duty HQ","size":166106710016,"last_played":1797000000,"installed":true,"state_flags":4,"folders":["G:\\SteamLibrary\\steamapps\\common\\Call of Duty HQ"]}"#,
+            r#"{"event":"note","drive":"games","library":"G:\\SteamLibrary","text":"access denied"}"#,
+            r#"{"event":"share","library":"G:\\SteamLibrary","appid":1938090,"files":7525,"folders":300,"bytes":166000000000,"on_disk":166100000000,"on_ssd":83050000000,"read_files":11,"read_bytes":2352,"errors":0}"#,
+            r#"{"event":"done","games":1}"#,
+            r#"{"event":"later","x":1}"#,
+        ];
+        let got: Vec<GameLine> = lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let GameLine::Game(g) = &got[0] else { panic!("{:?}", got[0]) };
+        assert_eq!(
+            (g.appid, g.name.as_str(), g.last_played, g.installed),
+            (1_938_090, "Call of Duty®", Some(1_797_000_000), true)
+        );
+        assert_eq!(g.folders, [r"G:\SteamLibrary\steamapps\common\Call of Duty HQ"]);
+        assert_eq!(
+            got[1],
+            GameLine::Note(GameNote {
+                library: Some(r"G:\SteamLibrary".into()),
+                appid: None,
+                text: "access denied".into()
+            })
+        );
+        let GameLine::Share(s) = &got[2] else { panic!() };
+        assert_eq!((s.on_disk, s.on_ssd, s.read_files), (166_100_000_000, 83_050_000_000, 11));
+        assert_eq!(got[3], GameLine::Done { games: 1 });
+        assert_eq!(got[4], GameLine::Other);
+    }
+
+    #[test]
+    fn reads_the_prefetch_job_of_a_status_file() {
+        let st = Status::parse(
+            "state = serving\nprefetch = running: Call of Duty®, 12 GiB of 155 GiB (8%)\nprefetch_job = 3\n\
+             prefetch_state = running\nprefetch_label = Call of Duty®\nprefetch_total_bytes = 1000\n\
+             prefetch_fetched_bytes = 300\nprefetch_skipped_bytes = 100\nprefetch_missed_bytes = 0\n\
+             prefetch_rate_bytes = 50\nprefetch_queued = 1\n",
+        );
+        let p = st.prefetch.unwrap();
+        assert_eq!(
+            (p.job, p.state.as_str(), p.label.as_str(), p.done(), p.total, p.queued),
+            (3, "running", "Call of Duty®", 400, 1000, 1)
+        );
+        assert!(p.active());
+        assert!(p.text.starts_with("running: Call of Duty®"));
+        assert!(Status::parse("prefetch = none\n").prefetch.is_none());
+    }
 }

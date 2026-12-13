@@ -193,6 +193,35 @@ fn look(inst: Installed) -> Drive {
     Drive { installed: inst, config, status_path, status, volumes, mount_without_admin }
 }
 
+/// A drive being served, and where its file systems are mounted (for
+/// `cachedisk games` and `cachedisk prefetch --game`).
+pub(crate) struct Served {
+    pub name: String,
+    pub volumes: Vec<Volume>,
+}
+
+/// The drives installed as services that are being served.
+pub(crate) fn served() -> Result<Vec<Served>, String> {
+    Ok(installed()?
+        .into_iter()
+        .map(look)
+        .filter(|d| !d.volumes.is_empty())
+        .map(|d| Served { name: d.installed.name, volumes: d.volumes })
+        .collect())
+}
+
+/// The drive of this configuration, served by its service or from a
+/// console, with where its file systems are mounted (from its status
+/// file).
+pub(crate) fn served_with(cfg: &Config) -> Result<Served, String> {
+    let st = read_status(&cfg.status_path)?;
+    let serving = st.get("state").is_some_and(|s| s == "serving") && age(&st).is_some_and(|a| a <= 5);
+    if !serving {
+        return Err(format!("the drive {} is not being served", cfg.name));
+    }
+    Ok(Served { name: cfg.name.clone(), volumes: st.get("drive").map(|d| volumes(d)).unwrap_or_default() })
+}
+
 /// The disk number in a Windows status file's drive line
 /// (`logged in, disk 5`).
 #[cfg_attr(not(windows), allow(dead_code))]

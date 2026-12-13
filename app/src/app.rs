@@ -5,16 +5,16 @@
 //! prompt) happens on threads of its own; the window keeps drawing, and
 //! picks the answers up as they come.
 
-use crate::backend::{Backend, CacheChange, Contents, Install, NasAddress, NasVolume, Plan, TrayState};
+use crate::backend::{Backend, CacheChange, Contents, Install, NasAddress, NasVolume, Plan, PrefetchTarget, TrayState};
 use crate::icon;
-use crate::model::{DriveInfo, DriveList, LocalDisk, Status};
+use crate::model::{DriveInfo, DriveList, Game, GameLine, GameNote, GameShare, LocalDisk, Status};
 use crate::theme;
 use crate::view::{self, drive_view, Bar, DriveView, Health};
 use eframe::egui::{
     self, Align, Button, Checkbox, Color32, ComboBox, Frame, Layout, Margin, RadioButton, Rect, RichText, Sense,
     Slider, Stroke, TextEdit, Theme, Ui, UiBuilder,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,6 +48,14 @@ enum Job {
     Tray,
     ShowTray(bool),
     TrayNotify(bool),
+    /// The Steam games on a drive, line by line.
+    Games(Box<DriveInfo>),
+    /// Prefetch a game or a folder of the drive.
+    Prefetch(Box<DriveInfo>, PrefetchTarget),
+    /// Cancel the drive's prefetch job.
+    CancelPrefetch(Box<DriveInfo>, u64),
+    /// The folders in a folder (Prefetch a folder).
+    Folders(String),
 }
 
 /// What comes back.
@@ -87,9 +95,28 @@ enum Reply {
     /// A step of a set up, remove, resize, grow, install, uninstall or
     /// migrate has started.
     Progress(String),
+    /// A line of a drive's game list.
+    Game {
+        drive: String,
+        line: GameLine,
+    },
+    /// The game list is complete (or could not be made).
+    GamesDone {
+        drive: String,
+        result: Result<(), String>,
+    },
+    /// A prefetch was asked for, or cancelled.
+    Prefetched {
+        drive: String,
+        result: Result<String, String>,
+    },
+    Folders {
+        path: String,
+        result: Result<Vec<String>, String>,
+    },
 }
 
-fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str)) -> Reply {
+fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str), send: &dyn Fn(Reply)) -> Reply {
     match job {
         Job::Drives => Reply::Drives(b.drive_list()),
         Job::Statuses(list) => Reply::Statuses(list.into_iter().map(|(name, path)| (name, b.status(&path))).collect()),
@@ -121,6 +148,14 @@ fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str)) -> Reply {
             let failed = b.tray_notify(on).err();
             Reply::Tray { state: b.tray_state(), change: true, failed }
         }
+        Job::Games(d) => {
+            let drive = d.name.clone();
+            let result = b.games(&d, &mut |line| send(Reply::Game { drive: drive.clone(), line }));
+            Reply::GamesDone { drive, result }
+        }
+        Job::Prefetch(d, what) => Reply::Prefetched { result: b.prefetch(&d, &what), drive: d.name },
+        Job::CancelPrefetch(d, job) => Reply::Prefetched { result: b.cancel_prefetch(&d, job), drive: d.name },
+        Job::Folders(path) => Reply::Folders { result: b.folders(&path), path },
     }
 }
 
@@ -137,17 +172,15 @@ impl Worker {
     fn send(&self, job: Job) {
         let (backend, tx, ctx) = (self.backend.clone(), self.tx.clone(), self.ctx.clone());
         let work = move || {
-            let say = |step: &str| {
-                let _ = tx.send(Reply::Progress(step.to_string()));
+            let send = |reply: Reply| {
+                let _ = tx.send(reply);
                 if let Some(c) = &ctx {
                     c.request_repaint();
                 }
             };
-            let reply = run_job(&*backend, job, &say);
-            let _ = tx.send(reply);
-            if let Some(c) = &ctx {
-                c.request_repaint();
-            }
+            let say = |step: &str| send(Reply::Progress(step.to_string()));
+            let reply = run_job(&*backend, job, &say, &send);
+            send(reply);
         };
         if self.threads {
             std::thread::spawn(work);
@@ -272,6 +305,42 @@ struct AppChange {
     done: Option<String>,
 }
 
+/// A drive's Steam games, as `cachedisk games` lists them.
+#[derive(Default)]
+struct GameList {
+    /// Still coming.
+    loading: bool,
+    games: Vec<Game>,
+    /// How much of each is on the SSD, by library and app id.
+    shares: HashMap<(String, u64), GameShare>,
+    /// What cachedisk could not find out.
+    notes: Vec<GameNote>,
+    error: Option<String>,
+    /// Why the last prefetch or cancel failed.
+    failed: Option<String>,
+    /// The list being made again, shown once it is complete.
+    next: Option<Box<GameList>>,
+}
+
+impl GameList {
+    /// Where new lines go: the list being made again, if there is one.
+    fn target(&mut self) -> &mut GameList {
+        match self.next {
+            Some(ref mut n) => n,
+            None => self,
+        }
+    }
+}
+
+/// The folder list of Prefetch a folder.
+struct Picker {
+    drive: String,
+    /// The drive's file system: the list goes no higher.
+    root: String,
+    path: String,
+    folders: Option<Result<Vec<String>, String>>,
+}
+
 /// A line under the top bar: what the last change did.
 struct Message {
     text: String,
@@ -327,6 +396,15 @@ pub struct App {
     /// cachedisk's icon beside its name, drawn for the screen's pixels: how
     /// many it is wide, and the picture.
     mark: Option<(u32, egui::TextureHandle)>,
+    /// The Steam games of the drives whose Manage screen showed them.
+    games: HashMap<String, GameList>,
+    /// Prefetch a folder, open.
+    picker: Option<Picker>,
+    /// Drives with a prefetch or cancel on its way.
+    prefetching: HashSet<String>,
+    /// The prefetch job seen under way on each drive: once it ends, its
+    /// games are counted again.
+    jobs_seen: HashMap<String, u64>,
 }
 
 impl App {
@@ -377,7 +455,26 @@ impl App {
             tray: None,
             tray_pending: false,
             mark: None,
+            games: HashMap::new(),
+            picker: None,
+            prefetching: HashSet::new(),
+            jobs_seen: HashMap::new(),
         }
+    }
+
+    /// Lists the drive's Steam games (again: the list shown stays until the
+    /// new one is complete).
+    fn load_games(&mut self, d: &DriveInfo) {
+        let list = self.games.entry(d.name.clone()).or_default();
+        if list.loading {
+            return;
+        }
+        list.loading = true;
+        list.error = None;
+        if !list.games.is_empty() {
+            list.next = Some(Box::default());
+        }
+        self.worker.send(Job::Games(Box::new(d.clone())));
     }
 
     fn refresh(&mut self) {
@@ -398,6 +495,7 @@ impl App {
                             self.drives = l.drives;
                             self.nasdisk_drives = l.nasdisk_drives;
                             self.error = None;
+                            self.jobs_ended();
                         }
                         Err(e) => self.error = Some(e),
                     }
@@ -409,10 +507,54 @@ impl App {
                             d.status = Some(st);
                         }
                     }
+                    self.jobs_ended();
+                }
+                Reply::Game { drive, line } => {
+                    let list = self.games.entry(drive).or_default().target();
+                    match line {
+                        GameLine::Game(g) => list.games.push(g),
+                        GameLine::Share(s) => {
+                            list.shares.insert((s.library.clone(), s.appid), s);
+                        }
+                        GameLine::Note(n) => list.notes.push(n),
+                        GameLine::Done { .. } | GameLine::Other => {}
+                    }
+                }
+                Reply::GamesDone { drive, result } => {
+                    let list = self.games.entry(drive).or_default();
+                    if let Some(next) = list.next.take() {
+                        let failed = list.failed.take();
+                        *list = *next;
+                        list.failed = failed;
+                    }
+                    list.loading = false;
+                    list.error = result.err();
+                }
+                Reply::Prefetched { drive, result } => {
+                    self.prefetching.remove(&drive);
+                    let list = self.games.entry(drive).or_default();
+                    match result {
+                        Ok(_) => {
+                            list.failed = None;
+                            self.picker = None;
+                        }
+                        Err(e) => list.failed = Some(e),
+                    }
+                    // The job shows from the status file at once.
+                    self.next_statuses = 0.0;
+                    self.drives_pending = false;
+                    self.refresh();
+                }
+                Reply::Folders { path, result } => {
+                    if let Some(p) = self.picker.as_mut().filter(|p| p.path == path) {
+                        p.folders = Some(result);
+                    }
                 }
                 Reply::LocalDisks(r) => self.local_disks = Some(r),
                 Reply::Changed { drive, result } => {
                     self.busy.remove(&drive);
+                    // Mounted, unmounted or allowed: the games are looked at again.
+                    self.games.remove(&drive);
                     self.message = Some(match result {
                         Ok(t) => Message { text: format!("Done: {t}."), error: false },
                         Err(e) => Message { text: format!("{drive}: {e}"), error: true },
@@ -524,6 +666,8 @@ impl App {
                             self.message = Some(Message { text: format!("Done: {t}."), error: false });
                             self.resizing = None;
                             self.progress.clear();
+                            // A new cache, empty: none of the games is on it.
+                            self.games.remove(&drive);
                         }
                         Err(e) => {
                             if let Some(r) = self.resizing.as_mut().filter(|r| r.name == drive) {
@@ -555,6 +699,26 @@ impl App {
                     self.refresh();
                 }
             }
+        }
+    }
+
+    /// Notes the prefetch jobs under way, and counts a drive's games again
+    /// once its job has ended.
+    fn jobs_ended(&mut self) {
+        let mut again = Vec::new();
+        for d in &self.drives {
+            let Some(p) = d.status.as_ref().and_then(|s| s.prefetch.as_ref()) else { continue };
+            if p.active() {
+                self.jobs_seen.insert(d.name.clone(), p.job);
+            } else if self.jobs_seen.get(&d.name) == Some(&p.job) {
+                self.jobs_seen.remove(&d.name);
+                if self.games.contains_key(&d.name) {
+                    again.push(d.clone());
+                }
+            }
+        }
+        for d in again {
+            self.load_games(&d);
         }
     }
 
@@ -637,6 +801,7 @@ impl App {
             if self.screen != Screen::Drives {
                 if ui.button("\u{2190} Drives").clicked() {
                     self.screen = Screen::Drives;
+                    self.picker = None;
                     if !self.removal.as_ref().is_some_and(|r| r.running) {
                         self.removal = None;
                     }
@@ -1003,6 +1168,9 @@ impl App {
             }
         });
         ui.add_space(10.0);
+        let changing = self.removal.as_ref().is_some_and(|r| r.name == name)
+            || self.resizing.as_ref().is_some_and(|r| r.name == name)
+            || self.growing.as_ref().is_some_and(|g| g.name == name);
         if self.removal.as_ref().is_some_and(|r| r.name == name) {
             self.removal_card(ui, theme, &d);
         } else if self.resizing.as_ref().is_some_and(|r| r.name == name) {
@@ -1087,8 +1255,268 @@ impl App {
                 self.worker.send(Job::LocalDisks);
             }
         }
+        // Last: its list of games can be long.
+        let served = d.service_state == "running" && !d.volumes.is_empty();
+        if !changing && served {
+            ui.add_space(10.0);
+            self.prefetch_card(ui, theme, &d);
+        } else if !served {
+            // Counted again once it is back.
+            self.games.remove(name);
+        }
         if let Some(mount) = action {
             self.change(name, mount);
+        }
+    }
+
+    /// Prefetch: the drive's prefetch job, its Steam games with how much of
+    /// each is on the SSD, and a folder of the drive to prefetch.
+    fn prefetch_card(&mut self, ui: &mut Ui, theme: Theme, d: &DriveInfo) {
+        let name = d.name.clone();
+        if !self.games.contains_key(&name) {
+            self.load_games(d);
+        }
+        // Windows: the accounts allowed to mount and unmount the drive may
+        // use its control channel. Linux and macOS: an administrator's
+        // password, each time.
+        let allowed = !self.windows || d.mount_without_admin;
+        let pending = self.prefetching.contains(&name) || self.busy.contains(&name);
+        let job = d.status.as_ref().and_then(|s| s.prefetch.clone());
+        let active = job.as_ref().filter(|p| p.active()).map(|p| p.label.clone());
+        let windows = self.windows;
+        let sep = if windows { '\\' } else { '/' };
+        let at = d.volumes.first().map(|v| v.at.clone()).unwrap_or_default();
+        let (weak, danger) = (theme::weak(theme), theme::danger(theme));
+        let not_allowed = format!("Let this account mount and unmount {name} without asking first (Changes, above)");
+        let mut reload = false;
+        let mut cancel = None;
+        let mut start = None;
+        let mut open_picker = false;
+        let mut picker_go = None;
+        let mut picker_close = false;
+        let Some(list) = self.games.get(&name) else { return };
+        let picker = self.picker.as_ref().filter(|p| p.drive == name);
+        card(ui, theme, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Prefetch").family(theme::semibold()).size(16.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if list.loading {
+                        ui.spinner();
+                    } else if ui.button("Count again").clicked() {
+                        reload = true;
+                    }
+                });
+            });
+            ui.label(
+                "Prefetch copies a game or a folder from the NAS to the SSD cache ahead of time, so that it reads \
+                 at the SSD's speed from the start.",
+            );
+
+            if let Some(p) = &job {
+                ui.add_space(6.0);
+                let v = view::prefetch_view(p);
+                let text = RichText::new(&v.text);
+                match p.state.as_str() {
+                    "failed" => ui.colored_label(danger, text),
+                    "done" | "cancelled" => ui.label(text.color(weak)),
+                    _ => ui.label(text),
+                };
+                if p.active() {
+                    bar(ui, theme, &v, theme::accent(theme));
+                    ui.add_space(2.0);
+                    let r = ui.add_enabled(allowed && !pending, Button::new("Cancel"));
+                    if r.on_disabled_hover_text(if allowed { "Wait for the change under way" } else { &not_allowed })
+                        .clicked()
+                    {
+                        cancel = Some(p.job);
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Steam games").family(theme::semibold()));
+            if let Some(e) = &list.error {
+                ui.colored_label(danger, capitalized(e));
+            } else if list.games.is_empty() {
+                if list.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Looking for Steam games\u{2026}");
+                    });
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "No Steam games on {at}: $disk looks for Steam libraries up to three folders deep."
+                        ))
+                        .color(weak),
+                    );
+                }
+            } else {
+                let mut libraries: Vec<&str> = Vec::new();
+                for g in &list.games {
+                    if !libraries.contains(&g.library.as_str()) {
+                        libraries.push(&g.library);
+                    }
+                }
+                ui.label(RichText::new(format!("In {}", list_names(&libraries))).color(weak));
+                ui.add_space(2.0);
+                egui::Grid::new(("games", &name)).num_columns(4).spacing([14.0, 6.0]).show(ui, |ui| {
+                    for g in &list.games {
+                        let share = list.shares.get(&(g.library.clone(), g.appid));
+                        let mut title = shortened(&g.name, 34);
+                        if !g.installed {
+                            title += " (update pending)";
+                        }
+                        let r = ui.label(&title);
+                        if title != g.name {
+                            r.on_hover_text(&g.name);
+                        }
+                        ui.label(view::size(share.map_or(g.size, |s| s.bytes.max(g.size))));
+                        let b = view::game_bar(share, list.loading);
+                        ui.horizontal(|ui| {
+                            bar_sized(ui, theme, &b, theme::health(theme, Health::Good), 110.0);
+                            ui.label(RichText::new(&b.text).color(weak));
+                        });
+                        let all_there = share.is_some_and(|s| s.on_disk > 0 && s.on_ssd >= s.on_disk);
+                        let under_way = active.as_deref() == Some(g.name.as_str());
+                        let r =
+                            ui.add_enabled(allowed && !pending && !all_there && !under_way, Button::new("Prefetch"));
+                        let why = if !allowed {
+                            not_allowed.as_str()
+                        } else if under_way {
+                            "Under way"
+                        } else if all_there {
+                            "All of it is on the SSD"
+                        } else {
+                            "Wait for the change under way"
+                        };
+                        if r.on_disabled_hover_text(why).clicked() {
+                            start = Some(PrefetchTarget::Game { appid: g.appid, name: g.name.clone() });
+                        }
+                        ui.end_row();
+                    }
+                });
+            }
+            // What cachedisk could not find out: the drive's channel first.
+            let channel = |n: &&GameNote| n.library.is_some() && n.appid.is_none();
+            let channel_note = list.notes.iter().find(channel);
+            if !allowed {
+                ui.label(
+                    RichText::new(format!(
+                        "To see how much of each game is on the SSD, and to prefetch from here, let this account \
+                         mount and unmount {name} without asking (Changes, above)."
+                    ))
+                    .color(weak),
+                );
+            } else if !windows {
+                let mut t = String::new();
+                if channel_note.is_some() {
+                    t += "Only an administrator can see how much of each game is on the SSD, for now. ";
+                }
+                t += "Prefetch asks for an administrator's password.";
+                ui.label(RichText::new(t).color(weak));
+            } else if let Some(n) = channel_note {
+                ui.label(RichText::new(capitalized(&n.text)).color(weak));
+            }
+            for n in list.notes.iter().filter(|n| !channel(n)) {
+                ui.label(RichText::new(capitalized(&n.text)).color(weak));
+            }
+            if let Some(f) = &list.failed {
+                ui.colored_label(danger, capitalized(f));
+            }
+
+            ui.add_space(8.0);
+            match picker {
+                None => {
+                    let r = ui.add_enabled(allowed && !pending, Button::new("Prefetch a folder\u{2026}"));
+                    if r.on_disabled_hover_text(if allowed { "Wait for the change under way" } else { &not_allowed })
+                        .clicked()
+                    {
+                        open_picker = true;
+                    }
+                }
+                Some(p) => {
+                    ui.label(RichText::new("Prefetch a folder").family(theme::semibold()));
+                    ui.label(
+                        RichText::new("Open a folder to look inside; Prefetch this folder loads the one shown, with all it holds.")
+                            .color(weak),
+                    );
+                    ui.horizontal(|ui| {
+                        let up = parent_path(&p.path, &p.root, sep);
+                        if ui.add_enabled(up.is_some(), Button::new("Up")).clicked() {
+                            picker_go = up;
+                        }
+                        ui.label(&p.path);
+                    });
+                    let (fill, border) = theme::field(theme);
+                    Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(6)
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                                match &p.folders {
+                                    None => {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label("Listing the folders\u{2026}");
+                                        });
+                                    }
+                                    Some(Err(e)) => {
+                                        ui.colored_label(danger, capitalized(e));
+                                    }
+                                    Some(Ok(v)) if v.is_empty() => {
+                                        ui.label(RichText::new("No folders in it").color(weak));
+                                    }
+                                    Some(Ok(v)) => {
+                                        for f in v {
+                                            if ui.selectable_label(false, format!("{f}{sep}")).clicked() {
+                                                picker_go = Some(child_path(&p.path, f, sep));
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        picker_close = ui.button("Cancel").clicked();
+                        let r = ui.add_enabled(!pending, primary_button(theme, "Prefetch this folder"));
+                        if r.on_disabled_hover_text("Wait for the change under way").clicked() {
+                            start = Some(PrefetchTarget::Folder(p.path.clone()));
+                        }
+                    });
+                }
+            }
+        });
+        if reload {
+            self.load_games(d);
+        }
+        if let Some(job) = cancel {
+            self.prefetching.insert(name.clone());
+            self.worker.send(Job::CancelPrefetch(Box::new(d.clone()), job));
+        }
+        if let Some(what) = start {
+            if let Some(list) = self.games.get_mut(&name) {
+                list.failed = None;
+            }
+            self.prefetching.insert(name.clone());
+            self.worker.send(Job::Prefetch(Box::new(d.clone()), what));
+        }
+        if open_picker && !at.is_empty() {
+            self.picker = Some(Picker { drive: name.clone(), root: at.clone(), path: at.clone(), folders: None });
+            self.worker.send(Job::Folders(at));
+        }
+        if picker_close {
+            self.picker = None;
+        } else if let Some(path) = picker_go {
+            if let Some(p) = self.picker.as_mut() {
+                p.path = path.clone();
+                p.folders = None;
+            }
+            self.worker.send(Job::Folders(path));
         }
     }
 
@@ -2214,6 +2642,49 @@ fn bar(ui: &mut Ui, theme: Theme, b: &Bar, color: Color32) {
     }
 }
 
+/// A bar of a given width, filled to `fraction`; its track only when that
+/// is not known (so that what follows lines up).
+fn bar_sized(ui: &mut Ui, theme: Theme, b: &Bar, color: Color32, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), Sense::hover());
+    let Some(f) = b.fraction else { return };
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, theme::track(theme));
+    let f = f.clamp(0.0, 1.0);
+    if f > 0.0 {
+        let w = (rect.width() * f).max(8.0).min(rect.width());
+        p.rect_filled(Rect::from_min_size(rect.min, egui::vec2(w, rect.height())), 4.0, color);
+    }
+}
+
+/// At most `max` characters, the last of them `…` when it is cut.
+fn shortened(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
+    t.push('\u{2026}');
+    t
+}
+
+/// A folder in `path`.
+fn child_path(path: &str, name: &str, sep: char) -> String {
+    if path.ends_with(sep) {
+        format!("{path}{name}")
+    } else {
+        format!("{path}{sep}{name}")
+    }
+}
+
+/// The folder holding `path`, but none above `root`.
+fn parent_path(path: &str, root: &str, sep: char) -> Option<String> {
+    let (p, r) = (path.trim_end_matches(sep), root.trim_end_matches(sep));
+    if p.len() <= r.len() {
+        return None;
+    }
+    let head = &p[..p.rfind(sep)?];
+    Some(if head.len() <= r.len() { root.to_string() } else { head.to_string() })
+}
+
 /// A drive's card on the Drives screen.
 fn drive_card(ui: &mut Ui, theme: Theme, v: &DriveView, name: &str, busy: bool) -> Option<Action> {
     let mut action = None;
@@ -2376,6 +2847,20 @@ mod tests {
         assert_eq!(default_cache_gib(&c, Some(whole_volume_cache_gib(GIB, fast))), MIN_CACHE_GIB);
         // 8 TiB: its maps take 4 GiB.
         assert_eq!(whole_volume_cache_gib(8 << 40, |_| 0), 8192 + 4 + 1);
+    }
+
+    #[test]
+    fn the_folder_list_goes_in_and_out_of_folders_but_not_above_the_drive() {
+        assert_eq!(child_path(r"G:\", "SteamLibrary", '\\'), r"G:\SteamLibrary");
+        assert_eq!(child_path(r"G:\SteamLibrary", "steamapps", '\\'), r"G:\SteamLibrary\steamapps");
+        assert_eq!(child_path("/mnt/games", "SteamLibrary", '/'), "/mnt/games/SteamLibrary");
+        assert_eq!(parent_path(r"G:\SteamLibrary\steamapps", r"G:\", '\\').as_deref(), Some(r"G:\SteamLibrary"));
+        assert_eq!(parent_path(r"G:\SteamLibrary", r"G:\", '\\').as_deref(), Some(r"G:\"));
+        assert_eq!(parent_path(r"G:\", r"G:\", '\\'), None);
+        assert_eq!(parent_path("/mnt/games/SteamLibrary", "/mnt/games", '/').as_deref(), Some("/mnt/games"));
+        assert_eq!(parent_path("/mnt/games/", "/mnt/games", '/'), None);
+        assert_eq!(shortened("Iron Harbor", 34), "Iron Harbor");
+        assert_eq!(shortened("A Very Long Name Indeed", 10), "A Very Lo\u{2026}");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! tray only draws them (`tray_windows` on Windows).
 
 pub use crate::icon::Icon;
-use crate::model::{DriveInfo, Status};
+use crate::model::{DriveInfo, Prefetch, Status};
 use crate::view::{self, drive_view, Health};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -70,6 +70,9 @@ pub fn tray_view(drives: &[DriveInfo], now: u64) -> TrayView {
             }
             Icon::Sending => state = format!("{state}, {} on its way to the NAS", view::size(unsent)),
             _ => {}
+        }
+        if let Some(p) = running.and_then(|s| s.prefetch.as_ref()).filter(|p| p.active()) {
+            state = format!("{state}, prefetching {} ({}%)", p.label, prefetch_percent(p));
         }
         let open = (d.service_state == "running" && matches!(v.health, Health::Good | Health::Waiting))
             .then(|| d.volumes.iter().find(|x| x.size_bytes.is_some()).or(d.volumes.first()).map(|x| x.at.clone()))
@@ -149,6 +152,14 @@ fn lower_first(s: &str) -> String {
     }
 }
 
+/// How far a prefetch job got, in whole percent (99 until it is done).
+fn prefetch_percent(p: &Prefetch) -> u64 {
+    match p.total {
+        0 => 0,
+        t => (p.done().min(t) * 100 / t).min(99),
+    }
+}
+
 /// The drive's status, if it is fresh (written in the last 5 s) or says the
 /// drive stopped.
 fn fresh_status(d: &DriveInfo, now: u64) -> Option<&Status> {
@@ -191,6 +202,8 @@ struct Told {
     nas_lost: bool,
     stopped: bool,
     stuck: bool,
+    /// The prefetch job seen under way.
+    prefetch: Option<u64>,
 }
 
 impl Watch {
@@ -251,6 +264,62 @@ impl Watch {
                 });
             }
             told.stuck = stuck;
+        }
+        out
+    }
+
+    /// The prefetch jobs seen under way that have ended since: a game or a
+    /// folder is on the SSD, or could not all be fetched. News the person
+    /// asked for (a cancelled job is not told), so the tray tells it
+    /// whether or not it tells of problems.
+    pub fn prefetched(&mut self, drives: &[DriveInfo], now: u64) -> Vec<Notice> {
+        let mut out = Vec::new();
+        for d in drives {
+            let told = self.told.entry(d.name.clone()).or_default();
+            let running = d.service_state == "running";
+            let Some(p) = fresh_status(d, now).filter(|_| running).and_then(|s| s.prefetch.as_ref()) else {
+                continue;
+            };
+            if p.active() {
+                told.prefetch = Some(p.job);
+                continue;
+            }
+            if told.prefetch.take() != Some(p.job) {
+                continue;
+            }
+            let title = drive_view(d, now).title;
+            match p.state.as_str() {
+                "done" if p.missed == 0 => out.push(Notice {
+                    title: format!("{} is on the SSD", p.label),
+                    body: format!(
+                        "{} fetched from the NAS to the cache of {title}{}.",
+                        view::size(p.fetched),
+                        if p.skipped > 0 {
+                            format!("; {} was there already", view::size(p.skipped))
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    icon: Icon::Well,
+                }),
+                "done" => out.push(Notice {
+                    title: format!("{} is on the SSD, but for {}", p.label, view::size(p.missed)),
+                    body: format!(
+                        "{} could not be fetched from the NAS to the cache of {title}: prefetch it again to retry.",
+                        view::size(p.missed)
+                    ),
+                    icon: Icon::Waiting,
+                }),
+                "failed" => out.push(Notice {
+                    title: format!("Prefetch of {} failed", p.label),
+                    body: match p.text.rsplit_once(" (") {
+                        Some((_, why)) => format!("{title}: {}.", why.trim_end_matches(')')),
+                        None => "Open $disk to see more.".into(),
+                    },
+                    icon: Icon::Waiting,
+                }),
+                _ => {}
+            }
         }
         out
     }
@@ -331,7 +400,7 @@ fn place(at: &str) -> &str {
 }
 
 /// The menu: a line per drive, with its own menu (Open, Mount or Unmount),
-/// then Open cachedisk, the two switches and Quit. `busy` has the drives with
+/// then Open $disk, the two switches and Quit. `busy` has the drives with
 /// a mount or unmount on its way, and what to say meanwhile.
 pub fn menu(v: &TrayView, s: Settings, start_at_sign_in: bool, busy: &BTreeMap<String, String>) -> Vec<Item> {
     let mut items = Vec::new();
@@ -695,5 +764,72 @@ mod tests {
         assert_eq!(Settings::parse("notify=yes\nwelcomed = yes"), Settings { welcomed: true, ..on });
         assert_eq!(nas_down_for("down for 45 s (timed out)"), Some(45));
         assert_eq!(nas_down_for("up"), None);
+    }
+
+    fn prefetching(state: &str, fetched: u64, skipped: u64, missed: u64) -> DriveInfo {
+        let mut d = drive("games", "running", "up", 0);
+        d.status.as_mut().unwrap().prefetch = Some(Prefetch {
+            job: 7,
+            state: state.into(),
+            label: "Skyward Raid".into(),
+            total: 100 << 30,
+            fetched,
+            skipped,
+            missed,
+            rate: 280 << 20,
+            text: format!("{state}: Skyward Raid"),
+            ..Prefetch::default()
+        });
+        d
+    }
+
+    #[test]
+    fn a_prefetch_under_way_shows_in_the_tooltip() {
+        let v = tray_view(&[prefetching("running", 30 << 30, 10 << 30, 0)], NOW);
+        assert_eq!(v.drives[0].state, "Mounted, prefetching Skyward Raid (40%)");
+        assert_eq!(v.tooltip, "$disk\nGames (G:): Mounted, prefetching Skyward Raid (40%)");
+        assert_eq!(v.icon, Icon::Well);
+        // 99% until it is done; nothing once it is.
+        let v = tray_view(&[prefetching("running", (100 << 30) - (1 << 20), 0, 0)], NOW);
+        assert_eq!(v.drives[0].state, "Mounted, prefetching Skyward Raid (99%)");
+        assert_eq!(tray_view(&[prefetching("done", 90 << 30, 10 << 30, 0)], NOW).drives[0].state, "Mounted");
+    }
+
+    #[test]
+    fn a_prefetch_that_ends_is_told_once() {
+        let mut w = Watch::default();
+        // Done before the tray saw it under way: an old job, not told.
+        assert!(w.prefetched(&[prefetching("done", 90 << 30, 10 << 30, 0)], NOW).is_empty());
+        assert!(w.prefetched(&[prefetching("running", 1 << 30, 0, 0)], NOW).is_empty());
+        let n = w.prefetched(&[prefetching("done", 90 << 30, 10 << 30, 0)], NOW);
+        assert_eq!(
+            n,
+            [Notice {
+                title: "Skyward Raid is on the SSD".into(),
+                body: "90 GiB fetched from the NAS to the cache of Games (G:); 10 GiB was there already.".into(),
+                icon: Icon::Well,
+            }]
+        );
+        assert!(!n[0].warns());
+        assert!(w.prefetched(&[prefetching("done", 90 << 30, 10 << 30, 0)], NOW).is_empty());
+        // Some could not be fetched.
+        w.prefetched(&[prefetching("running", 1 << 30, 0, 0)], NOW);
+        let n = w.prefetched(&[prefetching("done", 90 << 30, 9 << 30, 1 << 30)], NOW);
+        assert_eq!(n[0].title, "Skyward Raid is on the SSD, but for 1 GiB");
+        assert!(n[0].warns());
+        // Failed: why; cancelled: nothing.
+        w.prefetched(&[prefetching("queued", 0, 0, 0)], NOW);
+        let mut failed = prefetching("failed", 0, 0, 0);
+        failed.status.as_mut().unwrap().prefetch.as_mut().unwrap().text =
+            "failed: Skyward Raid, 0 bytes fetched, in 2 s (the NAS failed)".into();
+        let n = w.prefetched(&[failed], NOW);
+        assert_eq!(
+            (n[0].title.as_str(), n[0].body.as_str()),
+            ("Prefetch of Skyward Raid failed", "Games (G:): the NAS failed.")
+        );
+        w.prefetched(&[prefetching("running", 0, 0, 0)], NOW);
+        assert!(w.prefetched(&[prefetching("cancelled", 0, 0, 0)], NOW).is_empty());
+        // What a Windows notification holds.
+        assert!(n[0].title.encode_utf16().count() <= 63 && n[0].body.encode_utf16().count() <= 255);
     }
 }

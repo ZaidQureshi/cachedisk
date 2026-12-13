@@ -934,3 +934,110 @@ fn cancel_leaves_uninstall() {
     assert!(has(&h, "NAS connected"));
     assert!(!has(&h, "Back to Uninstall"));
 }
+
+/// The Manage screen of the games drive, tall enough to show its Prefetch
+/// card whole.
+fn manage_games(windows: bool) -> Harness<'static, App> {
+    let mut h = harness_sized(Arc::new(Demo::at(NOW, windows)), Theme::Light, 1300.0);
+    h.run();
+    h.query_all_by_label("Manage").next().unwrap().click();
+    h.run();
+    h
+}
+
+fn prefetch_buttons(h: &Harness<'_, App>) -> Vec<bool> {
+    h.query_all_by_role_and_label(Role::Button, "Prefetch").map(|b| !b.accesskit_node().is_disabled()).collect()
+}
+
+#[test]
+fn manage_lists_the_steam_games_of_the_drive() {
+    let mut h = manage_games(true);
+    for text in ["Steam games", r"In G:\SteamLibrary", "Skyward Raid", "Iron Harbor", "Ember Hollow (update pending)"] {
+        assert!(has(&h, text), "{text:?} is missing");
+    }
+    // Set up by hand: its channel is for administrators until this
+    // account may mount and unmount it.
+    assert!(has(&h, "To see how much of each game is on the SSD, and to prefetch from here, let this account mount"));
+    assert_eq!(prefetch_buttons(&h), [false; 5]);
+    assert!(h.get_by_label("Prefetch a folder\u{2026}").accesskit_node().is_disabled());
+    h.get_by_label("Mount and unmount without asking").click();
+    h.run();
+    for text in ["12% on the SSD", "100% on the SSD", "41% on the SSD", "0% on the SSD", "Count again"] {
+        assert!(has(&h, text), "{text:?} is missing");
+    }
+    assert!(!has(&h, "To see how much of each game is on the SSD"));
+    // Iron Harbor is on the SSD already.
+    assert_eq!(prefetch_buttons(&h), [true, false, true, true, true]);
+    snapshot(&mut h, "manage-prefetch");
+}
+
+#[test]
+fn prefetch_a_game_then_cancel_it() {
+    let mut h = manage_games(true);
+    h.get_by_label("Mount and unmount without asking").click();
+    h.run();
+    h.query_all_by_role_and_label(Role::Button, "Prefetch").next().unwrap().click();
+    h.run();
+    assert!(has(&h, "Prefetching Skyward Raid: "), "the job is not shown");
+    assert!(has(&h, ", 280 MiB/s, about "));
+    // Under way: its button waits.
+    assert_eq!(prefetch_buttons(&h), [false, false, true, true, true]);
+    snapshot(&mut h, "manage-prefetching");
+    h.get_by_role_and_label(Role::Button, "Cancel").click();
+    h.run();
+    assert!(has(&h, "Prefetch of Skyward Raid cancelled, "));
+    assert!(h.query_by_role_and_label(Role::Button, "Cancel").is_none());
+    assert_eq!(prefetch_buttons(&h), [true, false, true, true, true]);
+}
+
+#[test]
+fn prefetch_a_folder_of_the_drive() {
+    let mut h = manage_games(true);
+    h.get_by_label("Mount and unmount without asking").click();
+    h.run();
+    h.get_by_label("Prefetch a folder\u{2026}").click();
+    h.run();
+    assert!(h.query_by_label(r"G:\").is_some());
+    assert!(h.get_by_role_and_label(Role::Button, "Up").accesskit_node().is_disabled());
+    for f in [r"Backups\", r"SteamLibrary\", r"Videos\"] {
+        assert!(h.query_by_label(f).is_some(), "{f:?} is missing");
+    }
+    h.get_by_label(r"SteamLibrary\").click();
+    h.run();
+    assert!(h.query_by_label(r"G:\SteamLibrary").is_some());
+    assert!(h.query_by_label(r"steamapps\").is_some());
+    h.get_by_role_and_label(Role::Button, "Up").click();
+    h.run();
+    assert!(h.query_by_label(r"G:\").is_some());
+    h.get_by_label(r"Videos\").click();
+    h.run();
+    assert!(h.query_by_label(r"2026\").is_some());
+    h.get_by_label("Prefetch this folder").click();
+    h.run();
+    assert!(has(&h, "Prefetching Videos: "));
+    // Done with the folder list.
+    assert!(h.query_by_label("Prefetch this folder").is_none());
+    // Cancel closes it too.
+    h.get_by_label("Prefetch a folder\u{2026}").click();
+    h.run();
+    // The folder list's, below the job's.
+    h.query_all_by_role_and_label(Role::Button, "Cancel").last().unwrap().click();
+    h.run();
+    assert!(h.query_by_label("Prefetch this folder").is_none());
+    assert!(has(&h, "Prefetching Videos: "));
+}
+
+#[test]
+fn linux_counts_the_games_and_asks_for_a_password_to_prefetch() {
+    let mut h = manage_games(false);
+    for text in ["In /mnt/games/SteamLibrary", "12% on the SSD", "Prefetch asks for an administrator's password."] {
+        assert!(has(&h, text), "{text:?} is missing");
+    }
+    assert_eq!(prefetch_buttons(&h), [true, false, true, true, true]);
+    h.get_by_label("Prefetch a folder\u{2026}").click();
+    h.run();
+    assert!(h.query_by_label("/mnt/games").is_some());
+    h.get_by_label("SteamLibrary/").click();
+    h.run();
+    assert!(h.query_by_label("/mnt/games/SteamLibrary").is_some());
+}

@@ -21,6 +21,10 @@
 #             the disk, none to read through the file system
 #   prefetch  from an empty cache again, cachedisk prefetch on each file
 #             system's folder: how long it took, how fast, nothing missed
+#   games     a Steam library on the ext4 file system: cachedisk games lists
+#             its game with its size and how much is on the SSD, cachedisk
+#             prefetch --game loads it (its folder and its workshop item),
+#             and then all of it is on the SSD
 #   warm      after a restart, every file read back and hashed, and at
 #             least 99% of what was read came from the SSD cache
 #
@@ -62,6 +66,7 @@ DEV=
 PASSED=0
 FAILED=0
 DATA_BYTES=0
+GAME_BYTES=0
 
 mkdir -p "${MNT[@]}"
 : > "$LOG"
@@ -192,6 +197,15 @@ make_data() {
   DATA_BYTES=$(find "$src" -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')
   rm -f "$OUT"/manifest.part.*
   split -n r/"$VERIFY_THREADS" -d -a 3 "$OUT/manifest.txt" "$OUT/manifest.part."
+  # A Steam game: its folder, and a workshop item.
+  rm -rf "$OUT/game"
+  mkdir -p "$OUT/game/common/Spacewar/data" "$OUT/game/workshop/content/480/1234"
+  for i in 1 2 3; do head -c $((6 << 20)) /dev/urandom > "$OUT/game/common/Spacewar/data/pak-$i.bin"; done
+  head -c 12345 /dev/urandom > "$OUT/game/common/Spacewar/spacewar"
+  head -c $((1 << 20)) /dev/urandom > "$OUT/game/workshop/content/480/1234/item.bin"
+  GAME_BYTES=$(find "$OUT/game/common/Spacewar" -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')
+  printf '"AppState"\n{\n\t"appid"\t\t"480"\n\t"name"\t\t"Spacewar"\n\t"StateFlags"\t\t"4"\n\t"installdir"\t\t"Spacewar"\n\t"LastPlayed"\t\t"1797000000"\n\t"SizeOnDisk"\t\t"%s"\n}\n' \
+    "$GAME_BYTES" > "$OUT/game/appmanifest_480.acf"
 }
 
 # verify DIR: every file of the manifest read back and hashed, by
@@ -235,7 +249,7 @@ cleanup() {
     wait_gone "$SERVE_PID" 30
   fi
   [ -n "$NAS_PID" ] && kill "$NAS_PID" 2> /dev/null
-  rm -rf "$OUT/src" "$OUT/cache.bin" "$OUT"/manifest.part.*
+  rm -rf "$OUT/src" "$OUT/game" "$OUT/cache.bin" "$OUT"/manifest.part.*
 }
 trap cleanup EXIT
 
@@ -326,6 +340,8 @@ fi
 t0=$(now)
 ok=yes
 for m in "${MNT[@]}"; do cp -r "$OUT/src" "$m/data" || ok=no; done
+lib="${MNT[0]}/SteamLibrary/steamapps"
+mkdir -p "$lib" && cp -r "$OUT/game/common" "$OUT/game/workshop" "$OUT/game/appmanifest_480.acf" "$lib/" || ok=no
 sync
 if [ $ok = yes ]; then
   result PASS copy "the test data on both, in $(secs "$t0" "$(now)") s"
@@ -384,6 +400,35 @@ for i in 0 1; do
     result FAIL "prefetch $fs" "$(echo "$out" | tail -n 2 | tr '\n' ' ')"
   fi
 done
+
+# games: the Steam game on ext4, listed, prefetched by name, then on the SSD.
+share_pct() { # share_pct JSON-LINES APPID: "on_ssd on_disk bytes" of its share line
+  local l
+  l=$(echo "$1" | grep '"event":"share"' | grep "\"appid\":$2,")
+  [ -n "$l" ] && echo "$(jnum "$l" on_ssd) $(jnum "$l" on_disk) $(jnum "$l" bytes)"
+}
+games=$("$BIN" games -c "$CONF" --json 2>> "$LOG")
+echo "$games" >> "$LOG"
+game=$(echo "$games" | grep '"event":"game"' | grep '"appid":480,')
+read -r g_ssd g_disk g_bytes <<< "$(share_pct "$games" 480)"
+if [ -n "$game" ] && [ "$(jnum "$game" size)" = "$GAME_BYTES" ] && echo "$game" | grep -q 'workshop' &&
+  [ -n "${g_disk:-}" ] && [ "${g_disk:-0}" -gt 0 ] && [ "${g_bytes:-0}" -gt "$GAME_BYTES" ] && [ "$g_ssd" -lt "$g_disk" ]; then
+  result PASS games "cachedisk games lists Spacewar: $((GAME_BYTES >> 20)) MiB, its workshop item, $((g_ssd * 100 / g_disk))% on the SSD"
+else
+  result FAIL games "$(echo "$games" | tr '\n' ' ' | cut -c1-600)"
+fi
+out=$(timeout -k 5 600 "$BIN" prefetch -c "$CONF" --json --game spacewar 2>> "$LOG")
+done_line=$(echo "$out" | grep '"event":"done"')
+echo "$done_line" >> "$LOG"
+games=$("$BIN" games -c "$CONF" --json 2>> "$LOG")
+echo "$games" >> "$LOG"
+read -r g_ssd g_disk g_bytes <<< "$(share_pct "$games" 480)"
+if echo "$done_line" | grep -q '"state":"done"' && [ "$(jnum "$done_line" missed)" = 0 ] &&
+  [ -n "${g_disk:-}" ] && [ "${g_disk:-0}" -gt 0 ] && [ "$g_ssd" = "$g_disk" ]; then
+  result PASS "game prefetch" "cachedisk prefetch --game spacewar: $(($(jnum "$done_line" fetched) >> 20)) MiB fetched, then 100% on the SSD"
+else
+  result FAIL "game prefetch" "$done_line / share ${g_ssd:-?} of ${g_disk:-?}"
+fi
 
 # warm: after a restart, what serve counts is the read-back alone.
 if stop_serve && serve_start && mount_both; then

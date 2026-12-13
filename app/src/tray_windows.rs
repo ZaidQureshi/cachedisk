@@ -607,7 +607,9 @@ pub struct Options {
 /// What the threads tell the tray.
 enum Event {
     /// A new look at the drives.
-    Looked { drives: Vec<DriveInfo>, view: TrayView, notices: Vec<Notice> },
+    /// `notices` tell of problems; `news` of what the person asked for (a
+    /// prefetch that ended).
+    Looked { drives: Vec<DriveInfo>, view: TrayView, notices: Vec<Notice>, news: Vec<Notice> },
     /// A mount or unmount from the menu has ended.
     Done { name: String, title: String, mount: bool, result: Result<String, String> },
 }
@@ -1179,7 +1181,7 @@ impl Tray {
         let mut changed = false;
         while let Ok(e) = self.events.try_recv() {
             match e {
-                Event::Looked { drives, view, notices } => {
+                Event::Looked { drives, view, notices, news } => {
                     // The window may have changed them.
                     self.settings = Settings { welcomed: true, ..Settings::load() };
                     changed |= view.icon != self.view.icon || view.tooltip != self.view.tooltip;
@@ -1189,6 +1191,9 @@ impl Tray {
                         for n in notices {
                             self.queue(n, false);
                         }
+                    }
+                    for n in news {
+                        self.queue(n, false);
                     }
                 }
                 Event::Done { name, title, mount, result } => {
@@ -1387,11 +1392,11 @@ fn look_at_drives(backend: Arc<dyn Backend>, tell: Sender<Event>, asked: Receive
             listed = Some(Instant::now());
         }
         let now = backend.now();
-        let (view, notices) = match &error {
-            Some(e) => (tray::error_view(e), Vec::new()),
-            None => (tray::tray_view(&drives, now), watch.look(&drives, now)),
+        let (view, notices, news) = match &error {
+            Some(e) => (tray::error_view(e), Vec::new(), Vec::new()),
+            None => (tray::tray_view(&drives, now), watch.look(&drives, now), watch.prefetched(&drives, now)),
         };
-        if tell.send(Event::Looked { drives: drives.clone(), view, notices }).is_err() {
+        if tell.send(Event::Looked { drives: drives.clone(), view, notices, news }).is_err() {
             return;
         }
         window.post(WM_NEWS);

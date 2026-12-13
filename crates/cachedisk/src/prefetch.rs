@@ -27,7 +27,8 @@ use std::time::{Duration, Instant};
 
 const HELP: &str = "\
 Usage: cachedisk prefetch PATH... [options]
-       cachedisk prefetch --status | --cancel JOB|all [-c FILE]
+       cachedisk prefetch --game NAME [options]
+       cachedisk prefetch --status | --cancel JOB|all [-c FILE | --drive NAME]
 
 Loads folders and files of a served drive into its SSD cache, so that they
 are read at SSD speed the first time. The drive's serve or service fetches
@@ -39,6 +40,10 @@ Options:
   -c, --config FILE   The drive's configuration (without it the drive is
                       found from the paths: on Windows, and on Linux for
                       drives set up in /etc/cachedisk)
+  --drive NAME        The installed drive of this name
+  --game NAME         A Steam game on the drive (its name, part of it, or
+                      its Steam app id; see cachedisk games): its folder,
+                      workshop items, shader cache and Proton prefix
   --files-from FILE   Also prefetch the paths listed in FILE, one per line
                       (- reads them from the standard input)
   --label TEXT        What to call the job (default: the first path)
@@ -56,6 +61,8 @@ Options:
 struct Opts {
     paths: Vec<PathBuf>,
     config: Option<PathBuf>,
+    drive: Option<String>,
+    games: Vec<String>,
     label: Option<String>,
     plan: bool,
     background: bool,
@@ -68,6 +75,8 @@ pub fn prefetch(args: &[String]) -> Result<(), String> {
     let mut o = Opts {
         paths: Vec::new(),
         config: None,
+        drive: None,
+        games: Vec::new(),
         label: None,
         plan: false,
         background: false,
@@ -81,6 +90,8 @@ pub fn prefetch(args: &[String]) -> Result<(), String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "-c" | "--config" => o.config = Some(PathBuf::from(value(&mut it, a)?)),
+            "--drive" => o.drive = Some(value(&mut it, a)?.to_string()),
+            "--game" => o.games.push(value(&mut it, a)?.to_string()),
             "--files-from" => {
                 let f = value(&mut it, a)?;
                 o.paths.extend(read_list(f)?);
@@ -115,14 +126,28 @@ pub fn prefetch(args: &[String]) -> Result<(), String> {
         Some(p) => Some(Config::load(p)?),
         None => None,
     };
+    let drive = o.drive.as_deref();
     if status {
-        return show_jobs(cfg.as_ref(), o.json);
+        return show_jobs(cfg.as_ref(), drive, o.json);
     }
     if let Some(which) = cancel {
-        return cancel_jobs(cfg.as_ref(), &which);
+        return cancel_jobs(cfg.as_ref(), drive, &which);
+    }
+    if !o.games.is_empty() {
+        let found = crate::games::find_games(cfg.as_ref(), drive, &o.games)?;
+        for g in &found {
+            o.paths.extend(g.folders.iter().cloned());
+        }
+        if o.label.is_none() {
+            o.label = Some(match found.as_slice() {
+                [one] => one.name.clone(),
+                [first, rest @ ..] => format!("{} and {} more", first.name, rest.len()),
+                [] => String::new(),
+            });
+        }
     }
     if o.paths.is_empty() {
-        return Err(format!("prefetch needs a folder or file\n\n{HELP}"));
+        return Err(format!("prefetch needs a folder, file or game\n\n{HELP}"));
     }
     run(&o, cfg.as_ref())
 }
@@ -138,8 +163,13 @@ fn read_list(f: &str) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Connects to the drive's channel: the configuration's, or (without one)
-/// the drive whose disk has `serial`, or the only drive being served.
-fn connect(cfg: Option<&Config>, serial: Option<&str>) -> Result<(String, Client), String> {
+/// the drive called `drive`, or the drive whose disk has `serial`, or the
+/// only drive being served.
+pub(crate) fn connect(
+    cfg: Option<&Config>,
+    drive: Option<&str>,
+    serial: Option<&str>,
+) -> Result<(String, Client), String> {
     if let Some(cfg) = cfg {
         let name = control::channel_name(cfg);
         let c = control::connect(&name)?;
@@ -156,6 +186,29 @@ fn connect(cfg: Option<&Config>, serial: Option<&str>) -> Result<(String, Client
             "no drive is being served (or this cachedisk is older than the one serving it)".into()
         } else {
             "no drive's control channel was found: name the drive with -c FILE".into()
+        });
+    }
+    if let Some(want) = drive {
+        let mut last_err = None;
+        for ch in &channels {
+            match control::connect(ch) {
+                Ok(c) if field(&c.hello, "name").map(decode).as_deref() == Some(want) => {
+                    if let (Some(s), Some(got)) = (serial, field(&c.hello, "serial").map(decode)) {
+                        if s != got {
+                            return Err(format!(
+                                "the paths are not on the drive {want} (its disk is {got}, theirs {s})"
+                            ));
+                        }
+                    }
+                    return Ok((ch.clone(), c));
+                }
+                Ok(_) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        return Err(match last_err {
+            Some(e) => format!("the drive {want}'s control channel cannot be reached: {e}"),
+            None => format!("no drive called {want} is being served"),
         });
     }
     let mut seen = Vec::new();
@@ -185,15 +238,16 @@ fn connect(cfg: Option<&Config>, serial: Option<&str>) -> Result<(String, Client
 }
 
 /// Every channel to look at for --status and --cancel.
-fn all_channels(cfg: Option<&Config>) -> Vec<String> {
-    match cfg {
-        Some(cfg) => vec![control::channel_name(cfg)],
-        None => control::list_channels(),
-    }
+fn all_channels(cfg: Option<&Config>, drive: Option<&str>) -> Result<Vec<String>, String> {
+    Ok(match (cfg, drive) {
+        (Some(cfg), _) => vec![control::channel_name(cfg)],
+        (None, Some(name)) => vec![connect(None, Some(name), None)?.0],
+        (None, None) => control::list_channels(),
+    })
 }
 
-fn show_jobs(cfg: Option<&Config>, json: bool) -> Result<(), String> {
-    let channels = all_channels(cfg);
+fn show_jobs(cfg: Option<&Config>, drive: Option<&str>, json: bool) -> Result<(), String> {
+    let channels = all_channels(cfg, drive)?;
     if channels.is_empty() && !json {
         println!("no drive is being served");
     }
@@ -248,7 +302,7 @@ fn done_of(l: &str) -> u64 {
     num(l, "fetched").unwrap_or(0) + num(l, "skipped").unwrap_or(0) + num(l, "missed").unwrap_or(0)
 }
 
-fn cancel_jobs(cfg: Option<&Config>, which: &str) -> Result<(), String> {
+fn cancel_jobs(cfg: Option<&Config>, drive: Option<&str>, which: &str) -> Result<(), String> {
     let req = if which == "all" {
         "cancel all".to_string()
     } else {
@@ -256,7 +310,7 @@ fn cancel_jobs(cfg: Option<&Config>, which: &str) -> Result<(), String> {
         format!("cancel job={id}")
     };
     let mut n = 0;
-    for ch in all_channels(cfg) {
+    for ch in all_channels(cfg, drive)? {
         let mut c = control::connect(&ch)?;
         n += num(&c.ask(&req)?, "cancelled").unwrap_or(0);
     }
@@ -266,19 +320,19 @@ fn cancel_jobs(cfg: Option<&Config>, which: &str) -> Result<(), String> {
 
 /// What the walk found.
 #[derive(Default)]
-struct Walk {
+pub(crate) struct Walk {
     /// Disk ranges of the files' and folders' data.
-    ranges: Vec<(u64, u64)>,
+    pub ranges: Vec<(u64, u64)>,
     /// Files to read through the file system, with their sizes.
-    read: Vec<(PathBuf, u64)>,
-    files: u64,
-    folders: u64,
+    pub read: Vec<(PathBuf, u64)>,
+    pub files: u64,
+    pub folders: u64,
     /// The files' sizes.
-    bytes: u64,
+    pub bytes: u64,
     links: u64,
     /// Folders on other file systems, not entered.
     mounts: u64,
-    errors: u64,
+    pub errors: u64,
     first_error: Option<String>,
     /// Files with more than one name, by (device, inode): counted once.
     #[cfg(unix)]
@@ -325,7 +379,7 @@ impl Walk {
 
 /// Walks the paths without following links or entering other file
 /// systems, mapping what it finds.
-fn walk(vol: &Volume, roots: &[PathBuf], tick: &mut dyn FnMut(&Walk)) -> Walk {
+pub(crate) fn walk(vol: &Volume, roots: &[PathBuf], tick: &mut dyn FnMut(&Walk)) -> Walk {
     let mut w = Walk::default();
     let mut last = Instant::now();
     let mut stack: Vec<PathBuf> = Vec::new();
@@ -396,7 +450,7 @@ fn walk(vol: &Volume, roots: &[PathBuf], tick: &mut dyn FnMut(&Walk)) -> Walk {
 /// Widens ranges to whole units, sorts and merges them; if there are too
 /// many for one request, also joins those less than `gap` apart, with a
 /// growing gap.
-fn prepare(mut ranges: Vec<(u64, u64)>, unit: u64, size: u64) -> Vec<(u64, u64)> {
+pub(crate) fn prepare(mut ranges: Vec<(u64, u64)>, unit: u64, size: u64) -> Vec<(u64, u64)> {
     let unit = unit.max(4096);
     for r in ranges.iter_mut() {
         let s = r.0 / unit * unit;
@@ -422,7 +476,7 @@ fn prepare(mut ranges: Vec<(u64, u64)>, unit: u64, size: u64) -> Vec<(u64, u64)>
 }
 
 /// A string as a JSON string.
-fn json_str(s: &str) -> String {
+pub(crate) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -640,14 +694,15 @@ fn run(o: &Opts, cfg: Option<&Config>) -> Result<(), String> {
         Disk::Unknown => None,
     };
     // On Linux a drive is found from the path whenever the path is on one:
-    // without -c, an unknown disk is not taken to be the only drive served.
-    if serial.is_none() && cfg.is_none() && cfg!(target_os = "linux") {
+    // without -c or --drive, an unknown disk is not taken to be the only
+    // drive served.
+    if serial.is_none() && cfg.is_none() && o.drive.is_none() && cfg!(target_os = "linux") {
         return Err(format!(
             "{}: name the drive with -c FILE to prefetch these files anyway",
             vol.unmappable.as_deref().unwrap_or("cannot tell which drive the paths are on")
         ));
     }
-    let (_, mut c) = connect(cfg, serial)?;
+    let (_, mut c) = connect(cfg, o.drive.as_deref(), serial)?;
     let drive = field(&c.hello, "name").map(decode).unwrap_or_default();
     let unit = num(&c.hello, "unit").unwrap_or(64 << 10);
     let size = num(&c.hello, "size").unwrap_or(u64::MAX);

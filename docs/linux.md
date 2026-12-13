@@ -199,6 +199,11 @@ What the service does:
   through the file system instead. Add `-c FILE` for a drive whose
   configuration is not in /etc/cachedisk. `--status` shows the jobs, and
   Ctrl+C or `--cancel` stops one.
+- `sudo cachedisk games` lists the Steam games on the drives being served,
+  with their size and how much of each is on the SSD, and `sudo cachedisk
+  prefetch --game NAME` (a name or an app id) loads one with its workshop
+  items, shader cache and Proton prefix. Libraries are found up to three
+  folders deep on the drive; `--library DIR` names another.
 
 ## Speed
 

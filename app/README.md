@@ -9,8 +9,12 @@ review before anything changes).
 **Work in progress.** On Windows the app lists drives, mounts and unmounts
 them, shows a drive's settings, sets a drive up (Add a drive), and gives a
 drive a cache of another size or on another disk, grows it once its
-volume is bigger on the NAS, or removes it (Manage). On Linux and macOS it
-lists, mounts and unmounts; setting drives up, resizing caches, growing
+volume is bigger on the NAS, or removes it (Manage). Manage also lists the
+Steam games on a drive with how much of each is on the SSD, and
+prefetches a game or a folder of the drive into the cache, with its
+progress (the icon by the clock shows it too, and says when it is done).
+On Linux and macOS it lists, mounts, unmounts and prefetches (asking for
+an administrator's password); setting drives up, resizing caches, growing
 and removing drives there come later ([docs/linux.md](../docs/linux.md) and
 [docs/macos.md](../docs/macos.md) have the commands). Try every screen
 with `--demo`, which shows made-up drives and changes nothing.
