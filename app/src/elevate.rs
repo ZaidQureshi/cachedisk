@@ -1,4 +1,4 @@
-//! Runs nasdisk once with administrator rights, which the system asks the
+//! Runs cachedisk once with administrator rights, which the system asks the
 //! person for: UAC on Windows, polkit (pkexec) on Linux, the password
 //! dialog on macOS. The app itself never has them.
 
@@ -11,8 +11,8 @@ pub fn run(program: &Path, args: &[&str]) -> Result<(), String> {
     imp::run(&program, args)
 }
 
-/// Runs `program command --pipe NAME` as an administrator, as `nasdisk
-/// setup` and `nasdisk remove` take a request: sends it the request, passes
+/// Runs `program command --pipe NAME` as an administrator, as `cachedisk
+/// setup` and `cachedisk remove` take a request: sends it the request, passes
 /// each step it starts on to `progress`, and returns what its `done:` line
 /// says, or its `error:` line as the error.
 pub fn run_with_request(
@@ -72,13 +72,13 @@ impl Outcome {
         match self.result {
             Some(r) => r,
             None if self.details.iter().any(|d| d.contains("unknown command")) => {
-                Err("the nasdisk program on this computer is older than the app: install the new one".into())
+                Err("the cachedisk program on this computer is older than the app: install the new one".into())
             }
             None => {
                 let said = self.details.join(" ");
-                let said = said.trim_start_matches("nasdisk: ");
+                let said = said.trim_start_matches("cachedisk: ");
                 Err(format!(
-                    "nasdisk stopped (exit code {code}) without saying how it went{}",
+                    "cachedisk stopped (exit code {code}) without saying how it went{}",
                     if said.is_empty() { String::new() } else { format!(": {said}") }
                 ))
             }
@@ -99,7 +99,7 @@ fn absolute(program: &Path) -> Result<PathBuf, String> {
     std::env::split_paths(&path)
         .map(|dir| dir.join(program))
         .find(|p| p.is_file())
-        .ok_or_else(|| format!("cannot find {}: install nasdisk, or put it beside the app", program.display()))
+        .ok_or_else(|| format!("cannot find {}: install cachedisk, or put it beside the app", program.display()))
 }
 
 /// Setting drives up and removing them from the app: Windows first.
@@ -209,9 +209,9 @@ mod imp {
     const WAIT_OBJECT_0: u32 = 0;
     const SDDL_REVISION_1: u32 = 1;
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
-    /// How long nasdisk may take to connect once it runs.
+    /// How long cachedisk may take to connect once it runs.
     const CONNECT_MS: u32 = 120_000;
-    /// Only SYSTEM and administrators (nasdisk with the rights the person
+    /// Only SYSTEM and administrators (cachedisk with the rights the person
     /// gave it) may open the pipe: not the person's other programs, which
     /// run without them.
     const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
@@ -329,11 +329,11 @@ mod imp {
         let process = launch(program, &args.iter().map(|a| quote_windows(a)).collect::<Vec<_>>().join(" "))?;
         match exit_code(&process) {
             0 => Ok(()),
-            code => Err(format!("nasdisk {} failed (exit code {code})", args.first().copied().unwrap_or(""))),
+            code => Err(format!("cachedisk {} failed (exit code {code})", args.first().copied().unwrap_or(""))),
         }
     }
 
-    /// `nasdisk-` and 32 random hexadecimal digits.
+    /// `cachedisk-` and 32 random hexadecimal digits.
     fn pipe_name() -> Result<String, String> {
         let mut b = [0u8; 16];
         // SAFETY: the buffer's length is passed; no algorithm handle with
@@ -343,7 +343,7 @@ mod imp {
         if status != 0 {
             return Err(format!("cannot get random bytes (status {status:#x})"));
         }
-        Ok(format!("nasdisk-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()))
+        Ok(format!("cachedisk-{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()))
     }
 
     /// The pipe: one instance, local clients only, overlapped.
@@ -382,7 +382,7 @@ mod imp {
         // SAFETY: the descriptor ConvertStringSecurityDescriptor... made.
         unsafe { LocalFree(descriptor) };
         if h.is_null() || h as isize == -1 {
-            return Err(format!("cannot make a pipe for nasdisk: {e}"));
+            return Err(format!("cannot make a pipe for cachedisk: {e}"));
         }
         Ok(Owned(h))
     }
@@ -402,7 +402,7 @@ mod imp {
         Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: ev.0 }
     }
 
-    /// Waits for nasdisk to connect, or to end first.
+    /// Waits for cachedisk to connect, or to end first.
     fn connect(pipe: &Owned, process: &Owned, ev: &Owned) -> Result<(), String> {
         let mut ov = overlapped(ev);
         // SAFETY: an overlapped pipe handle; `ov` lives until the operation
@@ -413,7 +413,7 @@ mod imp {
         match io::Error::last_os_error().raw_os_error() {
             Some(ERROR_PIPE_CONNECTED) => return Ok(()),
             Some(ERROR_IO_PENDING) => {}
-            _ => return Err(format!("cannot wait for nasdisk: {}", io::Error::last_os_error())),
+            _ => return Err(format!("cannot wait for cachedisk: {}", io::Error::last_os_error())),
         }
         let handles = [ev.0, process.0];
         // SAFETY: two valid handles.
@@ -424,7 +424,7 @@ mod imp {
             if unsafe { GetOverlappedResult(pipe.0, &mut ov, &mut n, 0) } != 0 {
                 return Ok(());
             }
-            return Err(format!("nasdisk could not connect: {}", io::Error::last_os_error()));
+            return Err(format!("cachedisk could not connect: {}", io::Error::last_os_error()));
         }
         // SAFETY: cancels the connect and waits until Windows is done with
         // `ov`.
@@ -433,13 +433,13 @@ mod imp {
             GetOverlappedResult(pipe.0, &mut ov, &mut n, 1);
         }
         if r == WAIT_OBJECT_0 + 1 {
-            Err(format!("nasdisk stopped before it read the request (exit code {})", exit_code(process)))
+            Err(format!("cachedisk stopped before it read the request (exit code {})", exit_code(process)))
         } else {
-            Err("nasdisk did not connect within 2 minutes".into())
+            Err("cachedisk did not connect within 2 minutes".into())
         }
     }
 
-    /// Reads what arrived; 0 once nasdisk has closed its end.
+    /// Reads what arrived; 0 once cachedisk has closed its end.
     fn read(pipe: &Owned, ev: &Owned, buf: &mut [u8]) -> Result<usize, String> {
         let mut ov = overlapped(ev);
         let mut n = 0u32;
@@ -454,7 +454,7 @@ mod imp {
         if e.raw_os_error() == Some(ERROR_BROKEN_PIPE) {
             return Ok(0);
         }
-        Err(format!("cannot read from nasdisk: {e}"))
+        Err(format!("cannot read from cachedisk: {e}"))
     }
 
     fn write_all(pipe: &Owned, ev: &Owned, mut data: &[u8]) -> Result<(), String> {
@@ -466,7 +466,7 @@ mod imp {
                 || io::Error::last_os_error().raw_os_error() == Some(ERROR_IO_PENDING);
             // SAFETY: waits for the operation started above.
             if !ok || unsafe { GetOverlappedResult(pipe.0, &mut ov, &mut n, 1) } == 0 {
-                return Err(format!("cannot send nasdisk the request: {}", io::Error::last_os_error()));
+                return Err(format!("cannot send cachedisk the request: {}", io::Error::last_os_error()));
             }
             data = &data[n as usize..];
         }
@@ -484,7 +484,7 @@ mod imp {
         let ev = event()?;
         let process = launch(program, &format!("{command} --pipe {name}"))?;
         connect(&pipe, &process, &ev)?;
-        // Only the nasdisk just started may be at the other end.
+        // Only the cachedisk just started may be at the other end.
         let mut client = 0u32;
         // SAFETY: a connected pipe and a process handle.
         let ok = unsafe { GetNamedPipeClientProcessId(pipe.0, &mut client) } != 0;
@@ -529,7 +529,7 @@ mod imp {
             Some(126) => Err("the system did not give permission (the prompt was cancelled)".into()),
             _ => {
                 let err = String::from_utf8_lossy(&out.stderr);
-                Err(err.trim().trim_start_matches("nasdisk: ").to_string())
+                Err(err.trim().trim_start_matches("cachedisk: ").to_string())
             }
         }
     }
@@ -563,7 +563,7 @@ mod imp {
         if err.contains("(-128)") {
             return Err("macOS did not get permission (the prompt was cancelled)".into());
         }
-        Err(err.trim().trim_start_matches("nasdisk: ").to_string())
+        Err(err.trim().trim_start_matches("cachedisk: ").to_string())
     }
 }
 
@@ -576,7 +576,7 @@ mod imp {
     }
 
     pub fn run(_program: &Path, _args: &[&str]) -> Result<(), String> {
-        Err("nasdisk runs on Windows, Linux and macOS only".into())
+        Err("cachedisk runs on Windows, Linux and macOS only".into())
     }
 }
 
@@ -587,7 +587,7 @@ mod tests {
     #[test]
     fn windows_quoting() {
         assert_eq!(quote_windows("stop"), "stop");
-        assert_eq!(quote_windows(r"C:\ProgramData\nasdisk\games.conf"), r"C:\ProgramData\nasdisk\games.conf");
+        assert_eq!(quote_windows(r"C:\ProgramData\cachedisk\games.conf"), r"C:\ProgramData\cachedisk\games.conf");
         assert_eq!(quote_windows(r"C:\My Drives\a.conf"), r#""C:\My Drives\a.conf""#);
         assert_eq!(quote_windows(r"C:\dir with space\"), r#""C:\dir with space\\""#);
         assert_eq!(quote_windows(r#"say "hi""#), r#""say \"hi\"""#);
@@ -601,7 +601,7 @@ mod tests {
         let mut o = Outcome::default();
         // Lines arrive in pieces, with Windows line ends and progress
         // that rewrites its line.
-        o.take(b"step: Checking the request\r\nWrote C:\\ProgramData\\nasdisk\\m.conf.\r\nstep: Creat", &say);
+        o.take(b"step: Checking the request\r\nWrote C:\\ProgramData\\cachedisk\\m.conf.\r\nstep: Creat", &say);
         o.take(b"ing the cache\r\nzero-filling: 5%\rzero-filling: 10%\r\n", &say);
         o.take(b"done: the drive m is set up", &say);
         assert_eq!(o.finish(0, &say).unwrap(), "the drive m is set up");
@@ -609,22 +609,22 @@ mod tests {
 
         let mut o = Outcome::default();
         o.take(
-            b"step: Finding the drive\nerror: there is no drive called x\nnasdisk: there is no drive called x\n",
+            b"step: Finding the drive\nerror: there is no drive called x\ncachedisk: there is no drive called x\n",
             &say,
         );
         assert_eq!(o.finish(1, &say).unwrap_err(), "there is no drive called x");
 
         let mut o = Outcome::default();
-        o.take(b"nasdisk: unknown command \"setup\"\n\nUsage: nasdisk <command> [options]\n", &say);
+        o.take(b"cachedisk: unknown command \"setup\"\n\nUsage: cachedisk <command> [options]\n", &say);
         assert!(o.finish(1, &say).unwrap_err().contains("older than the app"));
 
         let o = Outcome::default();
-        assert_eq!(o.finish(3, &say).unwrap_err(), "nasdisk stopped (exit code 3) without saying how it went");
+        assert_eq!(o.finish(3, &say).unwrap_err(), "cachedisk stopped (exit code 3) without saying how it went");
     }
 
     #[test]
     fn applescript_quoting() {
-        assert_eq!(quote_applescript_shell("/usr/local/bin/nasdisk"), "'/usr/local/bin/nasdisk'");
+        assert_eq!(quote_applescript_shell("/usr/local/bin/cachedisk"), "'/usr/local/bin/cachedisk'");
         assert_eq!(quote_applescript_shell("it's"), r"'it'\\''s'");
         assert_eq!(quote_applescript_shell(r#"a "b""#), r#"'a \"b\"'"#);
     }
@@ -633,6 +633,6 @@ mod tests {
     fn programs_are_found_by_their_full_path() {
         let sh = if cfg!(windows) { "cmd.exe" } else { "sh" };
         assert!(absolute(Path::new(sh)).unwrap().is_absolute());
-        assert!(absolute(Path::new("no-such-program-nasdisk")).is_err());
+        assert!(absolute(Path::new("no-such-program-cachedisk")).is_err());
     }
 }

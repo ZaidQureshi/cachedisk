@@ -11,7 +11,7 @@ leaves a usable disk.
    CACHE was issued, or a write with FUA, survives any crash once that
    command completes. Writes after the last completed flush may survive in
    any combination, as on a disk with a volatile write cache.
-2. **A crash of nasdisk alone loses no completed write.** If the nasdisk
+2. **A crash of \$disk alone loses no completed write.** If the \$disk
    process dies (killed, or a bug) while Windows keeps running, Windows
    still counts on every write it saw complete, flushed or not. Those
    writes are on the cache device already (only a power cut loses its
@@ -49,7 +49,7 @@ leaves a usable disk.
 
 ## Log format
 
-Record header (4096 bytes, little-endian): magic `nasdisk log`, version,
+Record header (4096 bytes, little-endian): magic `cachedisk log`, version,
 entry count, sequence number, LSN, epoch, boot number, log ID, data length,
 CRC-32C of the data area, flags, then up to 250 entries of 16 bytes: byte
 offset on the virtual disk (bit 0 set for a TRIM), length in 512-byte
@@ -239,9 +239,9 @@ block with data in the log is valid in the read cache, and every valid
 block equals the NAS; at the end
 everything reaches the NAS and the volume's dirty flag is cleared.
 
-`cargo test --release` runs 24 seeds; `NASDISK_SIM_SEEDS=600 cargo test
+`cargo test --release` runs 24 seeds; `CACHEDISK_SIM_SEEDS=600 cargo test
 --release sim::crash_simulator_long -- --ignored` runs more, and
-`NASDISK_SIM_SEED=N NASDISK_SIM_TRACE=sector` traces one seed. Threaded
+`CACHEDISK_SIM_SEED=N CACHEDISK_SIM_TRACE=sector` traces one seed. Threaded
 tests (`tests/writeback.rs`) run writeback in the background against
 concurrent I/O, a full log, NAS and cache device errors, power loss of
 the cache device's write cache, a process killed with writes in flight

@@ -28,9 +28,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 
 # The name people type. The display name is "$disk" (said "cache disk").
-COMMAND = "nasdisk"
+COMMAND = "cachedisk"
 # The repository, as owner/name. GitHub Actions sets GITHUB_REPOSITORY.
-REPO = os.environ.get("GITHUB_REPOSITORY", "ZaidQureshi/nasdisk")
+REPO = os.environ.get("GITHUB_REPOSITORY", "ZaidQureshi/cachedisk")
 
 # The docs pages: (group, [(slug, source, section, menu title)]). `section`
 # takes one "## " section of the source as the whole page.
@@ -99,6 +99,13 @@ def slugify(text, seen):
     n = seen.get(s, 0)
     seen[s] = n + 1
     return s if n == 0 else f"{s}-{n}"
+
+
+def plain(inline):
+    """An inline token's text as it reads: "\\$disk" reads as "$disk"."""
+    kids = inline.children or []
+    return "".join(" " if k.type in ("softbreak", "hardbreak") else k.content for k in kids
+                   if k.type in ("text", "code_inline", "softbreak", "hardbreak")) or inline.content
 
 
 def take_section(markdown, heading):
@@ -180,7 +187,7 @@ class Site:
         seen, title = {}, None
         for i, tok in enumerate(tokens):
             if tok.type == "heading_open":
-                text = tokens[i + 1].content
+                text = plain(tokens[i + 1])
                 tok.attrSet("id", slugify(text, seen))
                 if tok.tag == "h1" and title is None:
                     title = text

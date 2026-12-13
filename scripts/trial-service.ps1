@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    Service trial: the Windows service. nasdisk installed as the
-    service nasdisk-<Name> on this PC, with the TrueNAS test LUN as the NAS
+    Service trial: the Windows service. cachedisk installed as the
+    service cachedisk-<Name> on this PC, with the TrueNAS test LUN as the NAS
     volume: it logs the drive in itself, survives being killed during a
     copy, refuses to stop while a program holds the drive and names it,
     detaches, and (with -Reboot) dismounts the drive at shutdown and serves
@@ -13,13 +13,13 @@
 
     0. Logs in to the TrueNAS test LUN if needed and checks it. Logs out a
        session to the loopback target left by an earlier run, and removes a
-       nasdisk-<Name> service left by one.
+       cachedisk-<Name> service left by one.
     1. Writes the configuration (a write log of -LogSize, and the NAS login
        settings, so that the service can log in to the NAS itself at boot),
-       makes the loopback CHAP secret, FORMATS THE TEST LUN FOR NASDISK
+       makes the loopback CHAP secret, FORMATS THE TEST LUN FOR CACHEDISK
        (everything on it is lost), replaces the cache file with a new one,
-       INSTALLS THE SERVICE (nasdisk.exe is copied to
-       %ProgramFiles%\nasdisk; the service starts at boot) and starts it.
+       INSTALLS THE SERVICE (cachedisk.exe is copied to
+       %ProgramFiles%\cachedisk; the service starts at boot) and starts it.
        The service logs the initiator in to the drive; the script makes an
        NTFS volume on it.
     A. Kills the service during a copy (by default the largest Steam game
@@ -27,12 +27,12 @@
        must restart it within seconds, the initiator must reconnect without
        losing the disk, and the copy must finish.
     B. Holds a file open on the drive. Windows' own stop (sc stop) must be
-       refused (the service does not take it), and `nasdisk stop` must be
+       refused (the service does not take it), and `cachedisk stop` must be
        refused, naming the program, with the service still serving. Once
-       the file is closed, `nasdisk stop` must stop it, logging the drive
+       the file is closed, `cachedisk stop` must stop it, logging the drive
        out.
     C. Starts the service again: the cache must be warm and the copy must
-       read back. Shows a test alert: a message box "nasdisk test alert"
+       read back. Shows a test alert: a message box "cachedisk test alert"
        appears on this screen (click OK).
     D. Writes a file, then detaches: the service must write everything back,
        release the volume and stop. The cache is then emptied
@@ -46,7 +46,7 @@
        dismounted the drive at shutdown, started at boot (logging in to the
        NAS itself if Windows had not), serves the drive warm with a clean
        volume, and that every file reads back; then it removes the task.
-    2. Stops the service and removes it (and %ProgramFiles%\nasdisk, if
+    2. Stops the service and removes it (and %ProgramFiles%\cachedisk, if
        this trial made it). With -Reboot, the run after the restart does
        this.
 
@@ -57,7 +57,7 @@
     and status file, and events.txt in -OutDir.
 
     Task Manager must be closed: it holds every disk open, and Windows then
-    refuses to log out of the nasdisk drive. The script waits for it.
+    refuses to log out of the cachedisk drive. The script waits for it.
 
 .EXAMPLE
     .\trial-service.ps1
@@ -67,9 +67,9 @@
 [CmdletBinding()]
 param(
     # Default: the release build of the worktree this script is in.
-    [string]$Nasdisk,
+    [string]$Cachedisk,
     [string]$OutDir = "$PSScriptRoot\..\target\trials\service-$(Get-Date -Format 'yyyyMMdd-HHmmss')",
-    [string]$ConfigDir = "$env:ProgramData\nasdisk",
+    [string]$ConfigDir = "$env:ProgramData\cachedisk",
     [string]$Name = 'trial',
     [string]$CacheSize = '32G',
     [string]$LogSize = '4G',
@@ -80,7 +80,7 @@ param(
     [int]$NasPort = 3260,
     [string]$NasTarget = (& "$PSScriptRoot\trial-defaults.ps1" NasTarget),
     [string]$NasUser = (& "$PSScriptRoot\trial-defaults.ps1" NasUser),
-    [string]$NasChapFile = "$env:USERPROFILE\.nasdisk\nas-chap.txt",
+    [string]$NasChapFile = "$env:USERPROFILE\.cachedisk\nas-chap.txt",
     [string]$NasSerial = (& "$PSScriptRoot\trial-defaults.ps1" NasSerial),
     [long]$NasSizeBytes = 100GB,
 
@@ -99,26 +99,26 @@ $ErrorActionPreference = 'Stop'
 # Here rather than in param(): the first launch with powershell.exe -File
 # ended at once, before writing anything, and a $PSScriptRoot default in
 # param() is the one step before that which the other trial scripts lack.
-if (-not $Nasdisk) { $Nasdisk = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\target\release\nasdisk.exe')) }
+if (-not $Cachedisk) { $Cachedisk = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\target\release\cachedisk.exe')) }
 
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this script elevated (as administrator).'
 }
-$TaskName = 'nasdisk-trial-after-reboot'
+$TaskName = 'cachedisk-trial-after-reboot'
 $StateFile = Join-Path $OutDir 'reboot-state.xml'
 if ($AfterReboot) {
     if (-not (Test-Path -LiteralPath $StateFile)) { throw "No ${StateFile}: pass the -OutDir of the run before the restart" }
     $state = Import-Clixml -LiteralPath $StateFile
     # The settings of the run before the restart.
-    $Nasdisk = $state.Nasdisk
+    $Cachedisk = $state.Cachedisk
     $ConfigDir = $state.ConfigDir
     $Name = $state.Name
     $NasTarget = $state.NasTarget
     $NasSerial = $state.NasSerial
     $NasSizeBytes = $state.NasSizeBytes
 }
-if (-not (Test-Path -LiteralPath $Nasdisk)) { throw "Not found: $Nasdisk" }
+if (-not (Test-Path -LiteralPath $Cachedisk)) { throw "Not found: $Cachedisk" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $results = New-Object System.Collections.Generic.List[object]
 $notes = New-Object System.Collections.Generic.List[string]
@@ -129,10 +129,10 @@ $CachePath = Join-Path $ConfigDir "$Name-cache.bin"
 $LoopChapFile = Join-Path $ConfigDir "$Name-chap.txt"
 $StatusPath = Join-Path $ConfigDir "$Name.status"
 $ServiceLog = Join-Path $ConfigDir "$Name.log"
-$ServiceName = "nasdisk-$Name"
-$InstallDir = Join-Path $env:ProgramFiles 'nasdisk'
-$LoopIqn = "iqn.2026-12.local.nasdisk:$Name"
-$LoopUser = 'nasdisk'
+$ServiceName = "cachedisk-$Name"
+$InstallDir = Join-Path $env:ProgramFiles 'cachedisk'
+$LoopIqn = "iqn.2026-12.local.cachedisk:$Name"
+$LoopUser = 'cachedisk'
 $LoopPortal = '127.0.0.1'
 $LoopPort = 3260
 $VirtualBytes = $NasSizeBytes - 1MB
@@ -250,7 +250,7 @@ function Get-LineTime([string]$Line) {
 
 # The drive's serial number, from the service's newest "serving" line.
 function Get-DriveSerial {
-    $m = [regex]::Matches((Read-SharedText $ServiceLog), 'serving \S+ \(serial (NASDISK[0-9A-F]+)\)')
+    $m = [regex]::Matches((Read-SharedText $ServiceLog), 'serving \S+ \(serial ((?:CACHEDISK|NASDISK)[0-9A-F]+)\)')
     if ($m.Count -eq 0) { throw 'The service log does not say the drive serial number' }
     return $m[$m.Count - 1].Groups[1].Value
 }
@@ -259,7 +259,8 @@ function Get-DriveSerial {
 function Get-DriveDisk {
     $s = @(Get-ConnectedSession $LoopIqn)
     if ($s.Count -eq 0) { throw "The initiator has no session to $LoopIqn" }
-    $disk = Get-CheckedDisk -Session $s[0] -SizeBytes $VirtualBytes -Serial (Get-DriveSerial) -Vendor 'NASDISK'
+    $serial = Get-DriveSerial
+    $disk = Get-CheckedDisk -Session $s[0] -SizeBytes $VirtualBytes -Serial $serial -Vendor (Get-DriveVendor $serial)
     for ($i = 0; $i -lt 40 -and ($disk.IsOffline -or $disk.IsReadOnly); $i++) {
         Start-Sleep -Milliseconds 250
         $disk = Get-Disk -Number $disk.Number
@@ -270,14 +271,14 @@ function Get-DriveDisk {
     return $disk
 }
 
-# nasdisk stop (or detach) until it is not refused, for up to a minute:
+# cachedisk stop (or detach) until it is not refused, for up to a minute:
 # something like Windows Defender can hold a file on the drive for a
 # moment. Returns the last result and how many tries it took.
 function Invoke-Release([string]$Command) {
     $r = $null
     for ($try = 1; $try -le 7; $try++) {
         Wait-TaskManagerClosed
-        $r = Invoke-Nasdisk @($Command, '-c', $ConfPath) -AllowFailure
+        $r = Invoke-Cachedisk @($Command, '-c', $ConfPath) -AllowFailure
         $out = $r.Output -join ' '
         if ($r.ExitCode -eq 0 -or $out -notmatch 'refused to') { break }
         Add-Note "$Command refused (try $try): $out"
@@ -286,28 +287,28 @@ function Invoke-Release([string]$Command) {
     return [pscustomobject]@{ Result = $r; Tries = $try }
 }
 
-# nasdisk events (Application log) with id $Id since $Since. Like every
+# cachedisk events (Application log) with id $Id since $Since. Like every
 # function here, its array reaches the caller unrolled: one event comes as
 # the event itself, which has no Count under Set-StrictMode, so callers wrap
 # the call in @().
-function Get-NasdiskEvents([datetime]$Since, [int]$Id) {
-    return @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'nasdisk'; Id = $Id; StartTime = $Since } `
+function Get-CachediskEvents([datetime]$Since, [int]$Id) {
+    return @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'cachedisk'; Id = $Id; StartTime = $Since } `
             -ErrorAction SilentlyContinue)
 }
 
 # Service Control Manager events about this service since $Since.
 function Get-ScmEvents([datetime]$Since, [int]$Id) {
     return @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; Id = $Id; StartTime = $Since } `
-            -ErrorAction SilentlyContinue | Where-Object { ([string]$_.Message) -match "nasdisk $Name\b" })
+            -ErrorAction SilentlyContinue | Where-Object { ([string]$_.Message) -match "cachedisk $Name\b" })
 }
 
-# The nasdisk and Service Control Manager events since $Since, into the
+# The cachedisk and Service Control Manager events since $Since, into the
 # notes and service-events.txt.
 function Write-ServiceEvents([datetime]$Since, [string]$File) {
     $ev = @()
-    $ev += @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'nasdisk'; StartTime = $Since } -ErrorAction SilentlyContinue)
+    $ev += @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'cachedisk'; StartTime = $Since } -ErrorAction SilentlyContinue)
     $ev += @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = $Since } `
-            -ErrorAction SilentlyContinue | Where-Object { ([string]$_.Message) -match "nasdisk $Name\b" })
+            -ErrorAction SilentlyContinue | Where-Object { ([string]$_.Message) -match "cachedisk $Name\b" })
     $lines = foreach ($e in @($ev | Sort-Object TimeCreated)) {
         '{0:HH:mm:ss.fff}  {1} {2} ({3}): {4}' -f $e.TimeCreated, $e.ProviderName, $e.Id, $e.LevelDisplayName,
             (([string]$e.Message -split "`r?`n")[0])
@@ -373,7 +374,7 @@ function Remove-TrialService([switch]$CheckReleased) {
     $u = $null
     for ($try = 1; $try -le 7; $try++) {
         Wait-TaskManagerClosed
-        $u = Invoke-Nasdisk @('service', 'uninstall', '-c', $ConfPath) -AllowFailure
+        $u = Invoke-Cachedisk @('service', 'uninstall', '-c', $ConfPath) -AllowFailure
         if ($u.ExitCode -eq 0 -or ($u.Output -join ' ') -notmatch 'refused to') { break }
         Start-Sleep -Seconds 10
     }
@@ -408,7 +409,7 @@ function Write-Summary([string]$File) {
 
 if ($AfterReboot) {
     try {
-        Write-Log "nasdisk service trial, after the restart; results in $OutDir"
+        Write-Log "cachedisk service trial, after the restart; results in $OutDir"
         try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false; Write-Log "Removed the task $TaskName" } catch { Add-Note "Removing the task $TaskName`: $($_.Exception.Message)" }
         $script:MadeInstallDir = $state.MadeInstallDir
         $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
@@ -489,11 +490,11 @@ if ($AfterReboot) {
 # ----------------------------------------------------------------- main --
 
 try {
-    Write-Log "nasdisk service trial, results in $OutDir"
+    Write-Log "cachedisk service trial, results in $OutDir"
     Disable-QuickEdit
-    Write-Log ('nasdisk: ' + ((Invoke-Native $Nasdisk @('--version')).Output -join ' '))
-    $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Nasdisk))
-    try { Add-Note ('nasdisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
+    Write-Log ('cachedisk: ' + ((Invoke-Native $Cachedisk @('--version')).Output -join ' '))
+    $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Cachedisk))
+    try { Add-Note ('cachedisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
     Write-Log ('PowerShell {0}, Windows {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.Version)
     Wait-TaskManagerClosed
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
@@ -505,7 +506,7 @@ try {
     # session to the loopback target.
     if ((Get-ServiceState) -ne 'NotInstalled') {
         Add-Note "Removing the service $ServiceName left by an earlier run"
-        $null = Invoke-Nasdisk @('service', 'uninstall', '-c', $ConfPath)
+        $null = Invoke-Cachedisk @('service', 'uninstall', '-c', $ConfPath)
     }
     # The service's log and status file start afresh with this trial.
     foreach ($f in @($ServiceLog, "$ServiceLog.old", $StatusPath)) {
@@ -513,7 +514,7 @@ try {
     }
     $nasLun = Connect-Nas
     Clear-StaleLoopSession
-    $null = Invoke-Nasdisk @('list-disks')
+    $null = Invoke-Cachedisk @('list-disks')
 
     # 1. Configuration, secret, format, cache, service, volume.
     $cacheBytes = ConvertFrom-Size $CacheSize
@@ -532,18 +533,18 @@ try {
         "nas_chap_secret_file = $NasChapFile"
     )
     Copy-Item -LiteralPath $ConfPath -Destination (Join-Path $OutDir "$Name-service.conf") -Force
-    $null = Invoke-Nasdisk @('chap-create', '-c', $ConfPath)
-    Add-Note "Formatting the NAS test LUN (disk $($nasLun.Number), serial $NasSerial) for nasdisk"
-    $null = Invoke-Nasdisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
-    $null = Invoke-Nasdisk @('cache-create', '-c', $ConfPath, '--replace', '--discard-unwritten')
-    $ci = Invoke-Nasdisk @('cache-info', '-c', $ConfPath)
+    $null = Invoke-Cachedisk @('chap-create', '-c', $ConfPath)
+    Add-Note "Formatting the NAS test LUN (disk $($nasLun.Number), serial $NasSerial) for cachedisk"
+    $null = Invoke-Cachedisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
+    $null = Invoke-Cachedisk @('cache-create', '-c', $ConfPath, '--replace', '--discard-unwritten')
+    $ci = Invoke-Cachedisk @('cache-info', '-c', $ConfPath)
     if (-not ($ci.Output -match 'writes:\s+write-back')) { throw 'The new cache is not in write-back mode' }
 
     $script:MadeInstallDir = -not (Test-Path -LiteralPath $InstallDir)
     $logMark = 0
     $t = Get-Date
     $script:Installed = $true
-    $null = Invoke-Nasdisk @('service', 'install', '-c', $ConfPath, '--start')
+    $null = Invoke-Cachedisk @('service', 'install', '-c', $ConfPath, '--start')
     $st = Wait-Serving 30
     Add-Note ('1: installed and started the service in {0:N1} s; status: {1}; drive: {2}' -f ((Get-Date) - $t).TotalSeconds,
         $st['state'], $st['drive'])
@@ -557,9 +558,9 @@ try {
     $disk = Get-DriveDisk
     $D = Mount-TrialVolume $disk
     Add-Note "1: the drive is disk $($disk.Number), volume ${D}:"
-    $r = Invoke-Nasdisk @('status', '-c', $ConfPath)
+    $r = Invoke-Cachedisk @('status', '-c', $ConfPath)
     $text = $r.Output -join "`n"
-    Add-Check '1: nasdisk status shows the service serving the drive' ($text -match "service = $ServiceName is running" -and
+    Add-Check '1: cachedisk status shows the service serving the drive' ($text -match "service = $ServiceName is running" -and
         $text -match 'state = serving' -and $text -match 'drive = logged in, disk \d+') ''
 
     # A. Kill the service during a copy.
@@ -613,15 +614,15 @@ try {
     $heldPath = "${D}:\held\open.txt"
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $heldPath) | Out-Null
     $script:Held = [IO.File]::Open($heldPath, [IO.FileMode]::Create, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)
-    $bytes = [Text.Encoding]::ASCII.GetBytes('held open by the nasdisk trial')
+    $bytes = [Text.Encoding]::ASCII.GetBytes('held open by the cachedisk trial')
     $script:Held.Write($bytes, 0, $bytes.Length)
     $script:Held.Flush($true)
     $r = Invoke-Native 'sc.exe' @('stop', $ServiceName)
-    Add-Check "B: Windows' own stop is not accepted (nasdisk stop only)" (($r.ExitCode -eq 1052 -or ($r.Output -join ' ') -match '1052') -and
+    Add-Check "B: Windows' own stop is not accepted (cachedisk stop only)" (($r.ExitCode -eq 1052 -or ($r.Output -join ' ') -match '1052') -and
         (Get-ServiceState) -eq 'Running') `
         ('sc stop: exit {0}: {1}' -f $r.ExitCode, (($r.Output | Where-Object { $_ -match '\S' }) -join ' '))
     $t = Get-Date
-    $r = Invoke-Nasdisk @('stop', '-c', $ConfPath) -AllowFailure
+    $r = Invoke-Cachedisk @('stop', '-c', $ConfPath) -AllowFailure
     $out = ($r.Output -join ' ')
     Add-Check 'B: the stop was refused while a file was open' ($r.ExitCode -ne 0 -and $out -match 'refused to stop') $out
     Add-Check 'B: the refusal named the program' ($out -match '\(process \d+\) has the drive open') ''
@@ -634,7 +635,7 @@ try {
     $buf = New-Object byte[] 64
     $n = $script:Held.Read($buf, 0, 64)
     Add-Check 'B: the open file still worked' ($n -eq $bytes.Length) "read $n bytes"
-    Add-Check 'B: the refusal is in the event log (201)' (@(Get-NasdiskEvents $t 201).Count -ge 1) ''
+    Add-Check 'B: the refusal is in the event log (201)' (@(Get-CachediskEvents $t 201).Count -ge 1) ''
     $script:Held.Dispose()
     $script:Held = $null
     $markB = Get-ServiceLogMark
@@ -650,7 +651,7 @@ try {
     # C. Start again: warm, and the copy reads back.
     $markC = Get-ServiceLogMark
     $t = Get-Date
-    $null = Invoke-Nasdisk @('service', 'start', '-c', $ConfPath)
+    $null = Invoke-Cachedisk @('service', 'start', '-c', $ConfPath)
     $st = Wait-Serving 30
     Add-Note ('C: started the service again in {0:N1} s' -f ((Get-Date) - $t).TotalSeconds)
     $warm = @(Find-ServiceLog $markC '^(warm|cold) start')
@@ -661,12 +662,12 @@ try {
     Test-SameFiles $src $dest 'C: the copy read back after the kill, stop and start'
     Add-Note "C: status: reads $((Read-Status)['reads'])"
     Add-Check 'C: the held file is there' ((Test-Path -LiteralPath "${D}:\held\open.txt") -and
-        ([IO.File]::ReadAllText("${D}:\held\open.txt") -eq 'held open by the nasdisk trial')) ''
+        ([IO.File]::ReadAllText("${D}:\held\open.txt") -eq 'held open by the cachedisk trial')) ''
     $t = Get-Date
     $markAlert = Get-ServiceLogMark
-    $null = Invoke-Nasdisk @('service', 'test-alert', '-c', $ConfPath)
+    $null = Invoke-Cachedisk @('service', 'test-alert', '-c', $ConfPath)
     Start-Sleep -Seconds 3
-    Add-Check 'C: the test alert reached the event log (400)' (@(Get-NasdiskEvents $t 400).Count -ge 1) ''
+    Add-Check 'C: the test alert reached the event log (400)' (@(Get-CachediskEvents $t 400).Count -ge 1) ''
     $nobody = @(Find-ServiceLog $markAlert 'no one is signed in at the console')
     Add-Note ('C: the test alert was {0}' -f $(if ($nobody.Count) { 'not shown: no one is signed in at the console' } else { 'sent to the console session as a message box' }))
 
@@ -686,13 +687,13 @@ try {
     Add-Check 'D: the service stopped, saying detached' ((Get-ServiceState) -eq 'Stopped' -and $st.ContainsKey('detached')) `
         "status: $($st['state']); $($st['detached'])"
     Add-Check 'D: the volume was released' (-not (Test-ImageDirty)) ''
-    Add-Check 'D: the detach is in the event log (102)' (@(Get-NasdiskEvents $t 102).Count -ge 1) ''
+    Add-Check 'D: the detach is in the event log (102)' (@(Get-CachediskEvents $t 102).Count -ge 1) ''
     $script:Drive = $null
     # Empty the cache, so that what follows reads the NAS.
-    $r = Invoke-Nasdisk @('cache-discard', '-c', $ConfPath, '--yes')
+    $r = Invoke-Cachedisk @('cache-discard', '-c', $ConfPath, '--yes')
     Add-Check 'D: the write log held nothing the NAS lacks' (($r.Output -join ' ') -match 'holds nothing the NAS lacks') ($r.Output -join ' ')
     $markD2 = Get-ServiceLogMark
-    $null = Invoke-Nasdisk @('service', 'start', '-c', $ConfPath)
+    $null = Invoke-Cachedisk @('service', 'start', '-c', $ConfPath)
     $st = Wait-Serving 30
     $cold = @(Find-ServiceLog $markD2 '^(warm|cold) start')
     Add-Check 'D: the emptied cache started cold (reads come from the NAS)' ($cold.Count -ge 1 -and $cold[0] -like 'cold start*') `
@@ -716,7 +717,7 @@ try {
         Add-Note ('E: before the restart: {0} in the write log; drive {1}' -f $st['log'], $st['drive'])
         $script:RebootScheduled = $true
         [pscustomobject]@{
-            Nasdisk = $Nasdisk; ConfigDir = $ConfigDir; Name = $Name; NasTarget = $NasTarget; NasSerial = $NasSerial
+            Cachedisk = $Cachedisk; ConfigDir = $ConfigDir; Name = $Name; NasTarget = $NasTarget; NasSerial = $NasSerial
             NasSizeBytes = $NasSizeBytes; Drive = $D; Dest = $dest; Source = $src; Files = $files; LogMark = (Get-ServiceLogMark)
             RebootAt = (Get-Date); MadeInstallDir = $script:MadeInstallDir
         } | Export-Clixml -LiteralPath $StateFile
@@ -729,7 +730,7 @@ try {
             -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 2)) |
             Out-Null
         Add-Note "E: registered the task $TaskName (runs this script with -AfterReboot when $user signs in, then removes itself)"
-        $r = Invoke-Native 'shutdown.exe' @('/r', '/t', '30', '/c', 'nasdisk trial: restarting Windows to test the shutdown dismount and the start at boot. Cancel with: shutdown /a')
+        $r = Invoke-Native 'shutdown.exe' @('/r', '/t', '30', '/c', 'cachedisk trial: restarting Windows to test the shutdown dismount and the start at boot. Cancel with: shutdown /a')
         if ($r.ExitCode -ne 0) { throw "shutdown /r failed (exit $($r.ExitCode)): $($r.Output -join ' ')" }
         Add-Note 'E: Windows restarts in 30 s; sign in again afterwards and the task finishes the trial (summary-after-reboot.txt)'
     } else {

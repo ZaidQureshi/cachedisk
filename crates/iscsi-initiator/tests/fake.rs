@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-const IQN: &str = "iqn.2026-12.local.nasdisk:fake";
+const IQN: &str = "iqn.2026-12.local.cachedisk:fake";
 
 struct Fake {
     s: TcpStream,
@@ -161,7 +161,7 @@ fn fake(window: u32, script: impl FnOnce(&mut Fake) + Send + 'static) -> (LoginO
         let mut f = Fake::login(s, window);
         script(&mut f);
     });
-    let mut o = LoginOptions::new(format!("127.0.0.1:{port}"), IQN, "iqn.2026-12.local.nasdisk:fake-initiator");
+    let mut o = LoginOptions::new(format!("127.0.0.1:{port}"), IQN, "iqn.2026-12.local.cachedisk:fake-initiator");
     o.login_timeout = Duration::from_secs(5);
     o.command_timeout = Duration::from_secs(10);
     (o, h)

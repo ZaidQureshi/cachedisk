@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Linux packages of nasdisk from a built program:
+# Builds the Linux packages of cachedisk from a built program:
 #   .deb      Debian, Ubuntu and their derivatives
 #   .rpm      Fedora, RHEL, Rocky, Alma, openSUSE
 #   .pkg.tar.zst  Arch Linux and its derivatives
@@ -7,14 +7,14 @@
 #   scripts/package-linux.sh BINARY VERSION ARCH OUT_DIR
 #
 # ARCH is x86_64 or arm64. Every package holds the same files:
-#   /usr/bin/nasdisk
-#   /usr/share/doc/nasdisk/{README.md,INSTALL.md,CHANGELOG.md}
-#   /usr/share/licenses/nasdisk/{LICENSE-MIT,LICENSE-APACHE}
-# (the .deb adds /usr/share/doc/nasdisk/copyright, as Debian asks). The
+#   /usr/bin/cachedisk
+#   /usr/share/doc/cachedisk/{README.md,INSTALL.md,CHANGELOG.md}
+#   /usr/share/licenses/cachedisk/{LICENSE-MIT,LICENSE-APACHE}
+# (the .deb adds /usr/share/doc/cachedisk/copyright, as Debian asks). The
 # packages run no scripts when they are installed or removed: a drive's
-# service is set up with `nasdisk service install`, which runs
-# /usr/bin/nasdisk itself, so upgrades reach it at its next
-# `nasdisk service restart` or boot.
+# service is set up with `cachedisk service install`, which runs
+# /usr/bin/cachedisk itself, so upgrades reach it at its next
+# `cachedisk service restart` or boot.
 #
 # Needs dpkg-deb, rpmbuild, bsdtar and zstd (Ubuntu: dpkg, rpm,
 # libarchive-tools, zstd).
@@ -40,12 +40,13 @@ case "$version" in
 esac
 
 summary="SSD-cached local disk stored on a NAS"
-description="nasdisk gives a computer one ordinary local disk that is really stored on
-a NAS volume (iSCSI), with a local SSD as a transparent read and write
-cache in front of it. On Linux the disk is /dev/nbdN, served through the
-kernel's NBD driver. It runs in user mode."
-url="https://github.com/ZaidQureshi/nasdisk"
-maintainer="The nasdisk authors <https://github.com/ZaidQureshi/nasdisk/issues>"
+description="\$disk (said \"cache disk\"; the program is cachedisk) gives a computer
+one ordinary local disk that is really stored on a NAS volume (iSCSI),
+with a local SSD as a transparent read and write cache in front of it.
+On Linux the disk is /dev/nbdN, served through the kernel's NBD driver.
+It runs in user mode."
+url="https://github.com/ZaidQureshi/cachedisk"
+maintainer="The cachedisk authors <https://github.com/ZaidQureshi/cachedisk/issues>"
 license="MIT OR Apache-2.0"
 # Reproducible: the time of the last commit, or now outside git.
 epoch=${SOURCE_DATE_EPOCH:-$(git -C "$root" log -1 --format=%ct 2>/dev/null || date +%s)}
@@ -57,31 +58,31 @@ trap 'rm -rf "$work"' EXIT
 # The files, laid out as installed.
 stage() {
   local d=$1
-  install -D -m 755 "$bin" "$d/usr/bin/nasdisk"
-  install -D -m 644 "$root/README.md" "$d/usr/share/doc/nasdisk/README.md"
-  install -D -m 644 "$root/docs/linux.md" "$d/usr/share/doc/nasdisk/INSTALL.md"
-  install -D -m 644 "$root/CHANGELOG.md" "$d/usr/share/doc/nasdisk/CHANGELOG.md"
-  install -D -m 644 "$root/LICENSE-MIT" "$d/usr/share/licenses/nasdisk/LICENSE-MIT"
-  install -D -m 644 "$root/LICENSE-APACHE" "$d/usr/share/licenses/nasdisk/LICENSE-APACHE"
+  install -D -m 755 "$bin" "$d/usr/bin/cachedisk"
+  install -D -m 644 "$root/README.md" "$d/usr/share/doc/cachedisk/README.md"
+  install -D -m 644 "$root/docs/linux.md" "$d/usr/share/doc/cachedisk/INSTALL.md"
+  install -D -m 644 "$root/CHANGELOG.md" "$d/usr/share/doc/cachedisk/CHANGELOG.md"
+  install -D -m 644 "$root/LICENSE-MIT" "$d/usr/share/licenses/cachedisk/LICENSE-MIT"
+  install -D -m 644 "$root/LICENSE-APACHE" "$d/usr/share/licenses/cachedisk/LICENSE-APACHE"
 }
 
 # ---- .deb ----
 deb=$work/deb
 stage "$deb"
-cat > "$deb/usr/share/doc/nasdisk/copyright" <<EOF
+cat > "$deb/usr/share/doc/cachedisk/copyright" <<EOF
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: nasdisk
+Upstream-Name: cachedisk
 Source: $url
 
 Files: *
-Copyright: The nasdisk authors
+Copyright: The cachedisk authors
 License: MIT or Apache-2.0
- The full texts are in /usr/share/licenses/nasdisk/.
+ The full texts are in /usr/share/licenses/cachedisk/.
 EOF
 size_kib=$(du -sk --apparent-size "$deb/usr" | cut -f1)
 mkdir -p "$deb/DEBIAN"
 {
-  echo "Package: nasdisk"
+  echo "Package: cachedisk"
   echo "Version: $version"
   echo "Architecture: $deb_arch"
   echo "Maintainer: $maintainer"
@@ -97,15 +98,15 @@ mkdir -p "$deb/DEBIAN"
 } > "$deb/DEBIAN/control"
 (cd "$deb" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
 find "$deb" -exec touch -h -d "@$epoch" {} +
-dpkg-deb --root-owner-group -Zxz --build "$deb" "$out/nasdisk_${version}_${deb_arch}.deb" > /dev/null
-echo "built $out/nasdisk_${version}_${deb_arch}.deb"
+dpkg-deb --root-owner-group -Zxz --build "$deb" "$out/cachedisk_${version}_${deb_arch}.deb" > /dev/null
+echo "built $out/cachedisk_${version}_${deb_arch}.deb"
 
 # ---- .rpm ----
 rpmtop=$work/rpm
 mkdir -p "$rpmtop"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 stage "$rpmtop/files"
-cat > "$rpmtop/SPECS/nasdisk.spec" <<EOF
-Name:           nasdisk
+cat > "$rpmtop/SPECS/cachedisk.spec" <<EOF
+Name:           cachedisk
 Version:        $version
 Release:        1
 Summary:        $summary
@@ -126,12 +127,12 @@ $description
 cp -a $rpmtop/files/. %{buildroot}/
 
 %files
-%attr(0755,root,root) /usr/bin/nasdisk
-%doc /usr/share/doc/nasdisk/README.md
-%doc /usr/share/doc/nasdisk/INSTALL.md
-%doc /usr/share/doc/nasdisk/CHANGELOG.md
-%license /usr/share/licenses/nasdisk/LICENSE-MIT
-%license /usr/share/licenses/nasdisk/LICENSE-APACHE
+%attr(0755,root,root) /usr/bin/cachedisk
+%doc /usr/share/doc/cachedisk/README.md
+%doc /usr/share/doc/cachedisk/INSTALL.md
+%doc /usr/share/doc/cachedisk/CHANGELOG.md
+%license /usr/share/licenses/cachedisk/LICENSE-MIT
+%license /usr/share/licenses/cachedisk/LICENSE-APACHE
 EOF
 rpmbuild --quiet -bb \
   --define "_topdir $rpmtop" \
@@ -139,9 +140,9 @@ rpmbuild --quiet -bb \
   --define "clamp_mtime_to_source_date_epoch 1" \
   --define "use_source_date_epoch_as_buildtime 1" \
   --target "$rpm_arch" \
-  "$rpmtop/SPECS/nasdisk.spec"
-cp "$rpmtop/RPMS/$rpm_arch/nasdisk-$version-1.$rpm_arch.rpm" "$out/"
-echo "built $out/nasdisk-$version-1.$rpm_arch.rpm"
+  "$rpmtop/SPECS/cachedisk.spec"
+cp "$rpmtop/RPMS/$rpm_arch/cachedisk-$version-1.$rpm_arch.rpm" "$out/"
+echo "built $out/cachedisk-$version-1.$rpm_arch.rpm"
 
 # ---- Arch (.pkg.tar.zst), laid out as makepkg does ----
 pkg=$work/arch
@@ -149,8 +150,8 @@ stage "$pkg"
 size_bytes=$(du -sb --apparent-size "$pkg/usr" | cut -f1)
 cat > "$pkg/.PKGINFO" <<EOF
 # Generated by scripts/package-linux.sh
-pkgname = nasdisk
-pkgbase = nasdisk
+pkgname = cachedisk
+pkgbase = cachedisk
 pkgver = $version-1
 pkgdesc = $summary
 url = $url
@@ -162,7 +163,7 @@ license = MIT
 license = Apache-2.0
 depend = glibc
 depend = gcc-libs
-optdepend = systemd: to serve drives from boot (nasdisk service install)
+optdepend = systemd: to serve drives from boot (cachedisk service install)
 EOF
 find "$pkg" -exec touch -h -d "@$epoch" {} +
 (
@@ -172,6 +173,6 @@ find "$pkg" -exec touch -h -d "@$epoch" {} +
     .PKGINFO usr
   touch -h -d "@$epoch" .MTREE
   LANG=C bsdtar --no-fflags --uid 0 --gid 0 --uname root --gname root -cf - .PKGINFO .MTREE usr \
-    | zstd -q -19 -T0 -o "$out/nasdisk-$version-1-$arch_arch.pkg.tar.zst"
+    | zstd -q -19 -T0 -o "$out/cachedisk-$version-1-$arch_arch.pkg.tar.zst"
 )
-echo "built $out/nasdisk-$version-1-$arch_arch.pkg.tar.zst"
+echo "built $out/cachedisk-$version-1-$arch_arch.pkg.tar.zst"

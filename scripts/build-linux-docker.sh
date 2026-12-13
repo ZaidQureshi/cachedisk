@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Builds nasdisk in a throwaway Docker container, for a Linux machine
+# Builds cachedisk in a throwaway Docker container, for a Linux machine
 # without Rust:
 #
 #   scripts/build-linux-docker.sh [out dir]
 #
-# The program lands in OUT/nasdisk (default: target/docker in the clone),
+# The program lands in OUT/cachedisk (default: target/docker in the clone),
 # owned by the caller. The container builds from a copy of the sources, so
 # the clone is only read. IMAGE picks the build system (default
 # ubuntu:24.04; ubuntu:22.04 makes a program that also runs on older
@@ -29,10 +29,10 @@ if [ "${1:-}" = --inside ]; then
   . "$HOME/.cargo/env"
   mkdir -p /work && tar -C /src --exclude=target -cf - Cargo.toml Cargo.lock crates | tar -C /work -xf - ||
     { say "copying the sources failed"; exit 12; }
-  say "building nasdisk with $(rustc --version)"
-  (cd /work && CARGO_TARGET_DIR=/build cargo build -q --release --locked -p nasdisk) ||
+  say "building cachedisk with $(rustc --version)"
+  (cd /work && CARGO_TARGET_DIR=/build cargo build -q --release --locked -p cachedisk) ||
     { say "the build failed"; exit 12; }
-  cp /build/release/nasdisk /out/nasdisk
+  cp /build/release/cachedisk /out/cachedisk
   exit 0
 fi
 
@@ -50,7 +50,7 @@ if ! docker info > /dev/null 2>&1; then
   done_with 3
 fi
 mkdir -p "$OUT" && OUT=$(cd "$OUT" && pwd)
-rm -f "$OUT/nasdisk"
+rm -f "$OUT/cachedisk"
 had_image=no
 docker image inspect "$IMAGE" > /dev/null 2>&1 && had_image=yes
 say "building $(git -C "$ROOT" describe --always --dirty 2> /dev/null || echo "the sources in $ROOT") in $IMAGE"
@@ -58,5 +58,5 @@ rc=0
 docker run --rm -v "$ROOT":/src:ro -v "$OUT":/out -e OWNER="$(id -u):$(id -g)" "$IMAGE" \
   bash /src/scripts/build-linux-docker.sh --inside || rc=$?
 if [ $had_image = no ]; then docker image rm "$IMAGE" > /dev/null 2>&1 && say "removed the image $IMAGE"; fi
-if [ $rc = 0 ]; then say "built $OUT/nasdisk: $("$OUT/nasdisk" --version 2>&1)"; fi
+if [ $rc = 0 ]; then say "built $OUT/cachedisk: $("$OUT/cachedisk" --version 2>&1)"; fi
 done_with $rc

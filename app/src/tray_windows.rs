@@ -1,4 +1,4 @@
-//! The icon by the clock on Windows: `nasdisk-app --tray`, a process with no
+//! The icon by the clock on Windows: `cachedisk-app --tray`, a process with no
 //! window to show and no graphics. It draws what [`crate::tray`] works out:
 //! the icon and its text, the menu and the notifications. A hidden window
 //! gets the icon's clicks and the news from a thread that reads the drives'
@@ -69,21 +69,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// The hidden window's class: how a new tray, and the window, find the
 /// tray that runs.
-const CLASS: &str = "nasdisk-tray";
+const CLASS: &str = "cachedisk-tray";
 /// Held by the tray that runs: one for each account that is signed in.
-const TRAY_MUTEX: &str = r"Local\nasdisk-tray";
+const TRAY_MUTEX: &str = r"Local\cachedisk-tray";
 /// Held by the window that is open.
-const WINDOW_MUTEX: &str = r"Local\nasdisk-window";
+const WINDOW_MUTEX: &str = r"Local\cachedisk-window";
 /// The open window's title and class (winit's own class name).
-const WINDOW_TITLE: &str = "nasdisk";
-const DEMO_WINDOW_TITLE: &str = "nasdisk (demo)";
+const WINDOW_TITLE: &str = "$disk";
+const DEMO_WINDOW_TITLE: &str = "$disk (demo)";
 const WINDOW_CLASS: &str = "Window Class";
 /// What starts the tray when this account signs in.
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Where Startup apps (in Settings and Task Manager) marks a Run value as
 /// turned off.
 const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const RUN_VALUE: &str = "nasdisk";
+const RUN_VALUE: &str = "cachedisk";
 
 /// The icon's clicks, and news from the threads.
 const WM_TRAY: u32 = WM_APP + 1;
@@ -222,7 +222,7 @@ pub fn window_instance() -> Option<Instance> {
     }
 }
 
-/// The open nasdisk window (the demo's, for the demo) of another process
+/// The open cachedisk window (the demo's, for the demo) of another process
 /// of this program.
 fn find_window(demo: bool) -> Option<HWND> {
     struct Search {
@@ -270,7 +270,7 @@ fn find_window(demo: bool) -> Option<HWND> {
     (!s.found.is_null()).then_some(s.found)
 }
 
-/// The file name of a process's program: `nasdisk-app.exe`.
+/// The file name of a process's program: `cachedisk-app.exe`.
 fn program_of(pid: u32) -> Option<String> {
     // SAFETY: a process id; the handle is closed below.
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -414,6 +414,45 @@ pub fn starts_at_sign_in() -> bool {
 /// The command a Run value holds for the tray of `exe`.
 fn run_command(exe: &Path) -> String {
     format!("\"{}\" --tray", exe.display())
+}
+
+/// The program a Run value's command runs: the first word, or what the
+/// first quotes hold.
+fn command_program(command: &str) -> &str {
+    let c = command.trim_start();
+    match c.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => c.split_whitespace().next().unwrap_or(c),
+    }
+}
+
+/// The Run value of nasdisk's tray (as cachedisk was called up to 0.2).
+const OLD_RUN_VALUE: &str = "nasdisk";
+
+/// Whether nasdisk's tray starts when this account signs in.
+pub fn old_starts_at_sign_in() -> bool {
+    starts(RUN_KEY, APPROVED_KEY, OLD_RUN_VALUE)
+}
+
+/// Takes nasdisk's Run value away once the program it runs is gone
+/// (`cachedisk migrate` removed it), and has the tray of `app` start at
+/// sign-in instead if nasdisk's did and nothing is set for it yet.
+pub fn move_old_start_at_sign_in(app: &Path) -> Result<(), String> {
+    move_run_value(RUN_KEY, APPROVED_KEY, OLD_RUN_VALUE, RUN_VALUE, app)
+}
+
+fn move_run_value(run_key: &str, approved_key: &str, old: &str, new: &str, app: &Path) -> Result<(), String> {
+    let Some(command) = reg_text(run_key, old) else { return Ok(()) };
+    if Path::new(command_program(&command)).is_file() {
+        // nasdisk is still installed: not moved yet.
+        return Ok(());
+    }
+    if starts(run_key, approved_key, old) && app.is_file() && reg_text(run_key, new).is_none() {
+        reg_set_text(run_key, new, &run_command(app))?;
+        reg_delete(approved_key, new)?;
+    }
+    reg_delete(run_key, old)?;
+    reg_delete(approved_key, old)
 }
 
 /// Has `exe --tray` start when this account signs in (`None`: stops that).
@@ -669,7 +708,7 @@ pub fn run(backend: Arc<dyn Backend>, opts: Options) -> Result<(), String> {
         // InitialTooltip, under HKCU\Control Panel\NotifyIconSettings): the
         // program's name alone. The first look, a moment later, fills in
         // the drives.
-        view: TrayView { icon: Icon::Off, tooltip: "nasdisk".into(), drives: Vec::new() },
+        view: TrayView { icon: Icon::Off, tooltip: "$disk".into(), drives: Vec::new() },
         drives: Vec::new(),
         settings: Settings::load(),
         busy: BTreeMap::new(),
@@ -702,7 +741,7 @@ pub fn run(backend: Arc<dyn Backend>, opts: Options) -> Result<(), String> {
     let window = PostTo(hwnd);
     std::thread::spawn(move || look_at_drives(backend, tell, asked, window));
     if let Err(e) = added {
-        eprintln!("nasdisk-app: {e}; trying again when the taskbar is there");
+        eprintln!("cachedisk-app: {e}; trying again when the taskbar is there");
     }
     // SAFETY: a standard message loop for the thread's window.
     unsafe {
@@ -731,7 +770,7 @@ fn create_window() -> Result<HWND, String> {
     if unsafe { RegisterClassExW(&wc) } == 0 {
         return Err(format!("cannot register the tray's window class: {}", last_error()));
     }
-    let title = wide("nasdisk");
+    let title = wide("cachedisk");
     // SAFETY: the class registered above. A top-level window that is never
     // shown: unlike a message-only window, it gets TaskbarCreated.
     let hwnd = unsafe {
@@ -1207,7 +1246,7 @@ impl Tray {
         };
         if let Some(e) = failed {
             self.queue(
-                Notice { title: "nasdisk could not do that".into(), body: sentence(&e), icon: Icon::Problem },
+                Notice { title: "$disk could not do that".into(), body: sentence(&e), icon: Icon::Problem },
                 true,
             );
         }
@@ -1250,7 +1289,7 @@ impl Tray {
     /// Once a minute: adds the icon if it is missing, and looks at the
     /// program file. An update puts a new one in its place: the new tray
     /// starts and closes this one. A program file gone for two checks in a
-    /// row means nasdisk was uninstalled: the tray closes.
+    /// row means cachedisk was uninstalled: the tray closes.
     fn check(&mut self) {
         if !self.added && self.add_icon().is_ok() && !self.noticed {
             self.next_notice();
@@ -1377,9 +1416,9 @@ fn look_at_drives(backend: Arc<dyn Backend>, tell: Sender<Event>, asked: Receive
 /// cannot add the icon: that is said, and is no failure.
 fn smoke_test(t: &mut Tray) -> Result<(), String> {
     match t.add_icon() {
-        Ok(()) => println!("nasdisk-app: tray: icon added ({} px)", t.icon_size(false)),
+        Ok(()) => println!("cachedisk-app: tray: icon added ({} px)", t.icon_size(false)),
         // SAFETY: no arguments.
-        Err(e) => println!("nasdisk-app: tray: no notification area here ({e}; error {})", unsafe { GetLastError() }),
+        Err(e) => println!("cachedisk-app: tray: no notification area here ({e}; error {})", unsafe { GetLastError() }),
     }
     let now = t.backend.now();
     match t.backend.drives() {
@@ -1391,7 +1430,7 @@ fn smoke_test(t: &mut Tray) -> Result<(), String> {
     }
     t.update_icon();
     for line in tray::model_text(&t.view).lines() {
-        println!("nasdisk-app: tray: {line}");
+        println!("cachedisk-app: tray: {line}");
     }
     let items = t.menu();
     let mut does = Vec::new();
@@ -1403,13 +1442,13 @@ fn smoke_test(t: &mut Tray) -> Result<(), String> {
         }
         DestroyMenu(menu);
     }
-    println!("nasdisk-app: tray: menu with {} lines to choose:", does.len());
+    println!("cachedisk-app: tray: menu with {} lines to choose:", does.len());
     match follow_system_theme() {
-        Some(theme) => println!("nasdisk-app: tray: menus follow the system's theme ({theme:?} now)"),
-        None => println!("nasdisk-app: tray: menus stay light (Windows build {:?})", windows_build()),
+        Some(theme) => println!("cachedisk-app: tray: menus follow the system's theme ({theme:?} now)"),
+        None => println!("cachedisk-app: tray: menus stay light (Windows build {:?})", windows_build()),
     }
     for line in tray::menu_text(&items).lines() {
-        println!("nasdisk-app: tray:   {line}");
+        println!("cachedisk-app: tray:   {line}");
     }
     for state in [Icon::Off, Icon::Well, Icon::Sending, Icon::Waiting, Icon::Problem] {
         for big in [false, true] {
@@ -1419,10 +1458,10 @@ fn smoke_test(t: &mut Tray) -> Result<(), String> {
             }
         }
     }
-    println!("nasdisk-app: tray: icons drawn for each state, {} and {} px", t.icon_size(false), t.icon_size(true));
+    println!("cachedisk-app: tray: icons drawn for each state, {} and {} px", t.icon_size(false), t.icon_size(true));
     if t.added {
         t.remove_icon();
-        println!("nasdisk-app: tray: icon removed");
+        println!("cachedisk-app: tray: icon removed");
     }
     Ok(())
 }
@@ -1439,22 +1478,22 @@ mod tests {
         assert_eq!(menu_theme(None, false), MenuTheme::System);
         // A contrast theme draws menus its own way.
         assert_eq!(menu_theme(Some(0), true), MenuTheme::System);
-        // Every Windows nasdisk runs on in CI can draw dark menus.
+        // Every Windows cachedisk runs on in CI can draw dark menus.
         assert!(windows_build().is_some_and(|b| b >= 18362), "{:?}", windows_build());
         assert!(uxtheme().is_some());
         assert!(follow_system_theme().is_some());
     }
 
     /// A key of this account's registry for the test alone.
-    const KEY: &str = r"Software\nasdisk-test";
+    const KEY: &str = r"Software\cachedisk-test";
 
     #[test]
     fn registry_values_are_written_read_and_deleted() {
         let (run, approved) = (format!(r"{KEY}\Run"), format!(r"{KEY}\Approved"));
         let value = format!("v{}", std::process::id());
         assert!(!starts(&run, &approved, &value));
-        reg_set_text(&run, &value, r#""C:\Program Files\nasdisk\nasdisk-app.exe" --tray"#).unwrap();
-        assert_eq!(reg_text(&run, &value).as_deref(), Some(r#""C:\Program Files\nasdisk\nasdisk-app.exe" --tray"#));
+        reg_set_text(&run, &value, r#""C:\Program Files\cachedisk\cachedisk-app.exe" --tray"#).unwrap();
+        assert_eq!(reg_text(&run, &value).as_deref(), Some(r#""C:\Program Files\cachedisk\cachedisk-app.exe" --tray"#));
         assert!(starts(&run, &approved, &value));
         // Turned off under Startup apps: 3, then when (a FILETIME).
         let off = [3u8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
@@ -1485,6 +1524,53 @@ mod tests {
     }
 
     #[test]
+    fn nasdisk_s_sign_in_entry_moves_once_its_program_is_gone() {
+        assert_eq!(
+            command_program(r#""C:\Program Files\nasdisk\nasdisk-app.exe" --tray"#),
+            r"C:\Program Files\nasdisk\nasdisk-app.exe"
+        );
+        assert_eq!(command_program(r"C:\apps\nasdisk-app.exe --tray"), r"C:\apps\nasdisk-app.exe");
+        // A key of its own: the test above deletes its key when it ends.
+        let base = format!(r"Software\cachedisk-test-move-{}", std::process::id());
+        let (run, approved) = (format!(r"{base}\Run"), format!(r"{base}\Approved"));
+        let app = std::env::current_exe().unwrap();
+        let gone = std::env::temp_dir().join("cachedisk-test-no-such-folder").join("nasdisk-app.exe");
+        // nasdisk is still installed: nothing moves.
+        reg_set_text(&run, "old", &run_command(&app)).unwrap();
+        move_run_value(&run, &approved, "old", "new", &app).unwrap();
+        assert!(reg_text(&run, "old").is_some() && reg_text(&run, "new").is_none());
+        // Its program is gone: the app's tray starts at sign-in instead.
+        reg_set_text(&run, "old", &run_command(&gone)).unwrap();
+        move_run_value(&run, &approved, "old", "new", &app).unwrap();
+        assert_eq!(reg_text(&run, "old"), None);
+        assert_eq!(reg_text(&run, "new"), Some(run_command(&app)));
+        // Turned off under Startup apps: it goes, and nothing starts instead.
+        reg_delete(&run, "new").unwrap();
+        reg_set_text(&run, "old", &run_command(&gone)).unwrap();
+        let off = [3u8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let (k, v) = (wide(&approved), wide("old"));
+        // SAFETY: NUL-terminated strings; the data's length in bytes.
+        let e = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                k.as_ptr(),
+                v.as_ptr(),
+                windows_sys::Win32::System::Registry::REG_BINARY,
+                off.as_ptr().cast(),
+                off.len() as u32,
+            )
+        };
+        assert_eq!(e, 0);
+        move_run_value(&run, &approved, "old", "new", &app).unwrap();
+        assert_eq!(reg_text(&run, "old"), None);
+        assert_eq!(reg_text(&run, "new"), None);
+        assert_eq!(reg_binary(&approved, "old"), None);
+        let k = wide(&base);
+        // SAFETY: a NUL-terminated key name.
+        unsafe { windows_sys::Win32::System::Registry::RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr()) };
+    }
+
+    #[test]
     fn icons_are_made_at_each_size() {
         for size in [16, 20, 24, 32, 40, 48, 64, 256] {
             let i = make_icon(&icon::tray(size, Icon::Sending));
@@ -1499,7 +1585,7 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let a = file_id(&exe).unwrap();
         assert_eq!(file_id(&exe), Some(a));
-        let copy = std::env::temp_dir().join(format!("nasdisk-file-id-{}.bin", std::process::id()));
+        let copy = std::env::temp_dir().join(format!("cachedisk-file-id-{}.bin", std::process::id()));
         std::fs::copy(&exe, &copy).unwrap();
         let b = file_id(&copy).unwrap();
         assert_ne!(a, b, "a copy is another file");

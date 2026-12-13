@@ -2,9 +2,37 @@
 
 ## Unreleased
 
-- Steam games: `nasdisk games` lists the Steam games on the drives being
+- nasdisk is now **\$disk**, said "cache disk". What people type or the
+  system stores is called cachedisk: the programs `cachedisk` and
+  `cachedisk-app`, the services `cachedisk-NAME` (Windows),
+  `cachedisk-NAME.service` (Linux) and `io.github.zaidqureshi.cachedisk.NAME`
+  (macOS), the folders `C:\Program Files\cachedisk`,
+  `%ProgramData%\cachedisk`, `/etc/cachedisk` and `/var/lib/cachedisk`, the
+  release files and the repository, github.com/ZaidQureshi/cachedisk.
+- `cachedisk migrate` moves the drives nasdisk set up: it stops each one
+  (refused while a program has it open), renames the folders named nasdisk
+  that hold its settings and cache to cachedisk (a large cache moves at
+  once), changes the paths in its settings, installs its service under
+  the new name with the old one's start at boot (and on Windows its
+  permissions), and mounts it again. If a step fails, what was done is
+  undone. Then nasdisk's services and program go; on Windows the \$disk
+  app is installed in place of nasdisk's. Without `--yes` it only says
+  what it would do. `cachedisk drives` lists the drives still to move, and
+  the app offers to move them and moves this account's own settings (its
+  `app.conf`, and on Windows the icon by the clock's start at sign-in).
+- New drives get cachedisk's names, and drives set up before keep
+  nasdisk's, so Windows sees the same disk at the same letter and the NAS
+  the same initiator: the setting `names = cachedisk | nasdisk` picks the
+  iSCSI names (`iqn.2026-12.local.cachedisk:NAME`, the initiator
+  `iqn.2026-12.local.cachedisk.client:HOST`), the disk's vendor (CACHEDSK),
+  product and serial number (CACHEDISK...), and on Linux the NBD backend
+  name and the device link (`/dev/cachedisk/NAME`; a drive with nasdisk's
+  names has `/dev/nasdisk/NAME` too). `setup` and the guides' example
+  settings have `names = cachedisk`; settings without it are taken as
+  nasdisk's. The formats of volumes, caches and write logs do not change.
+- Steam games: `cachedisk games` lists the Steam games on the drives being
   served, most recently played first, with each game's size and how much
-  of it is on the SSD; `nasdisk prefetch --game NAME` (a name or a Steam
+  of it is on the SSD; `cachedisk prefetch --game NAME` (a name or a Steam
   app id) loads one with its workshop items and shader cache (and its
   Proton prefix on Linux). Libraries are found on the drives themselves,
   without Steam, a sign-in or the registry. `--drive NAME` picks a drive

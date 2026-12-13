@@ -1,13 +1,13 @@
-//! The nasdisk app: a window for setting up and using nasdisk drives. It
-//! never has administrator rights: it reads through nasdisk commands that
-//! need none and the drives' status files, and each change runs nasdisk
+//! The cachedisk app: a window for setting up and using cachedisk drives. It
+//! never has administrator rights: it reads through cachedisk commands that
+//! need none and the drives' status files, and each change runs cachedisk
 //! once with administrator rights, which the system asks the person for.
-//! `nasdisk-app --demo` shows made-up drives and changes nothing.
+//! `cachedisk-app --demo` shows made-up drives and changes nothing.
 
 pub mod app;
 pub mod backend;
 pub mod elevate;
-#[path = "../../crates/nasdisk/icon/icon.rs"]
+#[path = "../../crates/cachedisk/icon/icon.rs"]
 pub mod icon;
 pub mod model;
 pub mod theme;
@@ -16,7 +16,7 @@ pub mod tray;
 pub mod tray_windows;
 pub mod view;
 #[cfg(test)]
-#[path = "../../crates/nasdisk/icon/winres.rs"]
+#[path = "../../crates/cachedisk/icon/winres.rs"]
 mod winres;
 
 pub use app::App;
@@ -42,7 +42,7 @@ impl eframe::App for Window {
                     || "no graphics adapter".to_string(),
                     |i| format!("{} ({:?}, {:?})", i.name, i.backend, i.device_type),
                 );
-                println!("nasdisk-app: drew {n} frames with {drew_with}");
+                println!("cachedisk-app: drew {n} frames with {drew_with}");
                 ui.ctx().send_viewport_cmd(eframe::egui::ViewportCommand::Close);
             } else {
                 ui.ctx().request_repaint();

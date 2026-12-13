@@ -1,0 +1,14 @@
+[package]
+name = "cachedisk"
+description = "SSD-cached network disk backed by a TrueNAS zvol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+iscsi-initiator = { path = "../iscsi-initiator" }
+iscsi-target = { path = "../iscsi-target" }
+cachedisk-engine = { path = "../cachedisk-engine" }
+work-queue = { path = "../work-queue" }

@@ -1,22 +1,22 @@
 #!/bin/bash
-# End-to-end test of the macOS service: `nasdisk service install` and the
+# End-to-end test of the macOS service: `cachedisk service install` and the
 # LaunchDaemon it writes, with launchd running serve.
 #
-#   sudo scripts/e2e-macos-service.sh [path/to/nasdisk] [results dir]
+#   sudo scripts/e2e-macos-service.sh [path/to/cachedisk] [results dir]
 #
-# `nasdisk ram-target` stands in for the NAS. The configuration, the CHAP
-# secret and the cache live in /private/etc/nasdisk-e2esvc (only root may
+# `cachedisk ram-target` stands in for the NAS. The configuration, the CHAP
+# secret and the cache live in /private/etc/cachedisk-e2esvc (only root may
 # change what the service runs from); the program is installed as
-# /usr/local/bin/nasdisk. The script checks:
+# /usr/local/bin/cachedisk. The script checks:
 #
 #   install     install --start serves the disk; APFS is made on it
 #   crash       serve killed during a copy: launchd starts it again, it
 #               takes the disk back, the copy finishes, every file verifies
-#   stop busy   nasdisk stop while a program has a file open: refused,
+#   stop busy   cachedisk stop while a program has a file open: refused,
 #               naming it; the service keeps running
 #   restart     service restart during a copy: a new serve takes over, the
 #               volume stays mounted, every file verifies
-#   stop        nasdisk stop: the disk is ejected; launchd leaves the
+#   stop        cachedisk stop: the disk is ejected; launchd leaves the
 #               service stopped
 #   start       service start: serve attaches and mounts the disk again;
 #               every file verifies (from the SSD cache)
@@ -33,7 +33,7 @@
 set -uo pipefail
 
 abspath() { (cd "$(dirname "$1")" && echo "$(pwd)/$(basename "$1")"); }
-BIN=$(abspath "${1:-target/release/nasdisk}")
+BIN=$(abspath "${1:-target/release/cachedisk}")
 OUT=${2:-svc-e2e-results}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -47,23 +47,23 @@ LATE_SECS=${LATE_SECS:-40}
 VERIFY_THREADS=${VERIFY_THREADS:-4}
 LABEL=e2e-trial
 NAME=e2esvc
-JOB=org.nasdisk.$NAME
+JOB=io.github.zaidqureshi.cachedisk.$NAME
 TARGET=system/$JOB
 PLIST=/Library/LaunchDaemons/$JOB.plist
-INSTALLED_BIN=/usr/local/bin/nasdisk
-VOLNAME=nasdisk-e2esvc
+INSTALLED_BIN=/usr/local/bin/cachedisk
+VOLNAME=cachedisk-e2esvc
 VOL=/Volumes/$VOLNAME
-RUN_DIR=/private/var/run/nasdisk
+RUN_DIR=/private/var/run/cachedisk
 EXPORT_MNT=$RUN_DIR/$NAME
 SOCK=$RUN_DIR/$NAME.sock
-DIR=/private/etc/nasdisk-e2esvc
+DIR=/private/etc/cachedisk-e2esvc
 CONF=$DIR/$NAME.conf
 STATUS=$DIR/$NAME.status
 SVC_LOG=$DIR/$NAME.log
 SUMMARY="$OUT/summary.md"
 LOG="$OUT/log.txt"
 NAS_PORT=${NAS_PORT:-3273}
-NAS_IQN=iqn.2026-12.local.nasdisk:svc-nas
+NAS_IQN=iqn.2026-12.local.cachedisk:svc-nas
 NAS_SERIAL=NASDISKSVC0001
 
 NAS_PID=
@@ -77,7 +77,7 @@ HAD_BIN=no
 
 : > "$LOG"
 {
-  echo "# nasdisk service end to end on macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)"
+  echo "# cachedisk service end to end on macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)"
   echo
   echo "$("$BIN" --version 2>&1); NAS: ram-target"
   echo
@@ -184,7 +184,7 @@ diagnose() {
     echo "== status"; cat "$STATUS" 2>&1
     echo "== launchctl print"; launchctl print "$TARGET" 2>&1 | head -n 60
     echo "== processes"
-    ps -axww -o pid,ppid,stat,etime,command | grep -E 'nasdisk|nfs|mount|disk|hdi|cp |shasum|sync|dd ' | grep -vE 'ps -axww|grep'
+    ps -axww -o pid,ppid,stat,etime,command | grep -E 'cachedisk|nfs|mount|disk|hdi|cp |shasum|sync|dd ' | grep -vE 'ps -axww|grep'
     local pid
     pid=$(serve_pid)
     if [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null; then
@@ -311,7 +311,7 @@ if [ "$(id -u)" != 0 ]; then
   echo "run as root (sudo)" >&2
   exit 2
 fi
-log "nasdisk service end-to-end test: $BIN on macOS $(sw_vers -productVersion), $(uname -m)"
+log "cachedisk service end-to-end test: $BIN on macOS $(sw_vers -productVersion), $(uname -m)"
 (
   sleep "${WATCHDOG_SECS:-1500}"
   diagnose "$OUT/watchdog.txt"
@@ -336,7 +336,7 @@ nas_target = $NAS_IQN
 nas_portal = 127.0.0.1:$NAS_PORT
 nas_chap_user = nas
 nas_chap_secret_file = $DIR/nas-chap.txt
-nas_initiator_name = iqn.2026-12.local.nasdisk.client:e2esvc
+nas_initiator_name = iqn.2026-12.local.cachedisk.client:e2esvc
 cache_path = $DIR/cache.bin
 cache_size = $CACHE_SIZE
 log_size = $LOG_SIZE

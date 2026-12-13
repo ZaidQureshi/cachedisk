@@ -1,4 +1,4 @@
-# The nasdisk app: a window for setting up and using nasdisk drives.
+# The cachedisk app: a window for setting up and using cachedisk drives.
 #
 # A workspace of its own, with its own lock file: the third-party code the
 # window needs (egui and what it draws with) stays here, and the command
@@ -6,21 +6,21 @@
 [workspace]
 
 [package]
-name = "nasdisk-app"
+name = "cachedisk-app"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
-description = "The nasdisk app: set up, mount and unmount nasdisk drives"
-repository = "https://github.com/ZaidQureshi/nasdisk"
+description = "The cachedisk app: set up, mount and unmount cachedisk drives"
+repository = "https://github.com/ZaidQureshi/cachedisk"
 publish = false
 
 [lib]
-name = "nasdisk_app"
+name = "cachedisk_app"
 path = "src/lib.rs"
 
 [[bin]]
-name = "nasdisk-app"
+name = "cachedisk-app"
 path = "src/main.rs"
 
 [dependencies]

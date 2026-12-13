@@ -1,13 +1,18 @@
-//! What the app knows about drives and disks: read from `nasdisk drives
-//! --json`, `nasdisk local-disks --json` and the drives' status files.
+//! What the app knows about drives and disks: read from `cachedisk drives
+//! --json`, `cachedisk local-disks --json` and the drives' status files.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-/// `nasdisk drives --json`.
-#[derive(Clone, Debug, Default, Deserialize)]
+/// `cachedisk drives --json`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct DriveList {
     pub drives: Vec<DriveInfo>,
+    /// The drives set up while cachedisk was called nasdisk (up to 0.2),
+    /// which `cachedisk migrate` moves: their names. Older cachedisk
+    /// programs do not say.
+    #[serde(default)]
+    pub nasdisk_drives: Vec<String>,
 }
 
 /// One drive installed as a service.
@@ -22,7 +27,7 @@ pub struct DriveInfo {
     pub pid: Option<u32>,
     pub start_at_boot: Option<bool>,
     /// Whether this account mounts and unmounts it without administrator
-    /// rights (older nasdisk programs do not say: they need them).
+    /// rights (older cachedisk programs do not say: they need them).
     pub mount_without_admin: bool,
     /// The configuration file.
     pub config: Option<String>,
@@ -83,7 +88,7 @@ pub struct Volume {
     pub free_bytes: Option<u64>,
 }
 
-/// `nasdisk local-disks --json`.
+/// `cachedisk local-disks --json`.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct LocalDiskList {
     pub disks: Vec<LocalDisk>,
@@ -262,22 +267,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_what_nasdisk_drives_prints() {
+    fn reads_what_cachedisk_drives_prints() {
         let json = r#"{
   "drives": [
     {
       "name": "games",
-      "service": "nasdisk-games",
+      "service": "cachedisk-games",
       "service_state": "running",
       "pid": 4242,
       "start_at_boot": true,
-      "config": "C:\\ProgramData\\nasdisk\\games.conf",
-      "config_error": "cannot read C:\\ProgramData\\nasdisk\\games.conf: Access is denied. (os error 5)",
+      "config": "C:\\ProgramData\\cachedisk\\games.conf",
+      "config_error": "cannot read C:\\ProgramData\\cachedisk\\games.conf: Access is denied. (os error 5)",
       "settings": null,
-      "status_path": "C:\\ProgramData\\nasdisk\\games.status",
+      "status_path": "C:\\ProgramData\\cachedisk\\games.status",
       "status": {
         "cache_filled_bytes": 1099511627776,
-        "cache_path": "C:\\ProgramData\\nasdisk\\games-cache.bin",
+        "cache_path": "C:\\ProgramData\\cachedisk\\games-cache.bin",
         "cache_size_bytes": 1099511627776,
         "drive": "logged in, disk 5",
         "log_unsent_bytes": 1288490188,
@@ -324,12 +329,19 @@ mod tests {
         assert_eq!(list.drives[0].name, "x");
         assert!(list.drives[0].status.is_none());
         assert!(list.drives[0].volumes.is_empty());
+        assert!(list.nasdisk_drives.is_empty());
+    }
+
+    #[test]
+    fn lists_the_drives_nasdisk_set_up() {
+        let list: DriveList = serde_json::from_str(r#"{"drives": [], "nasdisk_drives": ["games", "media"]}"#).unwrap();
+        assert_eq!(list.nasdisk_drives, ["games", "media"]);
     }
 
     #[test]
     fn reads_a_status_file() {
         let st = Status::parse(
-            "# nasdisk status\nname = games\nstate = waiting for the NAS volume\nupdated_unix = 100\n\
+            "# cachedisk status\nname = games\nstate = waiting for the NAS volume\nupdated_unix = 100\n\
              log_unsent_bytes = 5\nstop_refused = 2026-12-12 10:00:00 UTC: explorer.exe has the drive open\n",
         );
         assert_eq!(st.state, "waiting for the NAS volume");
@@ -339,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_what_nasdisk_local_disks_prints() {
+    fn reads_what_cachedisk_local_disks_prints() {
         let json = r#"{"disks":[{"root":"C:\\","label":"Windows","file_system":"NTFS","size_bytes":2000,
             "free_bytes":1000,"device":"PhysicalDrive0","model":"Samsung SSD 990 PRO 2TB","bus":"NVMe",
             "kind":"ssd","unsuitable":null}]}"#;
@@ -349,7 +361,7 @@ mod tests {
     }
 }
 
-/// A line of `nasdisk games --json`: a game with its size (all of them
+/// A line of `cachedisk games --json`: a game with its size (all of them
 /// first), then how much of a game is on the SSD, notes, and the end.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "event", rename_all = "lowercase")]
@@ -361,7 +373,7 @@ pub enum GameLine {
         #[serde(default)]
         games: u64,
     },
-    /// A line of a newer nasdisk.
+    /// A line of a newer cachedisk.
     #[serde(other)]
     Other,
 }
@@ -400,7 +412,7 @@ pub struct GameShare {
     pub read_files: u64,
 }
 
-/// Something nasdisk games could not do (count a library's games, read a
+/// Something cachedisk games could not do (count a library's games, read a
 /// manifest).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -410,7 +422,7 @@ pub struct GameNote {
     pub text: String,
 }
 
-/// `nasdisk nas-find --json`.
+/// `cachedisk nas-find --json`.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct NasFind {
@@ -429,7 +441,7 @@ pub struct FoundVolume {
     pub serial: Option<String>,
     pub thin: bool,
     pub contents: Option<FoundContents>,
-    /// Why nasdisk could not look at it.
+    /// Why cachedisk could not look at it.
     pub error: Option<String>,
 }
 
@@ -437,9 +449,9 @@ pub struct FoundVolume {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct FoundContents {
-    /// blank, nasdisk or other.
+    /// blank, cachedisk or other.
     pub kind: String,
-    /// A nasdisk volume's label.
+    /// A cachedisk volume's label.
     pub label: String,
     /// What other data looks like: "an NTFS file system".
     pub what: String,
@@ -450,7 +462,7 @@ mod game_tests {
     use super::*;
 
     #[test]
-    fn reads_what_nasdisk_games_prints() {
+    fn reads_what_cachedisk_games_prints() {
         let lines = [
             r#"{"event":"game","drive":"games","library":"G:\\SteamLibrary","appid":1938090,"name":"Call of Duty®","installdir":"Call of Duty HQ","size":166106710016,"last_played":1797000000,"installed":true,"state_flags":4,"folders":["G:\\SteamLibrary\\steamapps\\common\\Call of Duty HQ"]}"#,
             r#"{"event":"note","drive":"games","library":"G:\\SteamLibrary","text":"access denied"}"#,

@@ -7,7 +7,7 @@ pub use crate::icon::Icon;
 use crate::model::{DriveInfo, Prefetch, Status};
 use crate::view::{self, drive_view, Health};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A drive in the tray's menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub struct TrayDrive {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayView {
     pub icon: Icon,
-    /// The text where the pointer rests on the icon: `nasdisk`, then a
+    /// The text where the pointer rests on the icon: `cachedisk`, then a
     /// line per drive.
     pub tooltip: String,
     pub drives: Vec<TrayDrive>,
@@ -95,7 +95,7 @@ pub fn tray_view(drives: &[DriveInfo], now: u64) -> TrayView {
 pub fn error_view(error: &str) -> TrayView {
     TrayView {
         icon: Icon::Problem,
-        tooltip: clip(&format!("nasdisk cannot list the drives: {error}"), TOOLTIP_MAX),
+        tooltip: clip(&format!("$disk cannot list the drives: {error}"), TOOLTIP_MAX),
         drives: Vec::new(),
     }
 }
@@ -120,13 +120,13 @@ pub fn clip(text: &str, max: usize) -> String {
     out
 }
 
-/// `nasdisk`, then `Games (G:): Mounted` per drive, as many whole lines as
+/// `cachedisk`, then `Games (G:): Mounted` per drive, as many whole lines as
 /// fit.
 fn tooltip(drives: &[TrayDrive]) -> String {
     if drives.is_empty() {
-        return "nasdisk: no drives yet".into();
+        return "$disk: no drives yet".into();
     }
-    let mut text = String::from("nasdisk");
+    let mut text = String::from("$disk");
     for (i, d) in drives.iter().enumerate() {
         let line = format!("\n{}: {}", d.title, d.state);
         let more = drives.len() - i - 1;
@@ -223,7 +223,7 @@ impl Watch {
                 out.push(Notice {
                     title: format!("{} cannot reach the NAS", v.title),
                     body: "Writes, and reads of what the cache holds, go on. Other reads wait until the NAS is \
-                           back. nasdisk keeps trying."
+                           back. $disk keeps trying."
                         .into(),
                     icon: Icon::Waiting,
                 });
@@ -248,8 +248,8 @@ impl Watch {
                 out.push(Notice {
                     title: format!("{} stopped", v.title),
                     body: why.map_or_else(
-                        || "Its service failed. Open nasdisk to see more.".into(),
-                        |e| format!("{}. Open nasdisk to see more.", e.trim_end_matches('.')),
+                        || "Its service failed. Open $disk to see more.".into(),
+                        |e| format!("{}. Open $disk to see more.", e.trim_end_matches('.')),
                     ),
                     icon: Icon::Problem,
                 });
@@ -259,7 +259,7 @@ impl Watch {
             if stuck && !told.stuck {
                 out.push(Notice {
                     title: format!("{} is not responding", v.title),
-                    body: "It has not reported for a while: nasdisk may be stuck. Open nasdisk to see more.".into(),
+                    body: "It has not reported for a while: $disk may be stuck. Open $disk to see more.".into(),
                     icon: Icon::Problem,
                 });
             }
@@ -314,7 +314,7 @@ impl Watch {
                     title: format!("Prefetch of {} failed", p.label),
                     body: match p.text.rsplit_once(" (") {
                         Some((_, why)) => format!("{title}: {}.", why.trim_end_matches(')')),
-                        None => "Open nasdisk to see more.".into(),
+                        None => "Open $disk to see more.".into(),
                     },
                     icon: Icon::Waiting,
                 }),
@@ -377,7 +377,7 @@ pub enum Does {
     Open(String),
     Mount(String),
     Unmount(String),
-    /// Opens the nasdisk window.
+    /// Opens the cachedisk window.
     Window,
     /// Notifications about problems on or off.
     Notify(bool),
@@ -400,7 +400,7 @@ fn place(at: &str) -> &str {
 }
 
 /// The menu: a line per drive, with its own menu (Open, Mount or Unmount),
-/// then Open nasdisk, the two switches and Quit. `busy` has the drives with
+/// then Open $disk, the two switches and Quit. `busy` has the drives with
 /// a mount or unmount on its way, and what to say meanwhile.
 pub fn menu(v: &TrayView, s: Settings, start_at_sign_in: bool, busy: &BTreeMap<String, String>) -> Vec<Item> {
     let mut items = Vec::new();
@@ -432,7 +432,7 @@ pub fn menu(v: &TrayView, s: Settings, start_at_sign_in: bool, busy: &BTreeMap<S
         items.push(Item::Submenu { label: d.title.clone(), state, items: lines });
     }
     items.push(Item::Separator);
-    items.push(Item::Choice { label: "Open nasdisk".into(), does: Does::Window, checked: None, default: true });
+    items.push(Item::Choice { label: "Open $disk".into(), does: Does::Window, checked: None, default: true });
     items.push(Item::Separator);
     items.push(Item::Choice {
         label: "Notify me about problems".into(),
@@ -482,7 +482,7 @@ pub fn menu_text(items: &[Item]) -> String {
 /// What the tray says the first time it runs: where to find it.
 pub fn welcome() -> Notice {
     Notice {
-        title: "nasdisk is by the clock".into(),
+        title: "$disk is by the clock".into(),
         body: "Windows may keep its icon under the ^ arrow in the taskbar. Drag it next to the clock to keep your \
                drives in sight."
             .into(),
@@ -492,7 +492,7 @@ pub fn welcome() -> Notice {
 
 /// The tray's settings for this account: `notify = yes|no` and `welcomed =
 /// yes|no` in
-/// `nasdisk/app.conf` under the account's settings folder (`%APPDATA%` on
+/// `cachedisk/app.conf` under the account's settings folder (`%APPDATA%` on
 /// Windows, `$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application
 /// Support` on macOS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -521,7 +521,26 @@ impl Settings {
                 .map(PathBuf::from)
                 .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?
         };
-        Some(dir.join("nasdisk").join("app.conf"))
+        Some(dir.join("cachedisk").join("app.conf"))
+    }
+
+    /// Moves the settings nasdisk (as cachedisk was called up to 0.2) saved,
+    /// `nasdisk/app.conf` in the same settings folder, to [`Settings::path`],
+    /// unless settings are there already.
+    pub fn move_old() {
+        let Some(path) = Settings::path() else { return };
+        let Some(old) = path.parent().and_then(Path::parent).map(|d| d.join("nasdisk").join("app.conf")) else {
+            return;
+        };
+        if path.exists() || !old.is_file() {
+            return;
+        }
+        if path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::rename(&old, &path).is_ok() {
+            // The folder goes too, unless it holds something else.
+            if let Some(dir) = old.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
     }
 
     /// The settings saved, or the defaults.
@@ -551,7 +570,7 @@ impl Settings {
         }
         let yes = |b: bool| if b { "yes" } else { "no" };
         let text = format!(
-            "# The nasdisk app's settings for this account.\nnotify = {}\nwelcomed = {}\n",
+            "# The $disk app's settings for this account.\nnotify = {}\nwelcomed = {}\n",
             yes(self.notify),
             yes(self.welcomed)
         );
@@ -578,7 +597,7 @@ mod tests {
         };
         DriveInfo {
             name: name.into(),
-            service: format!("nasdisk-{name}"),
+            service: format!("cachedisk-{name}"),
             service_state: state.into(),
             status: Some(status),
             volumes: vec![Volume {
@@ -620,7 +639,7 @@ mod tests {
             "icon: sending\n\
              drive: games | Games (G:) | Mounted, 1.2 GiB on its way to the NAS | open G:\\, unmount\n\
              drive: scratch | Scratch (S:) | Unmounted | mount\n\
-             tooltip: nasdisk\n\
+             tooltip: $disk\n\
              tooltip: Games (G:): Mounted, 1.2 GiB on its way to the NAS\n\
              tooltip: Scratch (S:): Unmounted\n"
         );
@@ -636,7 +655,7 @@ mod tests {
         let t = tray_view(&drives, NOW).tooltip;
         assert!(t.encode_utf16().count() <= TOOLTIP_MAX, "{t}");
         assert!(t.ends_with(" more"), "{t}");
-        assert!(t.lines().all(|l| l == "nasdisk" || l.contains("on its way") || l.ends_with(" more")), "{t}");
+        assert!(t.lines().all(|l| l == "$disk" || l.contains("on its way") || l.ends_with(" more")), "{t}");
     }
 
     #[test]
@@ -664,7 +683,7 @@ mod tests {
         failed.status.as_mut().unwrap().error = Some("the NAS volume is gone.".into());
         let n = w.look(&[failed.clone()], NOW);
         assert_eq!(n[0].title, "Games (G:) stopped");
-        assert_eq!(n[0].body, "the NAS volume is gone. Open nasdisk to see more.");
+        assert_eq!(n[0].body, "the NAS volume is gone. Open $disk to see more.");
         assert_eq!(n[0].icon, Icon::Problem);
         assert!(w.look(&[failed], NOW).is_empty());
         // Not responding, once.
@@ -689,7 +708,7 @@ mod tests {
              Scratch (S:): Unmounted >\n\
              \x20   Mount\n\
              ---\n\
-             Open nasdisk (default)\n\
+             Open $disk (default)\n\
              ---\n\
              [x] Notify me about problems\n\
              [x] Start when I sign in\n\
@@ -717,9 +736,9 @@ mod tests {
         assert!(m.iter().any(|i| matches!(i, Item::Submenu { items, .. } if items.contains(&choice("Unmount", Does::Unmount("games".into()))))));
         // No drives, or none listed.
         assert!(menu_text(&menu(&tray_view(&[], NOW), on, true, &busy)).starts_with("(No drives yet)\n---\n"));
-        let e = error_view("cannot run nasdisk.exe: not found");
+        let e = error_view("cannot run cachedisk.exe: not found");
         assert_eq!(e.icon, Icon::Problem);
-        assert_eq!(e.tooltip, "nasdisk cannot list the drives: cannot run nasdisk.exe: not found");
+        assert_eq!(e.tooltip, "$disk cannot list the drives: cannot run cachedisk.exe: not found");
         assert!(menu_text(&menu(&e, on, true, &busy)).starts_with("(Cannot list the drives)\n"));
     }
 
@@ -768,7 +787,7 @@ mod tests {
     fn a_prefetch_under_way_shows_in_the_tooltip() {
         let v = tray_view(&[prefetching("running", 30 << 30, 10 << 30, 0)], NOW);
         assert_eq!(v.drives[0].state, "Mounted, prefetching Skyward Raid (40%)");
-        assert_eq!(v.tooltip, "nasdisk\nGames (G:): Mounted, prefetching Skyward Raid (40%)");
+        assert_eq!(v.tooltip, "$disk\nGames (G:): Mounted, prefetching Skyward Raid (40%)");
         assert_eq!(v.icon, Icon::Well);
         // 99% until it is done; nothing once it is.
         let v = tray_view(&[prefetching("running", (100 << 30) - (1 << 20), 0, 0)], NOW);

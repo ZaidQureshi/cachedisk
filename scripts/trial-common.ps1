@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Helpers shared by the nasdisk trial scripts (trial-read-cache.ps1 and
+    Helpers shared by the cachedisk trial scripts (trial-read-cache.ps1 and
     others). Dot-sourced; defines functions only.
 
 .DESCRIPTION
     The functions use the calling script's settings and state: $OutDir,
-    $Nasdisk, $DiskSpd, $ConfigDir, $ConfPath, $CachePath, $Name, $CacheSize,
+    $Cachedisk, $DiskSpd, $ConfigDir, $ConfPath, $CachePath, $Name, $CacheSize,
     the NAS and loopback settings ($Nas*, $Loop*, $VirtualBytes, $Zvol,
     $NasSsh), the $results, $notes and $failures lists, and $script:Io,
     $script:LogSize, $script:TrialName, $script:AllowAnyPid, $script:Serve,
@@ -47,27 +47,27 @@ function Invoke-Native([string]$Exe, [string[]]$ArgList) {
     return [pscustomobject]@{ Output = $out; ExitCode = $code }
 }
 
-# Runs nasdisk; logs its output; throws if it fails.
-function Invoke-Nasdisk([string[]]$ArgList, [switch]$AllowFailure) {
-    Write-Log ('nasdisk ' + ($ArgList -join ' '))
-    $r = Invoke-Native $Nasdisk $ArgList
+# Runs cachedisk; logs its output; throws if it fails.
+function Invoke-Cachedisk([string[]]$ArgList, [switch]$AllowFailure) {
+    Write-Log ('cachedisk ' + ($ArgList -join ' '))
+    $r = Invoke-Native $Cachedisk $ArgList
     foreach ($l in $r.Output) { Write-Log "  $l" }
-    if ($r.ExitCode -ne 0 -and -not $AllowFailure) { throw "nasdisk $($ArgList[0]) failed (exit $($r.ExitCode))" }
+    if ($r.ExitCode -ne 0 -and -not $AllowFailure) { throw "cachedisk $($ArgList[0]) failed (exit $($r.ExitCode))" }
     return $r
 }
 
 # Keeps a click in the console window from pausing the script.
 function Disable-QuickEdit {
     try {
-        Add-Type -Namespace NasdiskTrial -Name ConsoleMode -MemberDefinition @'
+        Add-Type -Namespace CachediskTrial -Name ConsoleMode -MemberDefinition @'
 [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr h, out uint mode);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr h, uint mode);
 '@
-        $h = [NasdiskTrial.ConsoleMode]::GetStdHandle(-10)
+        $h = [CachediskTrial.ConsoleMode]::GetStdHandle(-10)
         [uint32]$mode = 0
-        if ([NasdiskTrial.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
-            $null = [NasdiskTrial.ConsoleMode]::SetConsoleMode($h, [uint32](($mode -band 0xFFBF) -bor 0x80))
+        if ([CachediskTrial.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
+            $null = [CachediskTrial.ConsoleMode]::SetConsoleMode($h, [uint32](($mode -band 0xFFBF) -bor 0x80))
         }
     } catch {
         Write-Log "Could not turn QuickEdit off: $($_.Exception.Message)"
@@ -88,7 +88,7 @@ function Read-SharedText([string]$Path) {
     }
 }
 
-# Parses sizes the way nasdisk does: 512, 64K, 48G, 2T (powers of 2).
+# Parses sizes the way cachedisk does: 512, 64K, 48G, 2T (powers of 2).
 function ConvertFrom-Size([string]$Size) {
     $m = [regex]::Match($Size.Trim(), '^(\d+)\s*([KMGT]?)(i?B)?$', 'IgnoreCase')
     if (-not $m.Success) { throw "Bad size '$Size'" }
@@ -114,6 +114,18 @@ function Get-ConnectedSession([string]$Node) {
 }
 
 # Returns the session's disk after checking what it is. Never changes it.
+# A drive's disk vendor, from its serial number: CACHEDSK for a drive with
+# cachedisk's names, NASDISK for one set up before the rename (names in the
+# configuration).
+function Get-DriveVendor([string]$Serial) {
+    if ($Serial -like 'CACHEDISK*') { 'CACHEDSK' } else { 'NASDISK' }
+}
+
+# Whether a disk's friendly name is a drive's (either vendor).
+function Test-DriveDisk($Disk) {
+    return ([string]$Disk.FriendlyName) -match '^(CACHEDSK|NASDISK)'
+}
+
 function Get-CheckedDisk($Session, [long]$SizeBytes, [string]$Serial, [string]$Vendor) {
     $disk = $null
     for ($i = 0; $i -lt 60 -and -not $disk; $i++) {
@@ -172,7 +184,7 @@ function Connect-Loop {
         -AuthenticationType ONEWAYCHAP -ChapUsername $LoopUser -ChapSecret $secret -IsPersistent $false | Out-Null
     $session = @(Get-ConnectedSession $LoopIqn)
     if ($session.Count -eq 0) { throw "No session to $LoopIqn after login" }
-    $disk = Get-CheckedDisk -Session $session[0] -SizeBytes $VirtualBytes -Serial $script:Serve.Serial -Vendor 'NASDISK'
+    $disk = Get-CheckedDisk -Session $session[0] -SizeBytes $VirtualBytes -Serial $script:Serve.Serial -Vendor (Get-DriveVendor $script:Serve.Serial)
     if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }
     if ($disk.IsReadOnly) { Set-Disk -Number $disk.Number -IsReadOnly $false }
     return Get-Disk -Number $disk.Number
@@ -188,7 +200,7 @@ function Wait-TaskManagerClosed([int]$TimeoutSec = 600) {
     while (@(Get-Process -Name Taskmgr -ErrorAction SilentlyContinue).Count -gt 0) {
         if (-not $told) {
             Write-Log ('Task Manager is open. Please close it: it holds every disk open, so Windows would refuse to ' +
-                'log out of the nasdisk drive. Waiting for it to close...')
+                'log out of the cachedisk drive. Waiting for it to close...')
             $told = $true
         }
         if ((Get-Date) -gt $deadline) { throw 'Task Manager is still open; close it and run this again' }
@@ -220,7 +232,7 @@ function Disconnect-Loop {
         Wait-TaskManagerClosed
         if ($script:Drive) { try { Write-VolumeCache -DriveLetter $script:Drive } catch { } }
         $loopDisk = Get-Disk -iSCSISession $s[0] -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($loopDisk -and -not $loopDisk.IsOffline -and ([string]$loopDisk.FriendlyName) -like 'NASDISK*') {
+        if ($loopDisk -and -not $loopDisk.IsOffline -and (Test-DriveDisk $loopDisk)) {
             Set-Disk -Number $loopDisk.Number -IsOffline $true
         }
     }
@@ -238,7 +250,7 @@ function Disconnect-Loop {
             if (-not $veto) {
                 $veto = Get-RemovalVeto $started
                 if ($veto) {
-                    Add-Note "Logout refused: Windows says $veto has the nasdisk drive open"
+                    Add-Note "Logout refused: Windows says $veto has the cachedisk drive open"
                     if ($veto -match '^Taskmgr') {
                         Wait-TaskManagerClosed
                         $deadline = (Get-Date).AddSeconds(60)
@@ -270,7 +282,7 @@ function Clear-StaleLoopSession {
     foreach ($s in $stale) {
         Add-Note "Logging out a leftover session to $LoopIqn (connected: $($s.IsConnected))"
         $d = Get-Disk -iSCSISession $s -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($d -and -not $d.IsOffline -and ([string]$d.FriendlyName) -like 'NASDISK*') {
+        if ($d -and -not $d.IsOffline -and (Test-DriveDisk $d)) {
             Set-Disk -Number $d.Number -IsOffline $true
         }
         try {
@@ -300,11 +312,12 @@ function Clear-StaleLoopSession {
 # (write-back) when cache-create makes it.
 function Write-Config {
     $lines = @(
-        "# nasdisk trial, written by $($script:TrialName) on $(Get-Date -Format s)",
+        "# cachedisk trial, written by $($script:TrialName) on $(Get-Date -Format s)",
         "nas_serial = $NasSerial",
         "cache_path = $CachePath",
         "cache_size = $CacheSize",
         "name = $Name",
+        'names = cachedisk',
         "chap_user = $LoopUser",
         "chap_secret_file = $LoopChapFile",
         "io = $($script:Io)",
@@ -322,9 +335,9 @@ function Start-Serve([string]$Tag) {
         throw "Something already listens on ${LoopPortal}:$LoopPort (a RAM disk target or another serve?); stop it first"
     }
     $log = Join-Path $OutDir "serve-$Tag.log"
-    Write-Log "Starting nasdisk serve ($Tag), log $log"
+    Write-Log "Starting cachedisk serve ($Tag), log $log"
     $script:StatsSeen = 0
-    $p = Start-Process -FilePath $Nasdisk -ArgumentList @('serve', '-c', $ConfPath) -WindowStyle Hidden -PassThru `
+    $p = Start-Process -FilePath $Cachedisk -ArgumentList @('serve', '-c', $ConfPath) -WindowStyle Hidden -PassThru `
         -RedirectStandardError $log -RedirectStandardOutput "$log.out"
     $null = $p.Handle # keeps ExitCode readable after the process ends
     # Known at once, so that a failure from here on still stops it.
@@ -335,7 +348,7 @@ function Start-Serve([string]$Tag) {
         while (-not $serial) {
             Start-Sleep -Milliseconds 250
             $text = Read-SharedText $log
-            $m = [regex]::Match($text, 'serving \S+ \(serial (NASDISK[0-9A-F]+)\)')
+            $m = [regex]::Match($text, 'serving \S+ \(serial ((?:CACHEDISK|NASDISK)[0-9A-F]+)\)')
             if ($m.Success) { $serial = $m.Groups[1].Value; break }
             if ($p.HasExited) { throw "serve exited with code $($p.ExitCode):`r`n$text" }
             if ((Get-Date) -gt $deadline) { throw "serve did not start within 120 s:`r`n$text" }
@@ -360,7 +373,7 @@ function Stop-Serve {
     if (-not $s) { return }
     $script:Serve = $null
     if (-not $s.Process.HasExited) {
-        $null = Invoke-Nasdisk @('stop', '-c', $ConfPath) -AllowFailure
+        $null = Invoke-Cachedisk @('stop', '-c', $ConfPath) -AllowFailure
         if (-not $s.Process.WaitForExit(90000)) {
             Write-Log 'serve did not stop within 90 s; killing it (the next start will be cold)'
             Stop-Process -Id $s.Process.Id -Force
@@ -410,7 +423,7 @@ function Mount-TrialVolume($Disk) {
         # Format before assigning a letter, so Explorer does not offer to
         # format a raw volume.
         $p = New-Partition -DiskNumber $n -UseMaximumSize
-        Format-Volume -Partition $p -FileSystem NTFS -AllocationUnitSize 16384 -NewFileSystemLabel 'nasdisk-trial' `
+        Format-Volume -Partition $p -FileSystem NTFS -AllocationUnitSize 16384 -NewFileSystemLabel 'cachedisk-trial' `
             -Confirm:$false | Out-Null
         $p | Add-PartitionAccessPath -AssignDriveLetter
     }
@@ -578,12 +591,12 @@ function Wait-ZvolSettled {
     return $last
 }
 
-# Reads every file under $Dir with nasdisk read-tree, unbuffered (from the
+# Reads every file under $Dir with cachedisk read-tree, unbuffered (from the
 # drive, not Windows' file cache), $Threads files at a time, and records the
 # rate. Unlike the hash checks, it shows what parallel readers such as a
 # game loading its files get from the drive.
 function Invoke-ReadTree([string]$Label, [string]$Dir, [int]$Threads) {
-    $r = Invoke-Nasdisk @('read-tree', '--unbuffered', '--threads', "$Threads", $Dir) -AllowFailure
+    $r = Invoke-Cachedisk @('read-tree', '--unbuffered', '--threads', "$Threads", $Dir) -AllowFailure
     $line = @($r.Output | Where-Object { $_ -match '^read-tree ' } | Select-Object -Last 1)
     if ($r.ExitCode -ne 0 -or $line.Count -eq 0) {
         $failures.Add("${Label}: read-tree failed (exit $($r.ExitCode))")
@@ -626,7 +639,7 @@ function Invoke-CacheReadBench {
         Invoke-DiskSpdFile ('cache file 4K random reads ' + ($spec -join ' ')) $CachePath (@('-f2G', '-r', '-b4K', '-w0') + $spec) 10 2
     }
     foreach ($benchArgs in @(@('--threads', '8'), @('--threads', '1', '--seconds', '5'), @('--threads', '32', '--mode', 'overlapped'))) {
-        $r = Invoke-Nasdisk (@('bench-read', $CachePath) + $benchArgs) -AllowFailure
+        $r = Invoke-Cachedisk (@('bench-read', $CachePath) + $benchArgs) -AllowFailure
         foreach ($l in @($r.Output | Where-Object { $_ -match 'IOPS|FAILED' })) {
             Add-Note ('bench-read {0}: {1}' -f ($benchArgs -join ' '), $l.Trim())
         }
@@ -737,9 +750,9 @@ function Wait-Reconnected([int]$TimeoutSec = 90) {
     }
 }
 
-# The image header's dirty flag, from nasdisk image-info (serve stopped).
+# The image header's dirty flag, from cachedisk image-info (serve stopped).
 function Test-ImageDirty {
-    $r = Invoke-Nasdisk @('image-info', '-c', $ConfPath)
+    $r = Invoke-Cachedisk @('image-info', '-c', $ConfPath)
     $line = @($r.Output | Where-Object { $_ -match '^\s*dirty:\s*(true|false)' })
     if ($line.Count -ne 1) { throw 'image-info did not show the dirty flag' }
     return ($line[0] -match 'true')
@@ -875,7 +888,7 @@ function New-DataFile([string]$Path, [int]$MiB) {
     Write-Log ('Wrote {0} ({1} MiB) in {2:N1} s' -f $Path, $MiB, $sw.Elapsed.TotalSeconds)
 }
 
-# Makes a file whose data was never written through nasdisk: its clusters
+# Makes a file whose data was never written through cachedisk: its clusters
 # hold whatever the NAS volume holds there, so reading it goes to the NAS
 # (nothing of it is in the cache or the write log).
 function New-UnwrittenFile([string]$Path, [long]$Bytes) {

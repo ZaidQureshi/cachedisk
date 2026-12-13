@@ -1,7 +1,7 @@
 # Signing the Windows binary
 
-`nasdisk.exe` is signed with [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/quickstart)
-(formerly Trusted Signing). nasdisk has no kernel driver, so the signature only
+`cachedisk.exe` is signed with [Azure Artifact Signing](https://learn.microsoft.com/azure/artifact-signing/quickstart)
+(formerly Trusted Signing). \$disk has no kernel driver, so the signature only
 sets the publisher shown by Windows and helps SmartScreen reputation. It is not
 needed for the program to run.
 
@@ -27,7 +27,7 @@ on every system, carries a GitHub build provenance attestation; see
 
 ```
 cargo build --release
-scripts\sign-windows.ps1 -Path target\release\nasdisk.exe -Dlib <path to Azure.CodeSigning.Dlib.dll>
+scripts\sign-windows.ps1 -Path target\release\cachedisk.exe -Dlib <path to Azure.CodeSigning.Dlib.dll>
 ```
 
 The script signs with SHA-256, adds a Microsoft RFC 3161 timestamp, then checks

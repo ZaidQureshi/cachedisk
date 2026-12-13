@@ -1,31 +1,31 @@
-//! `nasdisk-app [--demo] [--uninstall]`: the window; `nasdisk-app --tray`:
+//! `cachedisk-app [--demo] [--uninstall]`: the window; `cachedisk-app --tray`:
 //! the icon by the clock (Windows).
 
 // No console window behind the app on Windows (debug builds keep one, for
 // their messages).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use cachedisk_app::app::Screen;
+use cachedisk_app::backend::{Backend, Demo, System};
+use cachedisk_app::{icon, theme, tray, App, Window};
 use eframe::egui;
-use nasdisk_app::app::Screen;
-use nasdisk_app::backend::{Backend, Demo, System};
-use nasdisk_app::{icon, theme, tray, App, Window};
 use std::sync::Arc;
 
-const USAGE: &str = "Usage: nasdisk-app [--demo] [--uninstall | --tray | --tray-model]
+const USAGE: &str = "Usage: cachedisk-app [--demo] [--uninstall | --tray | --tray-model]
 
-The nasdisk app: set up, mount and unmount nasdisk drives.
+The $disk app: set up, mount and unmount $disk drives.
 
   --demo        Show made-up drives; nothing on this computer changes
-  --uninstall   Open at Uninstall nasdisk (as Installed apps does)
-  --tray        Show nasdisk by the clock (Windows): how each drive is doing,
+  --uninstall   Open at Uninstall $disk (as Installed apps does)
+  --tray        Show $disk by the clock (Windows): how each drive is doing,
                 a menu to mount and unmount, notifications about problems
   --tray-model  Print what the icon by the clock shows, and exit
   -V, --version Print the version
   -h, --help    Print this help
 
-The app runs the nasdisk program beside it (or NASDISK_BIN, or the one
-nasdisk installs) and asks for administrator permission for each change.
-Run from where it was unzipped, it offers to install itself and nasdisk.
+The app runs the cachedisk program beside it (or CACHEDISK_BIN, or the one
+cachedisk installs) and asks for administrator permission for each change.
+Run from where it was unzipped, it offers to install itself and cachedisk.
 ";
 
 fn main() {
@@ -49,7 +49,7 @@ fn main() {
             "--restart" => restart = true,
             "--smoke-test" => smoke_test = true,
             "-V" | "--version" => {
-                println!("nasdisk-app {}", env!("CARGO_PKG_VERSION"));
+                println!("cachedisk-app {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "-h" | "--help" => {
@@ -67,7 +67,7 @@ fn main() {
         // instead of hanging it.
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(120));
-            eprintln!("nasdisk-app: the smoke test did not end within 2 minutes");
+            eprintln!("cachedisk-app: the smoke test did not end within 2 minutes");
             std::process::exit(3);
         });
     }
@@ -77,11 +77,16 @@ fn main() {
         match backend.drives() {
             Ok(d) => print!("{}", tray::model_text(&tray::tray_view(&d, now))),
             Err(e) => {
-                eprintln!("nasdisk-app: cannot list the drives: {e}");
+                eprintln!("cachedisk-app: cannot list the drives: {e}");
                 std::process::exit(1);
             }
         }
         return;
+    }
+    // Settings this account kept while cachedisk was called nasdisk (up to
+    // 0.2) move once.
+    if !demo && !smoke_test {
+        cachedisk_app::backend::move_nasdisk_settings();
     }
     if tray {
         run_tray(backend, demo, restart, smoke_test);
@@ -92,7 +97,7 @@ fn main() {
     let _window = if demo || uninstall || smoke_test {
         None
     } else {
-        match nasdisk_app::tray_windows::window_instance() {
+        match cachedisk_app::tray_windows::window_instance() {
             Some(i) => Some(i),
             None => return,
         }
@@ -102,12 +107,12 @@ fn main() {
     #[cfg(windows)]
     if !demo && !smoke_test && backend.tray_state().is_some() {
         if let Ok(exe) = std::env::current_exe() {
-            nasdisk_app::tray_windows::start_if_wanted(&exe);
+            cachedisk_app::tray_windows::start_if_wanted(&exe);
         }
     }
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(if demo { "nasdisk (demo)" } else { "nasdisk" })
-        .with_app_id("nasdisk")
+        .with_title(if demo { "$disk (demo)" } else { "$disk" })
+        .with_app_id("io.github.zaidqureshi.cachedisk")
         .with_inner_size([900.0, 720.0])
         .with_min_inner_size([640.0, 480.0]);
     // On Windows the window's icons are set once it is there, drawn at the
@@ -121,14 +126,14 @@ fn main() {
     });
     let options = eframe::NativeOptions { viewport, wgpu_options: light_graphics(), ..Default::default() };
     let result = eframe::run_native(
-        "nasdisk",
+        "cachedisk",
         options,
         Box::new(move |cc| {
             #[cfg(windows)]
             {
                 use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
                 if let Ok(RawWindowHandle::Win32(w)) = cc.window_handle().map(|h| h.as_raw()) {
-                    nasdisk_app::tray_windows::set_window_icons(w.hwnd.get());
+                    cachedisk_app::tray_windows::set_window_icons(w.hwnd.get());
                 }
             }
             theme::install(&cc.egui_ctx);
@@ -140,9 +145,9 @@ fn main() {
         }),
     );
     if let Err(e) = result {
-        let text = format!("The nasdisk window cannot open: {e}");
+        let text = format!("The $disk window cannot open: {e}");
         if smoke_test {
-            eprintln!("nasdisk-app: {text}");
+            eprintln!("cachedisk-app: {text}");
         } else {
             fail(&text);
         }
@@ -154,10 +159,10 @@ fn main() {
 fn run_tray(backend: Arc<dyn Backend>, demo: bool, restart: bool, smoke_test: bool) {
     #[cfg(windows)]
     {
-        let opts = nasdisk_app::tray_windows::Options { restart, smoke_test, demo };
-        if let Err(e) = nasdisk_app::tray_windows::run(backend, opts) {
+        let opts = cachedisk_app::tray_windows::Options { restart, smoke_test, demo };
+        if let Err(e) = cachedisk_app::tray_windows::run(backend, opts) {
             if smoke_test {
-                eprintln!("nasdisk-app: {e}");
+                eprintln!("cachedisk-app: {e}");
             } else {
                 fail(&e);
             }
@@ -202,10 +207,10 @@ fn fail(text: &str) {
             fn MessageBoxW(window: *mut std::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
         }
         let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
-        let (t, c) = (wide(text), wide("nasdisk"));
+        let (t, c) = (wide(text), wide("$disk"));
         const MB_ICONERROR: u32 = 0x10;
         // SAFETY: NUL-terminated strings; no owner window.
         unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_ICONERROR) };
     }
-    eprintln!("nasdisk-app: {text}");
+    eprintln!("cachedisk-app: {text}");
 }

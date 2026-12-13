@@ -1,11 +1,11 @@
 //! Where the app's facts come from and where its changes go: the real
-//! `nasdisk` program, or the demo (`--demo`), which makes up drives and
+//! `cachedisk` program, or the demo (`--demo`), which makes up drives and
 //! changes nothing on the computer.
 //!
 //! The app never has administrator rights. It reads through commands that
-//! need none (`nasdisk drives --json`, `nasdisk local-disks --json`) and
+//! need none (`cachedisk drives --json`, `cachedisk local-disks --json`) and
 //! the drives' status files, which everyone may read. Each change runs
-//! nasdisk once with administrator rights, which the system asks the person
+//! cachedisk once with administrator rights, which the system asks the person
 //! for (UAC on Windows, polkit on Linux, the password dialog on macOS).
 
 use crate::model::{
@@ -34,12 +34,12 @@ pub struct NasAddress {
 pub enum Contents {
     /// Nothing yet: zeros.
     Blank,
-    /// A nasdisk drive already, with its label.
-    Nasdisk(String),
+    /// A cachedisk drive already, with its label.
+    Cachedisk(String),
     /// Something else, which setting it up would erase: what it looks like
     /// ("an NTFS file system").
     Other(String),
-    /// nasdisk could not look at it: why.
+    /// cachedisk could not look at it: why.
     Unknown(String),
 }
 
@@ -49,7 +49,7 @@ pub struct NasVolume {
     /// The iSCSI target's name.
     pub target: String,
     pub size: u64,
-    /// Its SCSI serial number: how nasdisk finds it again.
+    /// Its SCSI serial number: how cachedisk finds it again.
     pub serial: String,
     pub contents: Contents,
     /// The drive on this computer that already uses it.
@@ -63,7 +63,7 @@ impl Default for Contents {
 }
 
 impl NasVolume {
-    /// Whether a new drive can be made from it: nasdisk finds it again by
+    /// Whether a new drive can be made from it: cachedisk finds it again by
     /// its serial number.
     pub fn usable(&self) -> bool {
         self.in_use_by.is_none() && !matches!(self.contents, Contents::Unknown(_)) && !self.serial.is_empty()
@@ -109,22 +109,22 @@ pub struct CacheChange {
     pub write_log: u64,
 }
 
-/// Where nasdisk is installed, and whether this copy of the app is the
+/// Where cachedisk is installed, and whether this copy of the app is the
 /// installed one (Windows).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Install {
     /// The folder this copy runs from.
     pub here: String,
-    /// Where nasdisk installs itself: `C:\Program Files\nasdisk`.
+    /// Where cachedisk installs itself: `C:\Program Files\cachedisk`.
     pub folder: String,
     /// This copy runs from there.
     pub is_installed: bool,
-    /// The version of the nasdisk beside this copy: what Install puts there.
+    /// The version of the cachedisk beside this copy: what Install puts there.
     pub version: Option<String>,
-    /// The version of the nasdisk there now, if there is one.
+    /// The version of the cachedisk there now, if there is one.
     pub installed_version: Option<String>,
-    /// The nasdisk there now is the one beside this copy, byte for byte.
-    pub same_nasdisk: bool,
+    /// The cachedisk there now is the one beside this copy, byte for byte.
+    pub same_cachedisk: bool,
     /// The app there now is this copy, byte for byte.
     pub same_app: bool,
 }
@@ -165,6 +165,17 @@ pub struct TrayState {
 pub trait Backend: Send + Sync {
     /// The drives installed on this computer.
     fn drives(&self) -> Result<Vec<DriveInfo>, String>;
+    /// The same, with the names of the drives set up while cachedisk was
+    /// called nasdisk (up to 0.2), which [`Backend::migrate`] moves.
+    fn drive_list(&self) -> Result<DriveList, String> {
+        self.drives().map(|drives| DriveList { drives, nasdisk_drives: Vec::new() })
+    }
+    /// Moves the drives set up by nasdisk to cachedisk (`cachedisk
+    /// migrate`), telling `progress` each step as it starts, and this
+    /// account's settings for the app with them.
+    fn migrate(&self, _progress: &dyn Fn(&str)) -> Result<String, String> {
+        Err("nothing that nasdisk set up is left to move".into())
+    }
     /// A drive's status file, read again.
     fn status(&self, path: &str) -> Result<Status, String>;
     /// Where a cache could go.
@@ -190,7 +201,7 @@ pub trait Backend: Send + Sync {
     /// the volume is bigger there. What it holds stays.
     fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String>;
     /// The Steam games on a drive being served, passed to `each` line by
-    /// line as `nasdisk games --json` prints them: every game with its size
+    /// line as `cachedisk games --json` prints them: every game with its size
     /// first, then how much of each is on the SSD.
     fn games(&self, _d: &DriveInfo, _each: &mut dyn FnMut(GameLine)) -> Result<(), String> {
         Ok(())
@@ -208,18 +219,18 @@ pub trait Backend: Send + Sync {
     fn folders(&self, path: &str) -> Result<Vec<String>, String> {
         list_folders(Path::new(path))
     }
-    /// Where nasdisk is installed and whether this copy is that one; `None`
+    /// Where cachedisk is installed and whether this copy is that one; `None`
     /// where the app does not install itself (the demo; Linux and macOS for
     /// now).
     fn install_state(&self) -> Option<Install> {
         None
     }
-    /// Puts nasdisk and the app in Program Files, with an entry in the Start
+    /// Puts cachedisk and the app in Program Files, with an entry in the Start
     /// menu and one under Installed apps.
     fn install(&self, _progress: &dyn Fn(&str)) -> Result<String, String> {
         Err("the app installs itself on Windows only, for now".into())
     }
-    /// Takes nasdisk and the app off this computer, once no drives are left.
+    /// Takes cachedisk and the app off this computer, once no drives are left.
     fn uninstall(&self, _progress: &dyn Fn(&str)) -> Result<String, String> {
         Err("the app uninstalls itself on Windows only, for now".into())
     }
@@ -258,30 +269,30 @@ pub trait Backend: Send + Sync {
 
 // ---------------------------------------------------------------- system --
 
-/// The real thing: the `nasdisk` program on this computer.
+/// The real thing: the `cachedisk` program on this computer.
 pub struct System {
-    nasdisk: PathBuf,
+    cachedisk: PathBuf,
 }
 
 impl System {
     pub fn new() -> System {
-        System { nasdisk: find_nasdisk() }
+        System { cachedisk: find_cachedisk() }
     }
 
     /// The program the app runs.
     pub fn program(&self) -> &Path {
-        &self.nasdisk
+        &self.cachedisk
     }
 
-    /// Runs nasdisk (without administrator rights) and returns what it
+    /// Runs cachedisk (without administrator rights) and returns what it
     /// printed.
     fn run(&self, args: &[&str]) -> Result<String, String> {
         self.run_with_input(args, None)
     }
 
-    /// Runs nasdisk with `input` on its standard input.
+    /// Runs cachedisk with `input` on its standard input.
     fn run_with_input(&self, args: &[&str], input: Option<&str>) -> Result<String, String> {
-        let mut cmd = Command::new(&self.nasdisk);
+        let mut cmd = Command::new(&self.cachedisk);
         cmd.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -290,19 +301,19 @@ impl System {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e}", self.cachedisk.display()))?;
         if let Some(mut stdin) = child.stdin.take() {
             if let Some(text) = input {
                 // A program that exits early closes the pipe: its error says why.
                 let _ = stdin.write_all(text.as_bytes());
             }
         }
-        let out = child.wait_with_output().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        let out = child.wait_with_output().map_err(|e| format!("cannot run {}: {e}", self.cachedisk.display()))?;
         if out.status.success() {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         } else {
             let err = String::from_utf8_lossy(&out.stderr);
-            Err(err.trim().trim_start_matches("nasdisk: ").to_string())
+            Err(err.trim().trim_start_matches("cachedisk: ").to_string())
         }
     }
 
@@ -310,7 +321,7 @@ impl System {
         d.config.as_deref().ok_or_else(|| format!("the service {} names no configuration file", d.service))
     }
 
-    /// `nasdisk mount` or `unmount` for the drive: as this account where it
+    /// `cachedisk mount` or `unmount` for the drive: as this account where it
     /// needs no administrator rights for them, else through the system's
     /// prompt.
     fn drive_request(&self, command: &str, d: &DriveInfo) -> Result<String, String> {
@@ -318,15 +329,15 @@ impl System {
         if d.mount_without_admin {
             self.run_request(command, &request)
         } else {
-            crate::elevate::run_with_request(&self.nasdisk, command, &request, &|_| {})
+            crate::elevate::run_with_request(&self.cachedisk, command, &request, &|_| {})
         }
     }
 
-    /// Runs `nasdisk COMMAND` as this account with a request on its
+    /// Runs `cachedisk COMMAND` as this account with a request on its
     /// standard input, and returns what its `done:` line says, or its
     /// `error:` line as the error.
     fn run_request(&self, command: &str, request: &str) -> Result<String, String> {
-        let mut cmd = Command::new(&self.nasdisk);
+        let mut cmd = Command::new(&self.cachedisk);
         cmd.arg(command).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -334,11 +345,11 @@ impl System {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e}", self.cachedisk.display()))?;
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(format!("{request}end\n").as_bytes());
         }
-        let out = child.wait_with_output().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        let out = child.wait_with_output().map_err(|e| format!("cannot run {}: {e}", self.cachedisk.display()))?;
         let mut outcome = crate::elevate::Outcome::default();
         outcome.take(&out.stdout, &|_| {});
         // What it said on its error output, for an error it gave no line for.
@@ -353,13 +364,13 @@ impl Default for System {
     }
 }
 
-/// The nasdisk program: `NASDISK_BIN`, else beside the app, else where
-/// nasdisk installs itself, else on the PATH.
-pub fn find_nasdisk() -> PathBuf {
-    if let Some(p) = std::env::var_os("NASDISK_BIN") {
+/// The cachedisk program: `CACHEDISK_BIN`, else beside the app, else where
+/// cachedisk installs itself, else on the PATH.
+pub fn find_cachedisk() -> PathBuf {
+    if let Some(p) = std::env::var_os("CACHEDISK_BIN") {
         return PathBuf::from(p);
     }
-    let exe = if cfg!(windows) { "nasdisk.exe" } else { "nasdisk" };
+    let exe = if cfg!(windows) { "cachedisk.exe" } else { "cachedisk" };
     if let Some(beside) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join(exe))) {
         if beside.is_file() {
             return beside;
@@ -367,10 +378,10 @@ pub fn find_nasdisk() -> PathBuf {
     }
     let installed = if cfg!(windows) {
         PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into()))
-            .join("nasdisk")
+            .join("cachedisk")
             .join(exe)
     } else {
-        PathBuf::from("/usr/local/bin/nasdisk")
+        PathBuf::from("/usr/local/bin/cachedisk")
     };
     if installed.is_file() {
         installed
@@ -379,7 +390,7 @@ pub fn find_nasdisk() -> PathBuf {
     }
 }
 
-/// Where nasdisk installs itself on Windows.
+/// Where cachedisk installs itself on Windows.
 pub fn install_folder() -> PathBuf {
     PathBuf::from(install_folder_text())
 }
@@ -387,9 +398,21 @@ pub fn install_folder() -> PathBuf {
 /// The same, as Windows writes it (also where the demo runs).
 pub fn install_folder_text() -> String {
     match std::env::var("ProgramFiles") {
-        Ok(p) if !p.is_empty() => format!(r"{}\nasdisk", p.trim_end_matches('\\')),
-        _ => r"C:\Program Files\nasdisk".into(),
+        Ok(p) if !p.is_empty() => format!(r"{}\cachedisk", p.trim_end_matches('\\')),
+        _ => r"C:\Program Files\cachedisk".into(),
     }
+}
+
+/// Moves this account's settings for the app from where nasdisk (up to
+/// 0.2) kept them, once: its `app.conf` and, on Windows, the entry that
+/// started its icon by the clock at sign-in, once nasdisk's program is gone
+/// (`cachedisk migrate` takes it away): the installed app's icon starts
+/// instead, if nasdisk's did. Runs as the app starts, as this account (the
+/// migrate itself may run as another administrator).
+pub fn move_nasdisk_settings() {
+    crate::tray::Settings::move_old();
+    #[cfg(windows)]
+    let _ = crate::tray_windows::move_old_start_at_sign_in(&install_folder().join("cachedisk-app.exe"));
 }
 
 /// Whether two paths name the same folder.
@@ -410,7 +433,7 @@ fn same_contents(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// A nasdisk program's version, from `nasdisk --version`.
+/// A cachedisk program's version, from `cachedisk --version`.
 fn version_of(program: &Path) -> Option<String> {
     if !program.is_file() {
         return None;
@@ -427,9 +450,9 @@ fn version_of(program: &Path) -> Option<String> {
     version_in(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// The version in what `nasdisk --version` printed: `nasdisk 0.1.0`.
+/// The version in what `cachedisk --version` printed: `cachedisk 0.1.0`.
 pub fn version_in(text: &str) -> Option<String> {
-    let v = text.trim().strip_prefix("nasdisk ")?.trim();
+    let v = text.trim().strip_prefix("cachedisk ")?.trim();
     (!v.is_empty() && !v.contains(char::is_whitespace)).then(|| v.to_string())
 }
 
@@ -447,19 +470,41 @@ fn volume_from(v: FoundVolume) -> NasVolume {
     let contents = match (&v.error, &v.contents) {
         (Some(e), _) => Contents::Unknown(e.clone()),
         (None, Some(c)) if c.kind == "blank" => Contents::Blank,
-        (None, Some(c)) if c.kind == "nasdisk" => Contents::Nasdisk(c.label.clone()),
+        (None, Some(c)) if c.kind == "cachedisk" => Contents::Cachedisk(c.label.clone()),
         (None, Some(c)) => Contents::Other(if c.what.is_empty() { "data".into() } else { c.what.clone() }),
-        (None, None) => Contents::Unknown("nasdisk said nothing about it".into()),
+        (None, None) => Contents::Unknown("cachedisk said nothing about it".into()),
     };
     NasVolume { target: v.target, size: v.size_bytes, serial: v.serial.unwrap_or_default(), contents, in_use_by: None }
 }
 
 impl Backend for System {
     fn drives(&self) -> Result<Vec<DriveInfo>, String> {
+        self.drive_list().map(|l| l.drives)
+    }
+
+    fn drive_list(&self) -> Result<DriveList, String> {
         let text = self.run(&["drives", "--json"])?;
-        let list: DriveList =
-            serde_json::from_str(&text).map_err(|e| format!("cannot read what nasdisk drives printed: {e}"))?;
-        Ok(list.drives)
+        serde_json::from_str(&text).map_err(|e| format!("cannot read what cachedisk drives printed: {e}"))
+    }
+
+    fn migrate(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
+        // Read first: nasdisk's icon by the clock takes its sign-in entry
+        // away once its program is gone.
+        #[cfg(windows)]
+        let tray_was_on = crate::tray_windows::old_starts_at_sign_in();
+        let done = crate::elevate::run_with_request(&self.cachedisk, "migrate", "", progress)?;
+        move_nasdisk_settings();
+        #[cfg(windows)]
+        {
+            let app = install_folder().join("cachedisk-app.exe");
+            if tray_was_on && app.is_file() {
+                return Ok(match crate::tray_windows::show(Some(&app)) {
+                    Ok(()) => format!("{done}; its icon is by the clock"),
+                    Err(e) => format!("{done}; its icon by the clock did not start: {e}"),
+                });
+            }
+        }
+        Ok(done)
     }
 
     fn status(&self, path: &str) -> Result<Status, String> {
@@ -469,7 +514,7 @@ impl Backend for System {
     fn local_disks(&self) -> Result<Vec<LocalDisk>, String> {
         let text = self.run(&["local-disks", "--json"])?;
         let list: LocalDiskList =
-            serde_json::from_str(&text).map_err(|e| format!("cannot read what nasdisk local-disks printed: {e}"))?;
+            serde_json::from_str(&text).map_err(|e| format!("cannot read what cachedisk local-disks printed: {e}"))?;
         Ok(list.disks)
     }
 
@@ -478,7 +523,7 @@ impl Backend for System {
             return self.drive_request("mount", d);
         }
         let conf = System::config(d)?;
-        crate::elevate::run(&self.nasdisk, &["service", "start", "-c", conf])?;
+        crate::elevate::run(&self.cachedisk, &["service", "start", "-c", conf])?;
         Ok(format!("{} is mounted", d.name))
     }
 
@@ -487,18 +532,18 @@ impl Backend for System {
             return self.drive_request("unmount", d);
         }
         let conf = System::config(d)?;
-        crate::elevate::run(&self.nasdisk, &["stop", "-c", conf])?;
+        crate::elevate::run(&self.cachedisk, &["stop", "-c", conf])?;
         Ok(format!("{} is unmounted", d.name))
     }
 
     fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
         let request = format!("name = {}\n", d.name);
-        crate::elevate::run_with_request(&self.nasdisk, "allow-mount", &request, &|_| {})
+        crate::elevate::run_with_request(&self.cachedisk, "allow-mount", &request, &|_| {})
     }
 
     fn games(&self, d: &DriveInfo, each: &mut dyn FnMut(GameLine)) -> Result<(), String> {
         use std::io::{BufRead, Read};
-        let mut cmd = Command::new(&self.nasdisk);
+        let mut cmd = Command::new(&self.cachedisk);
         cmd.args(["games", "--json", "--drive", d.name.as_str()])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -509,7 +554,7 @@ impl Backend for System {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e}", self.cachedisk.display()))?;
         // Its error output on a thread of its own, so that neither pipe
         // fills while the other is read.
         let err = child.stderr.take().map(|mut e| {
@@ -527,12 +572,12 @@ impl Backend for System {
                 }
             }
         }
-        let status = child.wait().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        let status = child.wait().map_err(|e| format!("cannot run {}: {e}", self.cachedisk.display()))?;
         let err = err.and_then(|t| t.join().ok()).unwrap_or_default();
         if status.success() {
             Ok(())
         } else {
-            Err(err.trim().trim_start_matches("nasdisk: ").to_string())
+            Err(err.trim().trim_start_matches("cachedisk: ").to_string())
         }
     }
 
@@ -556,7 +601,7 @@ impl Backend for System {
         let conf = System::config(d)?;
         let mut args = vec!["prefetch", "--background", "-c", conf];
         args.extend(target);
-        crate::elevate::run(&self.nasdisk, &args)?;
+        crate::elevate::run(&self.cachedisk, &args)?;
         Ok(String::new())
     }
 
@@ -566,7 +611,7 @@ impl Backend for System {
             return self.run(&["prefetch", "--cancel", job.as_str(), "--drive", d.name.as_str()]);
         }
         let conf = System::config(d)?;
-        crate::elevate::run(&self.nasdisk, &["prefetch", "--cancel", job.as_str(), "-c", conf])?;
+        crate::elevate::run(&self.cachedisk, &["prefetch", "--cancel", job.as_str(), "-c", conf])?;
         Ok(String::new())
     }
 
@@ -582,27 +627,27 @@ impl Backend for System {
         };
         let text = self.run_with_input(&args, secret.as_deref())?;
         let found: NasFind =
-            serde_json::from_str(&text).map_err(|e| format!("cannot read what nasdisk nas-find printed: {e}"))?;
+            serde_json::from_str(&text).map_err(|e| format!("cannot read what cachedisk nas-find printed: {e}"))?;
         Ok(found.volumes.into_iter().map(volume_from).collect())
     }
 
     fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
         let request = setup_request(plan)?;
-        crate::elevate::run_with_request(&self.nasdisk, "setup", &request, progress)
+        crate::elevate::run_with_request(&self.cachedisk, "setup", &request, progress)
     }
 
     fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String> {
         let request = format!("name = {}\ndelete_cache = {}\n", d.name, yes(delete_cache));
-        crate::elevate::run_with_request(&self.nasdisk, "remove", &request, progress)
+        crate::elevate::run_with_request(&self.cachedisk, "remove", &request, progress)
     }
 
     fn resize_cache(&self, d: &DriveInfo, change: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
         let request = resize_request(&d.name, change)?;
-        crate::elevate::run_with_request(&self.nasdisk, "resize-cache", &request, progress)
+        crate::elevate::run_with_request(&self.cachedisk, "resize-cache", &request, progress)
     }
 
     fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
-        crate::elevate::run_with_request(&self.nasdisk, "grow", &format!("name = {}\n", d.name), progress)
+        crate::elevate::run_with_request(&self.cachedisk, "grow", &format!("name = {}\n", d.name), progress)
     }
 
     fn install_state(&self) -> Option<Install> {
@@ -610,15 +655,15 @@ impl Backend for System {
             return None;
         }
         let here = std::env::current_exe().ok()?.parent()?.to_path_buf();
-        // Install copies this copy and the nasdisk beside it: without one
+        // Install copies this copy and the cachedisk beside it: without one
         // beside it, there is nothing to install.
-        if !self.nasdisk.parent().is_some_and(|d| same_folder(d, &here)) {
+        if !self.cachedisk.parent().is_some_and(|d| same_folder(d, &here)) {
             return None;
         }
         let folder = install_folder();
         let is_installed = same_folder(&here, &folder);
-        let version = version_of(&self.nasdisk);
-        let installed_version = if is_installed { version.clone() } else { version_of(&folder.join("nasdisk.exe")) };
+        let version = version_of(&self.cachedisk);
+        let installed_version = if is_installed { version.clone() } else { version_of(&folder.join("cachedisk.exe")) };
         let app = std::env::current_exe().ok()?;
         Some(Install {
             here: here.display().to_string(),
@@ -626,13 +671,13 @@ impl Backend for System {
             is_installed,
             version,
             installed_version,
-            same_nasdisk: is_installed || same_contents(&self.nasdisk, &folder.join("nasdisk.exe")),
-            same_app: is_installed || same_contents(&app, &folder.join("nasdisk-app.exe")),
+            same_cachedisk: is_installed || same_contents(&self.cachedisk, &folder.join("cachedisk.exe")),
+            same_app: is_installed || same_contents(&app, &folder.join("cachedisk-app.exe")),
         })
     }
 
     fn install(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
-        crate::elevate::run_with_request(&self.nasdisk, "app-install", "", progress)
+        crate::elevate::run_with_request(&self.cachedisk, "app-install", "", progress)
     }
 
     fn uninstall(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
@@ -642,11 +687,11 @@ impl Backend for System {
         let shown = crate::tray_windows::starts_at_sign_in();
         #[cfg(windows)]
         let _ = crate::tray_windows::show(None);
-        let result = crate::elevate::run_with_request(&self.nasdisk, "app-uninstall", "", progress);
+        let result = crate::elevate::run_with_request(&self.cachedisk, "app-uninstall", "", progress);
         #[cfg(windows)]
         match &result {
             Err(_) if shown => {
-                let _ = crate::tray_windows::show(Some(&install_folder().join("nasdisk-app.exe")));
+                let _ = crate::tray_windows::show(Some(&install_folder().join("cachedisk-app.exe")));
             }
             Err(_) => {}
             // This account's settings for the app go too.
@@ -663,7 +708,7 @@ impl Backend for System {
     }
 
     fn open_installed(&self) -> Result<(), String> {
-        let app = install_folder().join("nasdisk-app.exe");
+        let app = install_folder().join("cachedisk-app.exe");
         Command::new(&app).spawn().map(|_| ()).map_err(|e| format!("cannot open {}: {e}", app.display()))
     }
 
@@ -685,7 +730,7 @@ impl Backend for System {
     fn show_tray(&self, on: bool) -> Result<(), String> {
         #[cfg(windows)]
         {
-            let app = install_folder().join("nasdisk-app.exe");
+            let app = install_folder().join("cachedisk-app.exe");
             crate::tray_windows::show(on.then_some(app.as_path()))
         }
         #[cfg(not(windows))]
@@ -701,7 +746,7 @@ impl Backend for System {
     }
 }
 
-/// The request `nasdisk resize-cache` takes: `key = value` lines.
+/// The request `cachedisk resize-cache` takes: `key = value` lines.
 pub fn resize_request(name: &str, change: &CacheChange) -> Result<String, String> {
     let mut text = format!("name = {name}\ncache_size = {}\nlog_size = {}\n", change.cache_size, change.write_log);
     if let Some(root) = &change.cache_root {
@@ -721,7 +766,7 @@ fn yes(b: bool) -> &'static str {
     }
 }
 
-/// The request `nasdisk setup` takes for a plan: `key = value` lines.
+/// The request `cachedisk setup` takes for a plan: `key = value` lines.
 pub fn setup_request(plan: &Plan) -> Result<String, String> {
     let mut pairs = vec![
         ("name", plan.name.clone()),
@@ -916,13 +961,18 @@ fn demo_games(now: u64, windows: bool) -> Vec<(Game, GameShare)> {
 fn demo_drives(now: u64, windows: bool) -> Vec<DriveInfo> {
     use crate::model::Volume;
     let (conf_dir, games_at, games_cache, scratch_cache) = if windows {
-        (r"C:\ProgramData\nasdisk\", r"G:\", r"C:\ProgramData\nasdisk\games-cache.bin", r"D:\nasdisk\scratch-cache.bin")
+        (
+            r"C:\ProgramData\cachedisk\",
+            r"G:\",
+            r"C:\ProgramData\cachedisk\games-cache.bin",
+            r"D:\cachedisk\scratch-cache.bin",
+        )
     } else {
-        ("/etc/nasdisk/", "/mnt/games", "/var/lib/nasdisk/games-cache.bin", "/srv/fast/scratch-cache.bin")
+        ("/etc/cachedisk/", "/mnt/games", "/var/lib/cachedisk/games-cache.bin", "/srv/fast/scratch-cache.bin")
     };
     let games = DriveInfo {
         name: "games".into(),
-        service: "nasdisk-games".into(),
+        service: "cachedisk-games".into(),
         service_state: "running".into(),
         pid: Some(4242),
         start_at_boot: Some(true),
@@ -958,7 +1008,7 @@ fn demo_drives(now: u64, windows: bool) -> Vec<DriveInfo> {
     // games drive was set up by hand.
     let scratch = DriveInfo {
         name: "scratch".into(),
-        service: "nasdisk-scratch".into(),
+        service: "cachedisk-scratch".into(),
         service_state: "stopped".into(),
         start_at_boot: Some(false),
         mount_without_admin: true,
@@ -1047,7 +1097,7 @@ impl Backend for Demo {
     fn unmount(&self, d: &DriveInfo) -> Result<String, String> {
         let mut s = self.lock();
         let drive = s.drives.iter_mut().find(|x| x.name == d.name).ok_or("no such drive")?;
-        // As nasdisk does, writes not yet sent stay in the write log and go
+        // As cachedisk does, writes not yet sent stay in the write log and go
         // to the NAS when the drive is mounted again.
         drive.service_state = "stopped".into();
         drive.pid = None;
@@ -1192,7 +1242,7 @@ impl Backend for Demo {
                 target: iqn("games"),
                 size: 8 * TIB,
                 serial: GAMES_SERIAL.into(),
-                contents: Contents::Nasdisk("Games".into()),
+                contents: Contents::Cachedisk("Games".into()),
                 in_use_by: None,
             },
             NasVolume {
@@ -1212,7 +1262,7 @@ impl Backend for Demo {
         let mut steps =
             vec!["Checking the request", "Writing the drive's settings", "Logging in to the volume on the NAS"];
         if plan.format {
-            steps.push("Erasing the volume and making a new nasdisk volume");
+            steps.push("Erasing the volume and making a new cachedisk volume");
         }
         steps.extend([
             "Creating the cache",
@@ -1226,15 +1276,15 @@ impl Backend for Demo {
         }
         let now = self.now();
         let mut s = self.lock();
-        let conf_dir = if self.windows { r"C:\ProgramData\nasdisk\" } else { "/etc/nasdisk/" };
+        let conf_dir = if self.windows { r"C:\ProgramData\cachedisk\" } else { "/etc/cachedisk/" };
         let cache_path = if self.windows {
-            format!("{}nasdisk\\{}-cache.bin", plan.cache_root, plan.name)
+            format!("{}cachedisk\\{}-cache.bin", plan.cache_root, plan.name)
         } else {
-            format!("{}/nasdisk/{}-cache.bin", plan.cache_root.trim_end_matches('/'), plan.name)
+            format!("{}/cachedisk/{}-cache.bin", plan.cache_root.trim_end_matches('/'), plan.name)
         };
         s.drives.push(DriveInfo {
             name: plan.name.clone(),
-            service: format!("nasdisk-{}", plan.name),
+            service: format!("cachedisk-{}", plan.name),
             service_state: "running".into(),
             pid: Some(6000),
             start_at_boot: Some(plan.at_startup),
@@ -1297,18 +1347,18 @@ impl Backend for Demo {
             let x = s.drives.iter().find(|x| x.name == d.name).ok_or(format!("there is no drive called {}", d.name))?;
             (x.status.as_ref().and_then(|st| st.cache_path.clone()).unwrap_or_default(), x.service_state == "running")
         };
-        // Where nasdisk puts a cache on another file system: beside the
+        // Where cachedisk puts a cache on another file system: beside the
         // settings on the system drive, else in a folder of its own.
         let (path, root) = match &change.cache_root {
             None => (old_path.clone(), crate::view::cache_place(&old_path)),
             Some(root) => {
                 let file = format!("{}-cache.bin", d.name);
                 let path = if !self.windows {
-                    format!("{}/nasdisk/{file}", root.trim_end_matches('/'))
+                    format!("{}/cachedisk/{file}", root.trim_end_matches('/'))
                 } else if root.eq_ignore_ascii_case(r"C:\") {
-                    format!(r"C:\ProgramData\nasdisk\{file}")
+                    format!(r"C:\ProgramData\cachedisk\{file}")
                 } else {
-                    format!(r"{root}nasdisk\{file}")
+                    format!(r"{root}cachedisk\{file}")
                 };
                 (path, crate::view::short_place(root))
             }
@@ -1391,14 +1441,14 @@ impl Backend for Demo {
     fn install(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
         for s in [
             "Checking the files",
-            r"Copying nasdisk and the app to C:\Program Files\nasdisk",
-            "Adding nasdisk to the Start menu and to Installed apps",
+            r"Copying cachedisk and the app to C:\Program Files\cachedisk",
+            "Adding $disk to the Start menu and to Installed apps",
         ] {
             progress(s);
             self.pause();
         }
         Ok(format!(
-            r"nasdisk {} is installed in C:\Program Files\nasdisk, with an entry in the Start menu",
+            r"$disk {} is installed in C:\Program Files\cachedisk, with an entry in the Start menu",
             env!("CARGO_PKG_VERSION")
         ))
     }
@@ -1414,12 +1464,12 @@ impl Backend for Demo {
                 names.join(", ")
             ));
         }
-        for s in ["Removing nasdisk from the Start menu and from Installed apps", r"Deleting C:\Program Files\nasdisk"]
+        for s in ["Removing $disk from the Start menu and from Installed apps", r"Deleting C:\Program Files\cachedisk"]
         {
             progress(s);
             self.pause();
         }
-        Ok("nasdisk is uninstalled; Windows deletes its last files when it restarts".into())
+        Ok("$disk is uninstalled; Windows deletes its last files when it restarts".into())
     }
 
     fn now(&self) -> u64 {
@@ -1439,12 +1489,12 @@ impl Backend for Demo {
 mod tests {
     use super::*;
 
-    /// The app reads what the real nasdisk prints. CI builds nasdisk and
-    /// names it in NASDISK_BIN; without it there is nothing to run.
+    /// The app reads what the real cachedisk prints. CI builds cachedisk and
+    /// names it in CACHEDISK_BIN; without it there is nothing to run.
     #[test]
-    fn the_real_nasdisk_answers() {
-        if std::env::var_os("NASDISK_BIN").is_none() {
-            eprintln!("NASDISK_BIN is not set: no nasdisk to run");
+    fn the_real_cachedisk_answers() {
+        if std::env::var_os("CACHEDISK_BIN").is_none() {
+            eprintln!("CACHEDISK_BIN is not set: no cachedisk to run");
             return;
         }
         let system = System::new();
@@ -1456,7 +1506,7 @@ mod tests {
             assert!(!d.root.is_empty() && d.size_bytes > 0, "{d:?}");
         }
 
-        // A NAS: nasdisk's RAM disk target, on a free port.
+        // A NAS: cachedisk's RAM disk target, on a free port.
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let listen = format!("127.0.0.1:{port}");
         let mut nas = Command::new(system.program())
@@ -1473,18 +1523,18 @@ mod tests {
         assert!(up, "the RAM disk target did not start");
         let found = found.unwrap();
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].target, "iqn.2026-12.local.nasdisk:ramdisk");
+        assert_eq!(found[0].target, "iqn.2026-12.local.cachedisk:ramdisk");
         assert_eq!(found[0].size, 64 << 20);
-        assert_eq!(found[0].serial, "NASDISKRAM0001");
+        assert_eq!(found[0].serial, "CACHEDISKRAM0001");
         assert_eq!(found[0].contents, Contents::Blank);
         // Nothing listens there now.
         let e = system.find_volumes(&NasAddress { host: "127.0.0.1".into(), port, ..NasAddress::default() });
         assert!(e.unwrap_err().contains("cannot ask"));
 
         // A Steam library: its game with its size, then why how much of it
-        // is on the SSD cannot be counted (it is on no drive nasdisk
+        // is on the SSD cannot be counted (it is on no drive cachedisk
         // serves), then the end.
-        let lib = std::env::temp_dir().join(format!("nasdisk-app-steam-{}", std::process::id()));
+        let lib = std::env::temp_dir().join(format!("cachedisk-app-steam-{}", std::process::id()));
         let game = lib.join("steamapps").join("common").join("Space War");
         std::fs::create_dir_all(&game).unwrap();
         std::fs::write(game.join("data.bin"), vec![1u8; 5000]).unwrap();
@@ -1503,27 +1553,27 @@ mod tests {
         assert_eq!((g.appid, g.name.as_str(), g.size, g.installed), (480, "Spacewar", 5000, true));
         assert!(matches!(&lines[1], GameLine::Note(n) if n.library.is_some() && n.appid.is_none()), "{lines:?}");
         assert_eq!(lines.last(), Some(&GameLine::Done { games: 1 }));
-        // A drive that is not being served: nasdisk says so.
+        // A drive that is not being served: cachedisk says so.
         let d = DriveInfo { name: "nosuch".into(), ..DriveInfo::default() };
         let e = system.games(&d, &mut |_| {}).unwrap_err();
         assert!(e.contains("nosuch"), "{e}");
     }
 
-    /// The way in to an elevated nasdisk (the pipe, the request, the steps
+    /// The way in to an elevated cachedisk (the pipe, the request, the steps
     /// and the outcome), where the tests run as an administrator, as on CI:
-    /// then Windows asks nothing. nasdisk refuses both requests before it
+    /// then Windows asks nothing. cachedisk refuses both requests before it
     /// changes anything.
     #[cfg(windows)]
     #[test]
-    fn requests_reach_an_elevated_nasdisk_through_the_pipe() {
+    fn requests_reach_an_elevated_cachedisk_through_the_pipe() {
         #[link(name = "shell32")]
         extern "system" {
             fn IsUserAnAdmin() -> i32;
         }
         // SAFETY: no arguments.
         let elevated = unsafe { IsUserAnAdmin() } != 0;
-        if std::env::var_os("NASDISK_BIN").is_none() || !elevated {
-            eprintln!("skipped: needs NASDISK_BIN and administrator rights (elevated: {elevated})");
+        if std::env::var_os("CACHEDISK_BIN").is_none() || !elevated {
+            eprintln!("skipped: needs CACHEDISK_BIN and administrator rights (elevated: {elevated})");
             return;
         }
         let system = System::new();
@@ -1577,12 +1627,12 @@ mod tests {
         assert_eq!(e, "there is no drive called no-such-drive");
         assert_eq!(steps.borrow().as_slice(), ["Finding the drive"]);
 
-        // The nasdisk built for the tests has no app beside it: install
+        // The cachedisk built for the tests has no app beside it: install
         // stops before it changes anything. (Uninstall is not tried: it
-        // would take an installed nasdisk away.)
+        // would take an installed cachedisk away.)
         steps.borrow_mut().clear();
         let e = system.install(&|s| steps.borrow_mut().push(s.to_string())).unwrap_err();
-        assert!(e.starts_with("there is no nasdisk-app.exe beside "), "{e}");
+        assert!(e.starts_with("there is no cachedisk-app.exe beside "), "{e}");
         assert_eq!(steps.borrow().as_slice(), ["Checking the files"]);
     }
 
@@ -1701,7 +1751,7 @@ mod tests {
         assert_eq!(steps.borrow()[0], "Starting the drive, to write everything back");
         assert_eq!(steps.borrow().last().unwrap(), "Making a new 300 GiB cache on C:");
         let st = demo.drives().unwrap().into_iter().find(|d| d.name == "scratch").unwrap().status.unwrap();
-        assert_eq!(st.cache_path.as_deref(), Some(r"C:\ProgramData\nasdisk\scratch-cache.bin"));
+        assert_eq!(st.cache_path.as_deref(), Some(r"C:\ProgramData\cachedisk\scratch-cache.bin"));
         assert_eq!((st.cache_size, st.cache_filled, st.log_size), (Some(300 * GIB), Some(0), Some(0)));
         // Mounted: mounted again; staying where it is.
         let games = demo.drives().unwrap().into_iter().find(|d| d.name == "games").unwrap();
@@ -1738,16 +1788,16 @@ mod tests {
         }
         steps.borrow_mut().clear();
         let done = demo.uninstall(&|s| steps.borrow_mut().push(s.to_string())).unwrap();
-        assert!(done.starts_with("nasdisk is uninstalled"), "{done}");
+        assert!(done.starts_with("$disk is uninstalled"), "{done}");
         assert_eq!(steps.borrow().len(), 3);
     }
 
     #[test]
-    fn versions_are_read_from_what_nasdisk_prints() {
-        assert_eq!(version_in("nasdisk 0.1.0\n").as_deref(), Some("0.1.0"));
-        assert_eq!(version_in("nasdisk-app 0.1.0"), None);
-        assert_eq!(version_in("nasdisk "), None);
-        assert_eq!(version_in("nasdisk 0.1.0 extra"), None);
+    fn versions_are_read_from_what_cachedisk_prints() {
+        assert_eq!(version_in("cachedisk 0.1.0\n").as_deref(), Some("0.1.0"));
+        assert_eq!(version_in("cachedisk-app 0.1.0"), None);
+        assert_eq!(version_in("cachedisk "), None);
+        assert_eq!(version_in("cachedisk 0.1.0 extra"), None);
     }
 
     #[test]

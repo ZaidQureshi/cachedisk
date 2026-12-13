@@ -1,7 +1,7 @@
 //! A small user-mode iSCSI target (RFC 7143) that serves one block device as
 //! LUN 0.
 //!
-//! nasdisk listens on 127.0.0.1 so that the Windows inbox iSCSI initiator can
+//! cachedisk listens on 127.0.0.1 so that the Windows inbox iSCSI initiator can
 //! mount a disk whose blocks come from user mode, with no third-party kernel
 //! driver. The target supports what that initiator and Linux use:
 //! ErrorRecoveryLevel 0, no digests, immediate and unsolicited data, and the
@@ -88,8 +88,8 @@ impl TargetConfig {
         TargetConfig {
             iqn: iqn.into(),
             alias: None,
-            vendor: "NASDISK".into(),
-            product: "nasdisk".into(),
+            vendor: "CACHEDSK".into(),
+            product: "cachedisk".into(),
             revision: "0001".into(),
             serial: serial.into(),
             prefs: params::Prefs::default(),

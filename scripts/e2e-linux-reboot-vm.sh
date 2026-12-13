@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Runs the restart test (e2e-linux-reboot.sh) in a virtual machine that
 # really restarts, for CI: QEMU with KVM boots an Ubuntu cloud image, and
-# `nasdisk ram-target` on this machine stands in for the NAS (the virtual
+# `cachedisk ram-target` on this machine stands in for the NAS (the virtual
 # machine reaches it at 10.0.2.2, QEMU's address for this machine's
 # loopback, so it keeps serving while the virtual machine restarts).
 #
-#   scripts/e2e-linux-reboot-vm.sh path/to/nasdisk [results dir]
+#   scripts/e2e-linux-reboot-vm.sh path/to/cachedisk [results dir]
 #
 # The test runs once for each of HOLDS ("no yes"): at the restart the drive
 # is in use by a copy, then also held open, so that systemd cannot unmount
@@ -14,7 +14,7 @@
 # image; the virtual machine's console lands in vm-console.log.
 set -uo pipefail
 
-BIN=$(readlink -f "${1:?usage: $0 path/to/nasdisk [results dir]}")
+BIN=$(readlink -f "${1:?usage: $0 path/to/cachedisk [results dir]}")
 OUT=$(mkdir -p "${2:-reboot-vm-results}" && readlink -f "${2:-reboot-vm-results}")
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IMAGE_URL=${IMAGE_URL:-https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img}
@@ -62,16 +62,16 @@ mkdir -p "$WORK"
 # The NAS.
 (umask 077 && printf 'e2e-nas-secret03\n' > "$WORK/nas-chap.txt")
 "$BIN" ram-target --listen "127.0.0.1:$NAS_PORT" --size 2G --block-size 4096 --serial NASDISKBOOT001 \
-  --iqn iqn.2026-12.local.nasdisk:boot-nas --chap-user nas --chap-secret-file "$WORK/nas-chap.txt" \
+  --iqn iqn.2026-12.local.cachedisk:boot-nas --chap-user nas --chap-secret-file "$WORK/nas-chap.txt" \
   > "$OUT/ram-target.log" 2>&1 &
 NAS_PID=$!
 cat > "$WORK/nas.conf" << EOF
 nas_serial = NASDISKBOOT001
-nas_target = iqn.2026-12.local.nasdisk:boot-nas
+nas_target = iqn.2026-12.local.cachedisk:boot-nas
 nas_portal = 10.0.2.2:$NAS_PORT
 nas_chap_user = nas
 nas_chap_secret_file = /home/e2e/nas-chap.txt
-nas_initiator_name = iqn.2026-12.local.nasdisk.client:vm
+nas_initiator_name = iqn.2026-12.local.cachedisk.client:vm
 EOF
 
 # The virtual machine: the cloud image, a disk on top of it, and a
@@ -91,7 +91,7 @@ users:
     ssh_authorized_keys:
       - $(cat "$WORK/key.pub")
 EOF
-printf 'instance-id: nasdisk-e2e\nlocal-hostname: nasdisk-e2e\n' > "$WORK/meta-data"
+printf 'instance-id: cachedisk-e2e\nlocal-hostname: cachedisk-e2e\n' > "$WORK/meta-data"
 cloud-localds "$WORK/seed.img" "$WORK/user-data" "$WORK/meta-data" || exit 1
 say "starting the virtual machine"
 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 2 -m "$VM_MEM" \
@@ -111,14 +111,14 @@ if ! vm 'modinfo nbd > /dev/null 2>&1'; then
     { say "no nbd module for the virtual machine's kernel"; exit 1; }
 fi
 vm_put "$BIN" "$ROOT/scripts/e2e-linux-reboot.sh" "$WORK/nas.conf" "$WORK/nas-chap.txt" || exit 1
-vm 'chmod 755 nasdisk e2e-linux-reboot.sh && chmod 600 nas-chap.txt' || exit 1
+vm 'chmod 755 cachedisk e2e-linux-reboot.sh && chmod 600 nas-chap.txt' || exit 1
 
 for hold in $HOLDS; do
   res=results-hold-$hold
   say "restart test with HOLD=$hold: prepare"
   before=$(boot_id)
   vm "sudo NAS_SETTINGS=/home/e2e/nas.conf WIPE_NAS_VOLUME=yes HOLD=$hold DATA_MIB=128 BIG_MIB=8 SMALL_FILES=200 \
-    CACHE_SIZE=1G LOG_SIZE=256M OWNER=e2e:e2e ./e2e-linux-reboot.sh prepare ./nasdisk ./$res"
+    CACHE_SIZE=1G LOG_SIZE=256M OWNER=e2e:e2e ./e2e-linux-reboot.sh prepare ./cachedisk ./$res"
   rc=$?
   if [ $rc != 0 ]; then
     say "prepare failed (exit $rc)"

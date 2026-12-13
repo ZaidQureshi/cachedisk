@@ -1,4 +1,4 @@
-# nasdisk end to end on macOS: serve's own NFS server and the disk image
+# cachedisk end to end on macOS: serve's own NFS server and the disk image
 # macOS attaches from it, with a RAM disk iSCSI target standing in for the
 # NAS (scripts/e2e-macos-nfs.sh), and the LaunchDaemon that runs serve
 # (scripts/e2e-macos-service.sh), on GitHub's macOS 15, 26 and 27 machines.
@@ -45,13 +45,13 @@ jobs:
           fi
           rustup toolchain install stable --profile minimal && rustup default stable
       - name: Build
-        run: cargo build --release --locked -p nasdisk
+        run: cargo build --release --locked -p cachedisk
       - name: Unit tests of the NFS frontend
         timeout-minutes: 10
-        run: "cargo test --release --locked -p nasdisk -- nfs::"
+        run: "cargo test --release --locked -p cachedisk -- nfs::"
       - name: End to end
         timeout-minutes: 32
-        run: sudo scripts/e2e-macos-nfs.sh target/release/nasdisk "$RUNNER_TEMP/nfs-e2e"
+        run: sudo scripts/e2e-macos-nfs.sh target/release/cachedisk "$RUNNER_TEMP/nfs-e2e"
       - name: Results
         if: always()
         run: |
@@ -85,10 +85,10 @@ jobs:
           fi
           rustup toolchain install stable --profile minimal && rustup default stable
       - name: Build
-        run: cargo build --release --locked -p nasdisk
+        run: cargo build --release --locked -p cachedisk
       - name: Service end to end
         timeout-minutes: 30
-        run: sudo scripts/e2e-macos-service.sh target/release/nasdisk "$RUNNER_TEMP/svc-e2e"
+        run: sudo scripts/e2e-macos-service.sh target/release/cachedisk "$RUNNER_TEMP/svc-e2e"
       - name: Results
         if: always()
         run: |

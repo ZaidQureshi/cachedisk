@@ -1,17 +1,17 @@
 #!/bin/bash
-# End-to-end test of nasdisk on macOS: serve's own NFS server, the disk
+# End-to-end test of cachedisk on macOS: serve's own NFS server, the disk
 # image macOS attaches from it, and APFS on that disk.
 #
-#   sudo scripts/e2e-macos-nfs.sh [path/to/nasdisk] [results dir]
+#   sudo scripts/e2e-macos-nfs.sh [path/to/cachedisk] [results dir]
 #
-# `nasdisk ram-target` stands in for the NAS (a RAM disk with 4 KiB blocks
+# `cachedisk ram-target` stands in for the NAS (a RAM disk with 4 KiB blocks
 # and CHAP, as a TrueNAS zvol). serve runs as root, as it must on macOS,
 # and attaches the disk as /dev/diskN; the script makes APFS on it and
 # checks, in the order of the Linux test:
 #
 #   A  serve killed during a copy: the next serve takes the NFS mount and
 #      the attached disk back, the copy finishes, every file verifies
-#   B  nasdisk stop while a program has a file open on the drive: refused,
+#   B  cachedisk stop while a program has a file open on the drive: refused,
 #      naming the program; serve keeps going, the volume stays mounted
 #   C  stop with the volume mounted and nothing open: the disk is ejected
 #      and the export unmounted; warm start: every file verifies, from the
@@ -36,7 +36,7 @@
 set -uo pipefail
 
 abspath() { (cd "$(dirname "$1")" && echo "$(pwd)/$(basename "$1")"); }
-BIN=$(abspath "${1:-target/release/nasdisk}")
+BIN=$(abspath "${1:-target/release/cachedisk}")
 OUT=${2:-nfs-e2e-results}
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -55,16 +55,16 @@ KILL_AFTER=${KILL_AFTER:-1}
 VERIFY_THREADS=${VERIFY_THREADS:-4}
 LABEL=e2e-trial
 NAME=e2e
-VOLNAME=nasdisk-e2e
+VOLNAME=cachedisk-e2e
 VOL=/Volumes/$VOLNAME
-RUN_DIR=/private/var/run/nasdisk
+RUN_DIR=/private/var/run/cachedisk
 EXPORT_MNT=$RUN_DIR/$NAME
 SOCK=$RUN_DIR/$NAME.sock
-CONF="$OUT/nasdisk.conf"
+CONF="$OUT/cachedisk.conf"
 SUMMARY="$OUT/summary.md"
 LOG="$OUT/log.txt"
 NAS_PORT=${NAS_PORT:-3271}
-NAS_IQN=iqn.2026-12.local.nasdisk:e2e-nas
+NAS_IQN=iqn.2026-12.local.cachedisk:e2e-nas
 NAS_SERIAL=NASDISKE2E0001
 
 NAS_PID=
@@ -79,7 +79,7 @@ WATCHDOG=
 
 : > "$LOG"
 {
-  echo "# nasdisk end to end on macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)"
+  echo "# cachedisk end to end on macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)"
   echo
   echo "$("$BIN" --version 2>&1); NAS: ram-target"
   echo
@@ -193,7 +193,7 @@ diagnose() {
     [ "$SERVES" -gt 0 ] && { echo "== serve $SERVES"; tail -n 40 "$OUT/serve-$SERVES.log"; }
     echo "== status"; "$BIN" status -c "$CONF" 2>&1
     echo "== processes"
-    ps -axww -o pid,ppid,stat,etime,command | grep -E 'nasdisk|nfs|mount|disk|hdi|cp |shasum|sync|dd ' | grep -vE 'ps -axww|grep'
+    ps -axww -o pid,ppid,stat,etime,command | grep -E 'cachedisk|nfs|mount|disk|hdi|cp |shasum|sync|dd ' | grep -vE 'ps -axww|grep'
     if [ -n "$SERVE_PID" ] && kill -0 "$SERVE_PID" 2> /dev/null; then
       echo "== where serve $SERVE_PID waits in the kernel"
       stuck_threads "$SERVE_PID"
@@ -382,7 +382,7 @@ if [ "$(id -u)" != 0 ]; then
   echo "run as root (sudo)" >&2
   exit 2
 fi
-log "nasdisk end-to-end test: $BIN on macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)"
+log "cachedisk end-to-end test: $BIN on macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)"
 log "model $(sysctl -n hw.model), cpus $(sysctl -n hw.ncpu), memory $(($(sysctl -n hw.memsize) / 1073741824)) GiB"
 MARK0=$(log_mark)
 # If a step hangs, record what the machine is doing before CI gives up.
@@ -407,7 +407,7 @@ nas_target = $NAS_IQN
 nas_portal = 127.0.0.1:$NAS_PORT
 nas_chap_user = nas
 nas_chap_secret_file = $OUT/nas-chap.txt
-nas_initiator_name = iqn.2026-12.local.nasdisk.client:e2e
+nas_initiator_name = iqn.2026-12.local.cachedisk.client:e2e
 cache_path = $OUT/cache.bin
 cache_size = $CACHE_SIZE
 log_size = $LOG_SIZE

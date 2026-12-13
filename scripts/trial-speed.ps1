@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Speed trial: writeback speed. nasdisk with write-back on this
+    Speed trial: writeback speed. cachedisk with write-back on this
     PC, with the TrueNAS test LUN as the NAS volume: how fast writeback
     empties a write log that is more than half full, how long reads of
     uncached data take while writeback runs, whether written data reads
@@ -14,7 +14,7 @@
     0. Logs in to the TrueNAS test LUN if needed and checks it. Logs out a
        session to the loopback target left by an earlier run.
     1. Writes the configuration (io = overlapped, a write log of -LogSize),
-       makes the loopback CHAP secret, FORMATS THE TEST LUN FOR NASDISK
+       makes the loopback CHAP secret, FORMATS THE TEST LUN FOR CACHEDISK
        (everything on it is lost), replaces the cache file with a new one,
        starts serve, logs in over 127.0.0.1 and makes an NTFS volume.
     A. A copy larger than the write log: a test folder (by default the
@@ -45,17 +45,17 @@
     events in Windows' event logs during the trial) in -OutDir.
 
     Task Manager must be closed: it holds every disk open, and Windows then
-    refuses to log out of the nasdisk drive. The script waits for it.
+    refuses to log out of the cachedisk drive. The script waits for it.
 
 .EXAMPLE
     .\trial-speed.ps1
 #>
 [CmdletBinding()]
 param(
-    [string]$Nasdisk = "$PSScriptRoot\..\target\release\nasdisk.exe",
+    [string]$Cachedisk = "$PSScriptRoot\..\target\release\cachedisk.exe",
     [string]$DiskSpd = "$PSScriptRoot\..\tools\diskspd\amd64\diskspd.exe",
     [string]$OutDir = "$PSScriptRoot\..\target\trials\speed-$(Get-Date -Format 'yyyyMMdd-HHmmss')",
-    [string]$ConfigDir = "$env:ProgramData\nasdisk",
+    [string]$ConfigDir = "$env:ProgramData\cachedisk",
     [string]$Name = 'trial',
     [string]$CacheSize = '32G',
     [string]$LogSize = '4G',
@@ -66,7 +66,7 @@ param(
     [int]$NasPort = 3260,
     [string]$NasTarget = (& "$PSScriptRoot\trial-defaults.ps1" NasTarget),
     [string]$NasUser = (& "$PSScriptRoot\trial-defaults.ps1" NasUser),
-    [string]$NasChapFile = "$env:USERPROFILE\.nasdisk\nas-chap.txt",
+    [string]$NasChapFile = "$env:USERPROFILE\.cachedisk\nas-chap.txt",
     [string]$NasSerial = (& "$PSScriptRoot\trial-defaults.ps1" NasSerial),
     [long]$NasSizeBytes = 100GB,
 
@@ -95,7 +95,7 @@ $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this script elevated (as administrator).'
 }
-foreach ($f in $Nasdisk, $DiskSpd) {
+foreach ($f in $Cachedisk, $DiskSpd) {
     if (-not (Test-Path -LiteralPath $f)) { throw "Not found: $f" }
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -106,8 +106,8 @@ $failures = New-Object System.Collections.Generic.List[string]
 $ConfPath = Join-Path $ConfigDir "$Name.conf"
 $CachePath = Join-Path $ConfigDir "$Name-cache.bin"
 $LoopChapFile = Join-Path $ConfigDir "$Name-chap.txt"
-$LoopIqn = "iqn.2026-12.local.nasdisk:$Name"
-$LoopUser = 'nasdisk'
+$LoopIqn = "iqn.2026-12.local.cachedisk:$Name"
+$LoopUser = 'cachedisk'
 $LoopPortal = '127.0.0.1'
 $LoopPort = 3260
 $VirtualBytes = $NasSizeBytes - 1MB
@@ -223,11 +223,11 @@ function Invoke-UncachedReads([string]$Label, [string]$File) {
 # ----------------------------------------------------------------- main --
 
 try {
-    Write-Log "nasdisk speed trial, results in $OutDir"
+    Write-Log "cachedisk speed trial, results in $OutDir"
     Disable-QuickEdit
-    Write-Log ('nasdisk: ' + ((Invoke-Native $Nasdisk @('--version')).Output -join ' '))
-    $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Nasdisk))
-    try { Add-Note ('nasdisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
+    Write-Log ('cachedisk: ' + ((Invoke-Native $Cachedisk @('--version')).Output -join ' '))
+    $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Cachedisk))
+    try { Add-Note ('cachedisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
     Write-Log ('PowerShell {0}, Windows {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.Version)
     Write-Environment
     Wait-TaskManagerClosed
@@ -235,7 +235,7 @@ try {
     # 0. The NAS LUN, and no leftover session to the loopback target.
     $nasLun = Connect-Nas
     Clear-StaleLoopSession
-    $null = Invoke-Nasdisk @('list-disks')
+    $null = Invoke-Cachedisk @('list-disks')
 
     # 1. Configuration, secret, format, cache, serve, volume.
     $cacheBytes = ConvertFrom-Size $CacheSize
@@ -245,22 +245,22 @@ try {
         throw "Not enough free space for a $CacheSize cache: $(Format-GiB $free) free, and $(Format-GiB $MinFreeAfterCache) must stay free"
     }
     Write-Config
-    $null = Invoke-Nasdisk @('chap-create', '-c', $ConfPath)
-    Add-Note "Formatting the NAS test LUN (disk $($nasLun.Number), serial $NasSerial) for nasdisk"
-    $null = Invoke-Nasdisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
+    $null = Invoke-Cachedisk @('chap-create', '-c', $ConfPath)
+    Add-Note "Formatting the NAS test LUN (disk $($nasLun.Number), serial $NasSerial) for cachedisk"
+    $null = Invoke-Cachedisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
     $zStart = Wait-ZvolSettled
     Add-Note ('zvol {0} after image-format: {1} referenced' -f $Zvol, (Format-Zvol $zStart))
     # The volume was just formatted, so whatever the old cache's log held
     # for it is moot.
-    $null = Invoke-Nasdisk @('cache-create', '-c', $ConfPath, '--replace', '--discard-unwritten')
-    $ci = Invoke-Nasdisk @('cache-info', '-c', $ConfPath)
+    $null = Invoke-Cachedisk @('cache-create', '-c', $ConfPath, '--replace', '--discard-unwritten')
+    $ci = Invoke-Cachedisk @('cache-info', '-c', $ConfPath)
     if (-not ($ci.Output -match 'writes:\s+write-back')) { throw 'The new cache is not in write-back mode' }
     $disk = Start-Disk 'first'
     $D = Mount-TrialVolume $disk
     $r = Invoke-Native 'fsutil.exe' @('fsinfo', 'sectorinfo', "${D}:")
     foreach ($l in @($r.Output | Where-Object { $_ -match '\S' })) { Write-Log "  fsutil sectorinfo: $l" }
     $thin = @($r.Output | Where-Object { $_ -match 'Thin|Slab|Trim|Unmap' })
-    if ($thin.Count -gt 0) { Add-Note ('Windows sees the nasdisk drive as: ' + (($thin | ForEach-Object { "$_".Trim() }) -join '; ')) }
+    if ($thin.Count -gt 0) { Add-Note ('Windows sees the cachedisk drive as: ' + (($thin | ForEach-Object { "$_".Trim() }) -join '; ')) }
 
     # A. A copy larger than the write log.
     if (-not $SourceDir) { $SourceDir = Find-SteamGame }
@@ -416,8 +416,8 @@ try {
     Stop-Disk
     # A session whose serve died stays, reconnecting, until logged out.
     try { Clear-StaleLoopSession } catch { $failures.Add("logout: $($_.Exception.Message)"); Write-Log $_.Exception.Message }
-    try { $null = Invoke-Nasdisk @('cache-info', '-c', $ConfPath) -AllowFailure } catch { }
-    try { $null = Invoke-Nasdisk @('image-info', '-c', $ConfPath) -AllowFailure } catch { }
+    try { $null = Invoke-Cachedisk @('cache-info', '-c', $ConfPath) -AllowFailure } catch { }
+    try { $null = Invoke-Cachedisk @('image-info', '-c', $ConfPath) -AllowFailure } catch { }
     try { Write-SystemEvents $trialStart } catch { Write-Log "System log: $($_.Exception.Message)" }
     $checks = @($notes | Where-Object { $_ -like 'CHECK *' })
     $passed = @($checks | Where-Object { $_ -match ': passed' }).Count

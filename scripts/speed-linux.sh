@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Speed of reads from the SSD cache through nasdisk's Linux drive
+# Speed of reads from the SSD cache through cachedisk's Linux drive
 # (/dev/nbdN), next to the same reads from a file on the disk that holds
 # the cache: the Linux counterpart of the Windows drive tests of
 # speed-variants.ps1.
 #
-#   sudo scripts/speed-linux.sh [path/to/nasdisk] [results dir]
+#   sudo scripts/speed-linux.sh [path/to/cachedisk] [results dir]
 #
-# By default `nasdisk ram-target` stands in for the NAS, as in
+# By default `cachedisk ram-target` stands in for the NAS, as in
 # e2e-linux-nbd.sh. With NAS_SETTINGS=FILE the test runs against a real NAS
-# volume instead: FILE holds the nas_* lines of a nasdisk configuration,
+# volume instead: FILE holds the nas_* lines of a cachedisk configuration,
 # and WIPE_NAS_VOLUME=yes must confirm that the volume may be overwritten.
 # The script refuses a volume that holds anything but a blank disk or an
 # earlier run of this test.
@@ -47,7 +47,7 @@
 # last line printed is "speed-linux: done, exit code N".
 set -uo pipefail
 
-BIN=$(readlink -f "${1:-target/release/nasdisk}")
+BIN=$(readlink -f "${1:-target/release/cachedisk}")
 OUT=$(mkdir -p "${2:-speed-linux-results}" && readlink -f "${2:-speed-linux-results}")
 NAS_SETTINGS=${NAS_SETTINGS:-}
 SPAN=${SPAN:-16G}
@@ -61,7 +61,7 @@ EXTRA_CONF=${EXTRA_CONF:-}
 VARIANTS=${VARIANTS:-}
 LABEL=speed-trial
 NAME=speed
-CONF="$OUT/nasdisk.conf"
+CONF="$OUT/cachedisk.conf"
 BASE_CONF="$OUT/base.conf"
 STATUS="$OUT/$NAME.status"
 CACHE="$OUT/cache.bin"
@@ -74,7 +74,7 @@ SERVES_CSV="$OUT/serves.csv"
 DEEP_IDLE_US=20
 LOG="$OUT/log.txt"
 NAS_PORT=${NAS_PORT:-3272}
-NAS_IQN=iqn.2026-12.local.nasdisk:speed-nas
+NAS_IQN=iqn.2026-12.local.cachedisk:speed-nas
 NAS_SERIAL=NASDISKSPEED001
 
 # id|name|fio options|what to compare (iops or mibs). @QUARTER@ is a
@@ -380,7 +380,7 @@ src=$(df --output=source "$OUT" | tail -n 1)
 disk=$(lsblk -no PKNAME "$src" 2> /dev/null | head -1)
 model=$([ -n "$disk" ] && tr -s ' ' < "/sys/block/$disk/device/model" 2> /dev/null)
 {
-  echo "# nasdisk read speed on Linux"
+  echo "# cachedisk read speed on Linux"
   echo
   echo "$("$BIN" --version 2>&1) on $(uname -m), kernel $(uname -r), $(nproc) CPUs" \
     "($(lscpu 2> /dev/null | sed -n 's/^Model name: *//p' | sort -u | paste -sd/ -))"
@@ -398,7 +398,7 @@ model=$([ -n "$disk" ] && tr -s ' ' < "/sys/block/$disk/device/model" 2> /dev/nu
 echo "round,where,test,iops,mib_s,mean_ms,p99_ms,serve_cpu_pct" > "$CSV"
 echo "round,where,test,state,name,exit_latency_us,entries_per_s,residency_pct" > "$IDLE_CSV"
 echo "serve,round,variant" > "$SERVES_CSV"
-log "nasdisk read speed test: $BIN, results in $OUT; variants: ${VNAMES[*]}"
+log "cachedisk read speed test: $BIN, results in $OUT; variants: ${VNAMES[*]}"
 
 # The NAS (or its stand-in), the configuration, the cache and the volume.
 if [ -n "$NAS_SETTINGS" ]; then
@@ -418,7 +418,7 @@ nas_target = $NAS_IQN
 nas_portal = 127.0.0.1:$NAS_PORT
 nas_chap_user = nas
 nas_chap_secret_file = $OUT/nas-chap.txt
-nas_initiator_name = iqn.2026-12.local.nasdisk.client:speed
+nas_initiator_name = iqn.2026-12.local.cachedisk.client:speed
 EOF
 fi
 cat >> "$BASE_CONF" << EOF

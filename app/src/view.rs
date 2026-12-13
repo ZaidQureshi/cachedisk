@@ -1,4 +1,4 @@
-//! What a drive's card says, worked out from what nasdisk reports: plain
+//! What a drive's card says, worked out from what cachedisk reports: plain
 //! functions, so tests can check the wording without drawing anything.
 
 use crate::model::{DriveInfo, GameShare, Prefetch, Status};
@@ -231,7 +231,7 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
     let cache = match (cache_size, cache_path) {
         (Some(size), Some(path)) if size > 0 => {
             let place = format!("Cache on {}, {}", cache_place(&path), self::size(size));
-            // A drive still running an older nasdisk (until it restarts
+            // A drive still running an older cachedisk (until it restarts
             // after an upgrade) does not say how full its cache is.
             Some(match (st.and_then(|s| s.cache_filled), holds) {
                 (Some(filled), Some(holds)) if holds > 0 => Bar {
@@ -283,7 +283,7 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
         if let Some(e) = &d.status_error {
             if e.contains("os error 5") || e.contains("ermission denied") {
                 notes.push(
-                    "Update nasdisk to see this drive's details: its status file is for administrators only.".into(),
+                    "Update $disk to see this drive's details: its status file is for administrators only.".into(),
                 );
             } else if running {
                 notes.push(format!("No status: {e}"));
@@ -291,7 +291,7 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
         }
     }
     if health == Health::Problem && pill == "Not responding" {
-        notes.push("The drive has not reported for a while: nasdisk may be stuck.".into());
+        notes.push("The drive has not reported for a while: $disk may be stuck.".into());
     }
     if d.start_at_boot == Some(false) {
         notes.push("Mount at startup is off".into());
@@ -338,7 +338,7 @@ mod tests {
             status: Some(Status {
                 state: "serving".into(),
                 nas: Some("up".into()),
-                cache_path: Some(r"C:\ProgramData\nasdisk\games-cache.bin".into()),
+                cache_path: Some(r"C:\ProgramData\cachedisk\games-cache.bin".into()),
                 cache_size: Some(1 << 40),
                 cache_filled: Some(900 << 30),
                 log_size: Some(16 << 30),
@@ -400,8 +400,8 @@ mod tests {
     }
 
     #[test]
-    fn a_drive_on_an_older_nasdisk_shows_no_cache_fill() {
-        // Before an upgrade's restart, the running nasdisk writes no
+    fn a_drive_on_an_older_cachedisk_shows_no_cache_fill() {
+        // Before an upgrade's restart, the running cachedisk writes no
         // cache_filled_bytes: the size comes from the settings, and the
         // card says nothing about how full the cache is.
         let mut d = serving(100);
@@ -449,14 +449,14 @@ mod tests {
         d.status_error = Some(r"cannot read C:\x.status: Access is denied. (os error 5)".into());
         let v = drive_view(&d, 101);
         assert_eq!(v.pill, "Running");
-        assert!(v.notes[0].starts_with("Update nasdisk"));
+        assert!(v.notes[0].starts_with("Update $disk"));
     }
 
     #[test]
     fn places() {
         assert_eq!(short_place(r"g:\"), "G:");
         assert_eq!(short_place("/mnt/data"), "/mnt/data");
-        assert_eq!(cache_place("/var/lib/nasdisk/c.bin"), "/var/lib/nasdisk");
+        assert_eq!(cache_place("/var/lib/cachedisk/c.bin"), "/var/lib/cachedisk");
         assert_eq!(cache_place("/c.bin"), "/");
     }
 }

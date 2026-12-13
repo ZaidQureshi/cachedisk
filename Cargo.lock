@@ -7,6 +7,23 @@ name = "aligned-buf"
 version = "0.2.0"
 
 [[package]]
+name = "cachedisk"
+version = "0.2.0"
+dependencies = [
+ "cachedisk-engine",
+ "iscsi-initiator",
+ "iscsi-target",
+ "work-queue",
+]
+
+[[package]]
+name = "cachedisk-engine"
+version = "0.2.0"
+dependencies = [
+ "aligned-buf",
+]
+
+[[package]]
 name = "iscsi-initiator"
 version = "0.2.0"
 dependencies = [
@@ -19,23 +36,6 @@ version = "0.2.0"
 dependencies = [
  "aligned-buf",
  "work-queue",
-]
-
-[[package]]
-name = "nasdisk"
-version = "0.2.0"
-dependencies = [
- "iscsi-initiator",
- "iscsi-target",
- "nasdisk-engine",
- "work-queue",
-]
-
-[[package]]
-name = "nasdisk-engine"
-version = "0.2.0"
-dependencies = [
- "aligned-buf",
 ]
 
 [[package]]
