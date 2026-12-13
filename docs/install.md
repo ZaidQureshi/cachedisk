@@ -244,6 +244,43 @@ mount runs the new one. To switch a drive over at once:
 (`service install` from the new folder also puts the new program in place,
 for the drive it installs and for every other drive's next mount.)
 
+## Moving from nasdisk
+
+\$disk was called nasdisk up to version 0.2. A drive that nasdisk set up
+keeps running under its old service, `nasdisk-NAME`, until it is moved.
+To move it, unzip \$disk and run its `cachedisk-app.exe`: a card lists the
+drives nasdisk set up, and **Move to \$disk** moves them. Or, from
+PowerShell as administrator:
+
+```
+C:\Tools\cachedisk\cachedisk.exe migrate          # says what it would do
+C:\Tools\cachedisk\cachedisk.exe migrate --yes    # does it
+```
+
+For each drive, `migrate`:
+
+- stops it, which is refused while a program has the drive open (close it
+  and run `migrate` again);
+- renames the folders named nasdisk that hold its settings and cache, where
+  setup put them (`C:\ProgramData\nasdisk`, and `X:\nasdisk` for a cache on
+  another disk), to cachedisk, so even a large cache moves at once, and
+  changes the paths in its settings;
+- adds `names = nasdisk` to its settings: the drive keeps its iSCSI names
+  and its disk's serial number, so Windows sees the same disk at the same
+  letter, and the NAS lets the same initiator in;
+- installs its service as `cachedisk-NAME`, with the old one's start type
+  and permissions (an account that could mount the drive still can), and
+  mounts the drive again.
+
+If a step fails, what was done is undone and the drive runs as before.
+Once every drive runs as \$disk, the old services go, then nasdisk's
+program in `C:\Program Files\nasdisk` with its Start menu entry and its
+entry under Installed apps. If nasdisk's app was installed, the \$disk app
+is installed in its place (run `migrate` from the folder that has
+`cachedisk-app.exe`). The next time the app starts, it moves your own
+settings for it, and starts its icon by the clock when you sign in if
+nasdisk's did.
+
 ## Uninstalling
 
 Remove each drive first: in the app, Manage, then Remove (it writes

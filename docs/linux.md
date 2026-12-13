@@ -252,6 +252,30 @@ SSD (fio with direct I/O except in the last row; averages of 3 rounds):
 `scripts/speed-linux.sh` measures a machine the same way and compares
 settings side by side (`VARIANTS`, in the script's header).
 
+## Moving from nasdisk
+
+\$disk was called nasdisk up to version 0.2. A drive that nasdisk set up
+keeps running as `nasdisk-NAME.service` until it is moved:
+
+```
+sudo cachedisk migrate          # says what it would do
+sudo cachedisk migrate --yes    # does it
+```
+
+For each drive, `migrate` unmounts and stops it (refused while a program
+has a file open on it), renames the folders named nasdisk that hold its
+files (`/etc/nasdisk` and `/var/lib/nasdisk`, or one in `/var/cache`,
+`/var/log`, `/opt`, `/srv`, `/usr/local/etc` or `/usr/local/var`) to
+cachedisk, and changes the paths in its settings. It adds `names = nasdisk`
+to them, so the drive keeps its NBD backend name and `/dev/nasdisk/NAME`
+(and gets `/dev/cachedisk/NAME` as well). Then it installs
+`cachedisk-NAME.service` with a mount unit where the old one mounted the
+drive, each starting at boot if the old one did, and mounts the drive
+again. If a step fails, what was done is undone and the drive runs as
+before. Last, nasdisk's units, udev rule and `/usr/local/bin/nasdisk` go.
+If nasdisk came from a package, remove that package afterwards (`sudo apt
+remove nasdisk`, `sudo dnf remove nasdisk` or `sudo pacman -R nasdisk`).
+
 ## Uninstalling
 
 ```

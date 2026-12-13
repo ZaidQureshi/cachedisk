@@ -208,6 +208,10 @@ Every download is listed in `SHA256SUMS.txt` and carries a GitHub build
 provenance attestation ([docs/releasing.md](docs/releasing.md) shows how to
 check them).
 
+\$disk was called nasdisk up to version 0.2. Drives set up then move to
+\$disk with `cachedisk migrate`, or the app's Move to \$disk: see "Moving
+from nasdisk" in the guide for your system.
+
 ## Using it
 
 On Windows, the app walks you through adding a drive: the NAS, the

@@ -174,6 +174,27 @@ What the service does:
 - Leave `/private/var/run/cachedisk` alone: it holds serve's socket and the
   hidden NFS mount the disk image is attached from.
 
+## Moving from nasdisk
+
+\$disk was called nasdisk up to version 0.2. A drive that nasdisk set up
+keeps running as the LaunchDaemon `org.nasdisk.NAME` until it is moved:
+
+```
+sudo cachedisk migrate          # says what it would do
+sudo cachedisk migrate --yes    # does it
+```
+
+For each drive, `migrate` ejects and stops it (refused while a program has
+a file open on it), renames the folders named nasdisk that hold its files
+(such as `/etc/nasdisk` or `/Library/Application Support/nasdisk`) to
+cachedisk, keeping them out of Time Machine if they were, and changes the
+paths in its settings. It adds `names = nasdisk` to them, so the drive
+keeps its identity. Then it installs the LaunchDaemon
+`io.github.zaidqureshi.cachedisk.NAME`, starting at boot if the old one
+did, which mounts the drive again. If a step fails, what was done is undone
+and the drive runs as before. Last, nasdisk's LaunchDaemon and
+`/usr/local/bin/nasdisk` go.
+
 ## Uninstalling
 
 ```
