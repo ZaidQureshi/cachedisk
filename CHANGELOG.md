@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Steam games: `nasdisk games` lists the Steam games on the drives being
+  served, most recently played first, with each game's size and how much
+  of it is on the SSD; `nasdisk prefetch --game NAME` (a name or a Steam
+  app id) loads one with its workshop items and shader cache (and its
+  Proton prefix on Linux). Libraries are found on the drives themselves,
+  without Steam, a sign-in or the registry. `--drive NAME` picks a drive
+  by name for `games` and `prefetch`.
+- The app prefetches: a Prefetch card on a drive's Manage screen lists
+  its Steam games, each with a bar of how much is on the SSD and a
+  Prefetch button, prefetches a folder chosen from the drive, and shows
+  the job with Cancel. The icon by the clock shows a prefetch under way
+  and says when a game is on the SSD.
+
 ## 0.2.0
 
 The first published release. (Version 0.1.0 was tagged but never

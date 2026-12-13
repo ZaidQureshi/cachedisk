@@ -8,7 +8,10 @@
 //! nasdisk once with administrator rights, which the system asks the person
 //! for (UAC on Windows, polkit on Linux, the password dialog on macOS).
 
-use crate::model::{DriveInfo, DriveList, FoundVolume, LocalDisk, LocalDiskList, NasFind, Status};
+use crate::model::{
+    DriveInfo, DriveList, FoundVolume, Game, GameLine, GameNote, GameShare, LocalDisk, LocalDiskList, NasFind,
+    Prefetch, Status,
+};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -126,6 +129,29 @@ pub struct Install {
     pub same_app: bool,
 }
 
+/// What to prefetch: a Steam game or a folder of the drive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrefetchTarget {
+    /// A game, by its Steam app id; with its name, to show.
+    Game { appid: u64, name: String },
+    /// A folder, by its full path.
+    Folder(String),
+}
+
+/// The folders in `path` (not links), sorted, without the system's own
+/// (`$RECYCLE.BIN`, `System Volume Information`, `lost+found`).
+pub fn list_folders(path: &Path) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = std::fs::read_dir(path)
+        .map_err(|e| format!("cannot list {}: {e}", path.display()))?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !(n.starts_with('$') || n.eq_ignore_ascii_case("System Volume Information") || n == "lost+found"))
+        .collect();
+    out.sort_by_key(|n| n.to_lowercase());
+    Ok(out)
+}
+
 /// The icon by the clock, as the window's Settings card shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrayState {
@@ -163,6 +189,25 @@ pub trait Backend: Send + Sync {
     /// Makes the drive and its file system fill its volume on the NAS, once
     /// the volume is bigger there. What it holds stays.
     fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String>;
+    /// The Steam games on a drive being served, passed to `each` line by
+    /// line as `nasdisk games --json` prints them: every game with its size
+    /// first, then how much of each is on the SSD.
+    fn games(&self, _d: &DriveInfo, _each: &mut dyn FnMut(GameLine)) -> Result<(), String> {
+        Ok(())
+    }
+    /// Has the drive fetch a game or a folder into its SSD cache, in the
+    /// background; says what it queued.
+    fn prefetch(&self, _d: &DriveInfo, _what: &PrefetchTarget) -> Result<String, String> {
+        Err("prefetch is not available here".into())
+    }
+    /// Cancels a prefetch job of the drive.
+    fn cancel_prefetch(&self, _d: &DriveInfo, _job: u64) -> Result<String, String> {
+        Err("prefetch is not available here".into())
+    }
+    /// The folders in a folder of a drive (Add a folder).
+    fn folders(&self, path: &str) -> Result<Vec<String>, String> {
+        list_folders(Path::new(path))
+    }
     /// Where nasdisk is installed and whether this copy is that one; `None`
     /// where the app does not install itself (the demo; Linux and macOS for
     /// now).
@@ -451,6 +496,80 @@ impl Backend for System {
         crate::elevate::run_with_request(&self.nasdisk, "allow-mount", &request, &|_| {})
     }
 
+    fn games(&self, d: &DriveInfo, each: &mut dyn FnMut(GameLine)) -> Result<(), String> {
+        use std::io::{BufRead, Read};
+        let mut cmd = Command::new(&self.nasdisk);
+        cmd.args(["games", "--json", "--drive", d.name.as_str()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        // Its error output on a thread of its own, so that neither pipe
+        // fills while the other is read.
+        let err = child.stderr.take().map(|mut e| {
+            std::thread::spawn(move || {
+                let mut t = String::new();
+                let _ = e.read_to_string(&mut t);
+                t
+            })
+        });
+        if let Some(out) = child.stdout.take() {
+            for line in std::io::BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                if let Ok(l) = serde_json::from_str::<GameLine>(&line) {
+                    each(l);
+                }
+            }
+        }
+        let status = child.wait().map_err(|e| format!("cannot run {}: {e}", self.nasdisk.display()))?;
+        let err = err.and_then(|t| t.join().ok()).unwrap_or_default();
+        if status.success() {
+            Ok(())
+        } else {
+            Err(err.trim().trim_start_matches("nasdisk: ").to_string())
+        }
+    }
+
+    fn prefetch(&self, d: &DriveInfo, what: &PrefetchTarget) -> Result<String, String> {
+        let appid;
+        let target: Vec<&str> = match what {
+            PrefetchTarget::Game { appid: id, .. } => {
+                appid = id.to_string();
+                vec!["--game", appid.as_str()]
+            }
+            PrefetchTarget::Folder(path) => vec![path.as_str()],
+        };
+        if cfg!(windows) {
+            // The accounts allowed to mount and unmount the drive may use
+            // its channel.
+            let mut args = vec!["prefetch", "--background", "--drive", d.name.as_str()];
+            args.extend(target);
+            return self.run(&args).map(|out| out.trim().to_string());
+        }
+        // Linux and macOS: root only, for now.
+        let conf = System::config(d)?;
+        let mut args = vec!["prefetch", "--background", "-c", conf];
+        args.extend(target);
+        crate::elevate::run(&self.nasdisk, &args)?;
+        Ok(String::new())
+    }
+
+    fn cancel_prefetch(&self, d: &DriveInfo, job: u64) -> Result<String, String> {
+        let job = job.to_string();
+        if cfg!(windows) {
+            return self.run(&["prefetch", "--cancel", job.as_str(), "--drive", d.name.as_str()]);
+        }
+        let conf = System::config(d)?;
+        crate::elevate::run(&self.nasdisk, &["prefetch", "--cancel", job.as_str(), "-c", conf])?;
+        Ok(String::new())
+    }
+
     fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
         let portal = portal(&nas.host, nas.port);
         let mut args = vec!["nas-find", "--json", "--portal", portal.as_str()];
@@ -653,6 +772,10 @@ struct DemoState {
     drives: Vec<DriveInfo>,
     /// When the numbers last moved on.
     last: u64,
+    /// The games drive's Steam games, and how much of each is on the SSD.
+    games: Vec<(Game, GameShare)>,
+    /// The game the prefetch job loads, if it is one.
+    prefetching: Option<u64>,
 }
 
 impl Demo {
@@ -670,7 +793,16 @@ impl Demo {
     }
 
     fn make(now: u64, fixed_time: Option<u64>, windows: bool) -> Demo {
-        Demo { state: Mutex::new(DemoState { drives: demo_drives(now, windows), last: now }), fixed_time, windows }
+        Demo {
+            state: Mutex::new(DemoState {
+                drives: demo_drives(now, windows),
+                last: now,
+                games: demo_games(now, windows),
+                prefetching: None,
+            }),
+            fixed_time,
+            windows,
+        }
     }
 
     /// A moment between the steps of a change, unless time stands still.
@@ -691,6 +823,25 @@ impl Demo {
         let mut s = self.lock();
         let dt = now.saturating_sub(s.last);
         s.last = now;
+        let mut finished = false;
+        for d in &mut s.drives {
+            if let Some(p) = d.status.as_mut().and_then(|st| st.prefetch.as_mut()).filter(|p| p.active()) {
+                p.state = "running".into();
+                p.fetched = (p.fetched + p.rate.saturating_mul(dt)).min(p.total.saturating_sub(p.skipped));
+                if p.done() >= p.total {
+                    p.state = "done".into();
+                    p.text = format!("done: {}, {} fetched, in a moment", p.label, crate::view::size(p.fetched));
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            if let Some(id) = s.prefetching.take() {
+                for (_, share) in s.games.iter_mut().filter(|(g, _)| g.appid == id) {
+                    share.on_ssd = share.on_disk;
+                }
+            }
+        }
         for d in &mut s.drives {
             let running = d.service_state == "running";
             if let Some(st) = d.status.as_mut() {
@@ -718,6 +869,49 @@ impl Default for Demo {
 
 /// The demo's games drive's NAS volume.
 const GAMES_SERIAL: &str = "6589cfc000000e7c";
+
+/// The demo's Steam games (made-up names): the games drive's library.
+fn demo_games(now: u64, windows: bool) -> Vec<(Game, GameShare)> {
+    let library = if windows { r"G:\SteamLibrary" } else { "/mnt/games/SteamLibrary" };
+    let sep = if windows { '\\' } else { '/' };
+    // App id, name, size, last played, percent on the SSD, installed.
+    type DemoGame<'a> = (u64, &'a str, u64, Option<u64>, u64, bool);
+    let list: [DemoGame; 5] = [
+        (2_210_430, "Skyward Raid", 166 * GIB / 10 * 9, Some(now.saturating_sub(3_600)), 12, true),
+        (1_840_120, "Iron Harbor", 71 * GIB, Some(now.saturating_sub(2 * 86_400)), 100, true),
+        (1_502_870, "Lumen Drift", 33 * GIB, Some(now.saturating_sub(9 * 86_400)), 41, true),
+        (1_288_600, "Atlas Frontier", 92 * GIB, None, 0, true),
+        (1_066_840, "Ember Hollow", 148 * GIB, Some(now.saturating_sub(40 * 86_400)), 0, false),
+    ];
+    list.iter()
+        .map(|&(appid, name, size, last_played, pct, installed)| {
+            let folder = format!("{library}{sep}steamapps{sep}common{sep}{name}");
+            let on_disk = size + size / 200;
+            (
+                Game {
+                    drive: "games".into(),
+                    library: library.into(),
+                    appid,
+                    name: name.into(),
+                    installdir: name.into(),
+                    size,
+                    last_played,
+                    installed,
+                    folders: vec![folder],
+                },
+                GameShare {
+                    library: library.into(),
+                    appid,
+                    files: size / (24 << 20),
+                    bytes: size,
+                    on_disk,
+                    on_ssd: if pct >= 100 { on_disk } else { on_disk / 100 * pct },
+                    read_files: 0,
+                },
+            )
+        })
+        .collect()
+}
 
 fn demo_drives(now: u64, windows: bool) -> Vec<DriveInfo> {
     use crate::model::Volume;
@@ -871,6 +1065,114 @@ impl Backend for Demo {
         let drive = s.drives.iter_mut().find(|x| x.name == d.name).ok_or("no such drive")?;
         drive.mount_without_admin = true;
         Ok(format!("this account can mount and unmount the drive {} without administrator rights", d.name))
+    }
+
+    fn games(&self, d: &DriveInfo, each: &mut dyn FnMut(GameLine)) -> Result<(), String> {
+        self.pause();
+        let s = self.lock();
+        let Some(drive) =
+            s.drives.iter().find(|x| x.name == d.name && x.service_state == "running" && !x.volumes.is_empty())
+        else {
+            return Err(format!("no drive called {} is being served", d.name));
+        };
+        // As on Windows: only the accounts allowed to start the drive's
+        // service may use its channel, which counts what is on the SSD.
+        let counted = !self.windows || drive.mount_without_admin;
+        let service = drive.service.clone();
+        let games: Vec<(Game, GameShare)> = s.games.iter().filter(|(g, _)| g.drive == d.name).cloned().collect();
+        drop(s);
+        for (g, _) in &games {
+            each(GameLine::Game(g.clone()));
+        }
+        if !counted {
+            if let Some((g, _)) = games.first() {
+                each(GameLine::Note(GameNote {
+                    library: Some(g.library.clone()),
+                    appid: None,
+                    text: format!(
+                        "the drive {}'s control channel cannot be reached: only administrators, and accounts \
+                         allowed to start the drive's service {service}, may use its control channel; run this \
+                         from an elevated prompt",
+                        d.name
+                    ),
+                }));
+            }
+        }
+        for (_, share) in games.iter().filter(|_| counted) {
+            each(GameLine::Share(share.clone()));
+        }
+        each(GameLine::Done { games: games.len() as u64 });
+        Ok(())
+    }
+
+    fn prefetch(&self, d: &DriveInfo, what: &PrefetchTarget) -> Result<String, String> {
+        self.pause();
+        let mut s = self.lock();
+        let (label, total, skipped, game) = match what {
+            PrefetchTarget::Game { appid, name } => {
+                let share = s.games.iter().find(|(g, _)| g.appid == *appid).map(|(_, x)| x.clone());
+                let share = share.ok_or_else(|| format!("no Steam game {appid} on the drive"))?;
+                (name.clone(), share.on_disk, share.on_ssd, Some(*appid))
+            }
+            PrefetchTarget::Folder(path) => {
+                let name = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(path);
+                (name.to_string(), 12 * GIB, 0, None)
+            }
+        };
+        let drive = s.drives.iter_mut().find(|x| x.name == d.name).ok_or("no such drive")?;
+        let st = drive.status.as_mut().ok_or("the drive is not being served")?;
+        let job = st.prefetch.as_ref().map_or(1, |p| p.job + 1);
+        // A quarter of it fetched, as if a moment had passed (the clock of
+        // the tests stands still).
+        let fetched = (total - skipped) / 4;
+        st.prefetch = Some(Prefetch {
+            job,
+            state: "running".into(),
+            label: label.clone(),
+            total,
+            fetched,
+            skipped,
+            missed: 0,
+            rate: 280 << 20,
+            queued: 0,
+            text: format!("running: {label}"),
+        });
+        s.prefetching = game;
+        Ok(format!("job {job} queued: {} to fetch", crate::view::size(total - skipped)))
+    }
+
+    fn cancel_prefetch(&self, d: &DriveInfo, job: u64) -> Result<String, String> {
+        let mut s = self.lock();
+        let p = s
+            .drives
+            .iter_mut()
+            .find(|x| x.name == d.name)
+            .and_then(|x| x.status.as_mut())
+            .and_then(|st| st.prefetch.as_mut())
+            .filter(|p| p.job == job && p.active());
+        let Some(p) = p else { return Err(format!("there is no prefetch job {job} under way")) };
+        p.state = "cancelled".into();
+        p.text = format!("cancelled: {}, {} fetched", p.label, crate::view::size(p.fetched));
+        s.prefetching = None;
+        Ok("cancelled 1 job".into())
+    }
+
+    fn folders(&self, path: &str) -> Result<Vec<String>, String> {
+        let last = path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or("");
+        let s = self.lock();
+        let list: Vec<String> = match last {
+            "G:" | "games" => vec!["Backups".into(), "SteamLibrary".into(), "Videos".into()],
+            "SteamLibrary" => vec!["steamapps".into()],
+            "steamapps" => vec!["common".into(), "shadercache".into(), "workshop".into()],
+            "common" => {
+                let mut names: Vec<String> = s.games.iter().map(|(g, _)| g.installdir.clone()).collect();
+                names.sort_by_key(|n| n.to_lowercase());
+                names
+            }
+            "Videos" => vec!["2025".into(), "2026".into()],
+            _ => Vec::new(),
+        };
+        Ok(list)
     }
 
     fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
@@ -1178,6 +1480,33 @@ mod tests {
         // Nothing listens there now.
         let e = system.find_volumes(&NasAddress { host: "127.0.0.1".into(), port, ..NasAddress::default() });
         assert!(e.unwrap_err().contains("cannot ask"));
+
+        // A Steam library: its game with its size, then why how much of it
+        // is on the SSD cannot be counted (it is on no drive nasdisk
+        // serves), then the end.
+        let lib = std::env::temp_dir().join(format!("nasdisk-app-steam-{}", std::process::id()));
+        let game = lib.join("steamapps").join("common").join("Space War");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("data.bin"), vec![1u8; 5000]).unwrap();
+        std::fs::write(
+            lib.join("steamapps").join("appmanifest_480.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"480\"\n\t\"name\"\t\t\"Spacewar\"\n\t\"StateFlags\"\t\t\"4\"\n\
+             \t\"installdir\"\t\t\"Space War\"\n\t\"SizeOnDisk\"\t\t\"5000\"\n}\n",
+        )
+        .unwrap();
+        let out = Command::new(system.program()).args(["games", "--json", "--library"]).arg(&lib).output().unwrap();
+        let _ = std::fs::remove_dir_all(&lib);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let lines: Vec<GameLine> =
+            String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let GameLine::Game(g) = &lines[0] else { panic!("{lines:?}") };
+        assert_eq!((g.appid, g.name.as_str(), g.size, g.installed), (480, "Spacewar", 5000, true));
+        assert!(matches!(&lines[1], GameLine::Note(n) if n.library.is_some() && n.appid.is_none()), "{lines:?}");
+        assert_eq!(lines.last(), Some(&GameLine::Done { games: 1 }));
+        // A drive that is not being served: nasdisk says so.
+        let d = DriveInfo { name: "nosuch".into(), ..DriveInfo::default() };
+        let e = system.games(&d, &mut |_| {}).unwrap_err();
+        assert!(e.contains("nosuch"), "{e}");
     }
 
     /// The way in to an elevated nasdisk (the pipe, the request, the steps
