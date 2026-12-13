@@ -327,9 +327,10 @@ unsafe fn from_wide(p: *const u16) -> String {
     String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
 }
 
-/// The cachedisk services (`cachedisk-NAME`): their names, states and
-/// processes. Needs no administrator rights.
-fn cachedisk_services(m: &Sc) -> Result<Vec<(String, u32, u32)>, String> {
+/// The services whose names are `prefix` and a drive's name
+/// (`cachedisk-NAME`): their names, states and processes. Needs no
+/// administrator rights.
+fn services_named(m: &Sc, prefix: &str) -> Result<Vec<(String, u32, u32)>, String> {
     // ENUM_SERVICE_STATUS_PROCESSW holds pointers: an 8-byte aligned buffer.
     let mut buf = vec![0u64; 8 << 10];
     let mut resume = 0u32;
@@ -366,7 +367,7 @@ fn cachedisk_services(m: &Sc) -> Result<Vec<(String, u32, u32)>, String> {
         for e in entries {
             // SAFETY: the name is a NUL-terminated string in the buffer.
             let name = unsafe { from_wide(e.name) };
-            if drive_of(&name, PREFIX).is_some() {
+            if drive_of(&name, prefix).is_some() {
                 out.push((name, e.current_state, e.process_id));
             }
         }
@@ -403,9 +404,15 @@ fn service_config(s: &Sc) -> Result<(u32, String), String> {
 /// The drives installed as Windows services, for `cachedisk drives`. Needs no
 /// administrator rights.
 pub(crate) fn installed() -> Result<Vec<Installed>, String> {
+    installed_as(PREFIX)
+}
+
+/// The drives whose services are named `prefix` and the drive's name:
+/// cachedisk's own, or (`nasdisk-`) those set up before the rename.
+pub(crate) fn installed_as(prefix: &str) -> Result<Vec<Installed>, String> {
     let m = scm(SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)?;
     let mut out = Vec::new();
-    for (service, state, pid) in cachedisk_services(&m)? {
+    for (service, state, pid) in services_named(&m, prefix)? {
         let wname = wide(&service);
         // SAFETY: a valid manager handle and name.
         let h = unsafe { OpenServiceW(m.0, wname.as_ptr(), SERVICE_QUERY_CONFIG) };
@@ -418,7 +425,7 @@ pub(crate) fn installed() -> Result<Vec<Installed>, String> {
             }
         };
         out.push(Installed {
-            name: drive_of(&service, PREFIX).unwrap_or_default(),
+            name: drive_of(&service, prefix).unwrap_or_default(),
             state: match state {
                 SERVICE_STOPPED => "stopped",
                 SERVICE_START_PENDING => "starting",
@@ -780,6 +787,37 @@ pub(crate) fn allow_start_and_stop(service: &str, sid: &str) -> Result<bool, Str
     Ok(true)
 }
 
+/// A service's permissions (its DACL), in SDDL: `cachedisk migrate` gives
+/// a drive's new service those of its old one, with any account that
+/// `allow-mount` let mount and unmount the drive.
+pub(crate) fn permissions(service: &str) -> Result<String, String> {
+    let s = open_by_name(service, READ_CONTROL)?;
+    dacl_of(&s).map_err(|e| format!("cannot read the permissions of {service}: {e}"))
+}
+
+/// Gives a service the permissions `dacl` (SDDL, as [`permissions`]
+/// reads them).
+pub(crate) fn set_permissions(service: &str, dacl: &str) -> Result<(), String> {
+    let s = open_by_name(service, WRITE_DAC)?;
+    let sd = Sd::from_sddl(dacl).map_err(|e| format!("cannot make the permissions {dacl:?}: {e}"))?;
+    // SAFETY: a handle with WRITE_DAC and a valid descriptor.
+    if unsafe { SetServiceObjectSecurity(s.0, DACL_SECURITY_INFORMATION, sd.0) } == 0 {
+        return Err(format!("cannot change the permissions of {service}: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Removes a stopped service by its name (`cachedisk migrate` removes the
+/// old services of the drives it moved).
+pub(crate) fn delete_by_name(service: &str) -> Result<(), String> {
+    let s = open_by_name(service, DELETE)?;
+    // SAFETY: a handle with DELETE access.
+    if unsafe { DeleteService(s.0) } == 0 {
+        return Err(format!("cannot remove {service}: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 /// How Windows writes the account `sid` (a checked SID) in permissions:
 /// the SID itself, or a short name for some accounts, such as `LA` for
 /// this computer's own Administrator account.
@@ -884,8 +922,8 @@ fn control(cfg: &Config, code: u32) -> Result<(), String> {
 
 /// What the status file says about a refused stop or detach asked at
 /// `asked` (Unix milliseconds) or later.
-fn refusal(cfg: &Config, asked: u64) -> Option<String> {
-    let st = read_status(&cfg.status_path).ok()?;
+fn refusal(status_path: &Path, asked: u64) -> Option<String> {
+    let st = read_status(status_path).ok()?;
     let at: u64 = st.get("stop_refused_unix_ms")?.parse().ok()?;
     (at >= asked).then(|| st.get("stop_refused").cloned().unwrap_or_default())
 }
@@ -895,9 +933,21 @@ fn refusal(cfg: &Config, asked: u64) -> Option<String> {
 /// it has logged the drive out; while a program holds the drive it refuses,
 /// stays running, and this returns what holds it.
 pub(crate) fn stop_service(cfg: &Config) -> Result<Option<Result<(), String>>, String> {
-    let name = service_name(cfg);
     let Some(s) = open_service(cfg, SERVICE_USER_DEFINED_CONTROL | SERVICE_QUERY_STATUS)? else { return Ok(None) };
-    let (state, _) = query(&s)?;
+    stop_opened(&s, &service_name(cfg), &cfg.status_path)
+}
+
+/// Stops the service `name`, whose drive's status file is `status_path`,
+/// as [`stop_service`] does: for `cachedisk migrate`, which stops the
+/// services of drives set up before the rename (`nasdisk-NAME`). The
+/// program they run takes the same request.
+pub(crate) fn stop_by_name(name: &str, status_path: &Path) -> Result<Option<Result<(), String>>, String> {
+    let s = open_by_name(name, SERVICE_USER_DEFINED_CONTROL | SERVICE_QUERY_STATUS)?;
+    stop_opened(&s, name, status_path)
+}
+
+fn stop_opened(s: &Sc, name: &str, status_path: &Path) -> Result<Option<Result<(), String>>, String> {
+    let (state, _) = query(s)?;
     if state == SERVICE_STOPPED {
         return Ok(None);
     }
@@ -905,13 +955,13 @@ pub(crate) fn stop_service(cfg: &Config) -> Result<Option<Result<(), String>>, S
     let t = Instant::now();
     let mut sent = false;
     loop {
-        let (state, _) = query(&s)?;
+        let (state, _) = query(s)?;
         if state == SERVICE_STOPPED {
             println!("Stopped {name}.");
             return Ok(Some(Ok(())));
         }
         if !sent {
-            match send(&s, CONTROL_STOP) {
+            match send(s, CONTROL_STOP) {
                 Ok(()) => sent = true,
                 // Starting (ask again once it runs), or stopping already
                 // (wait), or it stopped meanwhile (the next query says so).
@@ -924,7 +974,7 @@ pub(crate) fn stop_service(cfg: &Config) -> Result<Option<Result<(), String>>, S
             }
         }
         if sent && state == SERVICE_RUNNING {
-            if let Some(why) = refusal(cfg, asked) {
+            if let Some(why) = refusal(status_path, asked) {
                 return Ok(Some(Err(format!("{name} refused to stop: {why}. Close it and stop again."))));
             }
         }
@@ -963,7 +1013,7 @@ pub fn detach(args: &[String]) -> Result<(), String> {
                 }
             };
         }
-        if let Some(why) = refusal(&cfg, asked) {
+        if let Some(why) = refusal(&cfg.status_path, asked) {
             return Err(format!("{name} refused to detach: {why}. Close it and try again."));
         }
         if st.get("state").map(String::as_str) == Some("detaching") && last_print.elapsed() >= Duration::from_secs(5) {

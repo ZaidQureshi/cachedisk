@@ -274,14 +274,20 @@ fn drive_state(active: Option<&str>) -> &'static str {
 /// The drives installed as systemd units, for `cachedisk drives`. Needs no
 /// root.
 pub(crate) fn installed() -> Result<Vec<Installed>, String> {
+    units_installed("cachedisk-", MARK)
+}
+
+/// The drives whose units are `prefix` + NAME + `.service`, written by
+/// a `service install` that marked them with `mark`.
+fn units_installed(prefix: &str, mark: &str) -> Result<Vec<Installed>, String> {
     let Ok(dir) = fs::read_dir(UNIT_DIR) else { return Ok(Vec::new()) };
     let mut units: Vec<(String, String, Option<PathBuf>)> = dir
         .flatten()
         .filter_map(|e| {
             let unit = e.file_name().to_string_lossy().into_owned();
-            let name = unit.strip_prefix("cachedisk-")?.strip_suffix(".service")?.to_string();
+            let name = unit.strip_prefix(prefix)?.strip_suffix(".service")?.to_string();
             let text = fs::read_to_string(e.path()).ok()?;
-            if !text.starts_with(MARK) {
+            if !text.starts_with(mark) {
                 return None;
             }
             let config =
@@ -316,6 +322,90 @@ pub(crate) fn installed() -> Result<Vec<Installed>, String> {
             }
         })
         .collect())
+}
+
+// ------------------------------------------------- before the rename --
+
+/// The first line of the files that `service install` wrote while
+/// cachedisk was called nasdisk (up to 0.2): `cachedisk migrate` replaces
+/// them with cachedisk's.
+const OLD_MARK: &str = "# Written by `nasdisk service install`; `nasdisk service uninstall` removes it.";
+
+/// The drives set up as systemd units while cachedisk was called nasdisk
+/// (`nasdisk-NAME.service`).
+pub(crate) fn old_installed() -> Result<Vec<Installed>, String> {
+    units_installed("nasdisk-", OLD_MARK)
+}
+
+/// A mount unit that nasdisk's `service install --mount` wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OldMount {
+    pub unit: String,
+    pub at: PathBuf,
+    pub options: String,
+    pub active: bool,
+    pub enabled: bool,
+}
+
+/// The mount units nasdisk wrote for the unit `unit` (nasdisk-NAME.service).
+pub(crate) fn old_mounts(unit: &str) -> Vec<OldMount> {
+    let Ok(dir) = fs::read_dir(UNIT_DIR) else { return Vec::new() };
+    let mut out: Vec<OldMount> = dir
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let text = fs::read_to_string(e.path()).ok()?;
+            if !(name.ends_with(".mount")
+                && text.starts_with(OLD_MARK)
+                && text.lines().any(|l| l == format!("Wants={unit}")))
+            {
+                return None;
+            }
+            let field = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
+            Some(OldMount {
+                at: PathBuf::from(field("Where=")?),
+                options: field("Options=").unwrap_or_else(|| "defaults".into()),
+                active: unit_state(&name) == "active",
+                enabled: unit_enabled(&name),
+                unit: name,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.unit.cmp(&b.unit));
+    out
+}
+
+/// Whether systemd starts the unit at boot.
+fn unit_enabled(unit: &str) -> bool {
+    Command::new("systemctl").args(["is-enabled", "--quiet", unit]).status().is_ok_and(|s| s.success())
+}
+
+/// The other files nasdisk's `service install` wrote for the drive `name`:
+/// its udev rule and its device's drop-in, where they are.
+pub(crate) fn old_files(name: &str) -> Vec<PathBuf> {
+    let mut out = vec![Path::new(RULES_DIR).join(format!("61-nasdisk-{name}.rules"))];
+    if let Some(dev) = escape_path(&Path::new("/dev/nasdisk").join(name)) {
+        out.push(Path::new(UNIT_DIR).join(format!("{dev}.device.d")).join("nasdisk.conf"));
+    }
+    out.retain(|p| fs::read_to_string(p).is_ok_and(|t| t.starts_with(OLD_MARK)));
+    out
+}
+
+/// Where the units' files are, for `cachedisk migrate`.
+pub(crate) fn unit_path(unit: &str) -> PathBuf {
+    Path::new(UNIT_DIR).join(unit)
+}
+
+/// Runs systemctl (or another tool) for `cachedisk migrate`.
+pub(crate) fn systemctl(args: &[&str]) -> Result<(), String> {
+    run_tool("systemctl", args)
+}
+
+/// Has udev read its rules again.
+pub(crate) fn reload_udev() {
+    if let Err(e) = run_tool("udevadm", &["control", "--reload"]) {
+        warn!("{e}; udev picks the rules up within a few seconds");
+    }
 }
 
 /// Whether systemd has a job queued or running for the unit.

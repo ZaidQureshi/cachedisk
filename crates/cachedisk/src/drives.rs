@@ -360,11 +360,15 @@ pub fn drives(args: &[String]) -> Result<(), String> {
         }
     }
     let list: Vec<Drive> = installed()?.into_iter().map(look).collect();
+    // Drives set up while cachedisk was called nasdisk: `cachedisk migrate`
+    // moves them, and they are listed once it has.
+    let old = crate::migrate::old_drive_names();
     if as_json {
-        print!("{}", obj().add("drives", list.iter().map(Drive::json).collect::<Vec<_>>()).pretty());
+        let o = obj().add("drives", list.iter().map(Drive::json).collect::<Vec<_>>()).add("nasdisk_drives", old);
+        print!("{}", o.pretty());
         return Ok(());
     }
-    if list.is_empty() {
+    if list.is_empty() && old.is_empty() {
         println!("No drives are installed (cachedisk service install sets one up to start with the computer).");
     }
     for (n, d) in list.iter().enumerate() {
@@ -372,6 +376,18 @@ pub fn drives(args: &[String]) -> Result<(), String> {
             println!();
         }
         d.print();
+    }
+    if !old.is_empty() {
+        if !list.is_empty() {
+            println!();
+        }
+        println!(
+            "Set up by nasdisk, as cachedisk was called up to 0.2: {}. To move {} to cachedisk, run cachedisk \
+             migrate {}.",
+            old.join(", "),
+            if old.len() == 1 { "it" } else { "them" },
+            if cfg!(windows) { "as administrator" } else { "as root" }
+        );
     }
     Ok(())
 }

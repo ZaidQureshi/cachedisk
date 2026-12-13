@@ -145,6 +145,9 @@ mod imp {
 }
 
 #[cfg(windows)]
+pub(crate) use imp::{old_install, remove_old_install, OldInstall};
+
+#[cfg(windows)]
 mod imp {
     use super::*;
     use crate::setup::imp::{powershell, program_data};
@@ -185,6 +188,128 @@ if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
 $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\cachedisk'
 if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }
 "#;
+
+    /// Whether nasdisk's Start menu entry and its entry under Installed apps
+    /// are there (`1 0`: the entry, not the other).
+    const OLD_ENTRIES: &str = r#"
+$link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'nasdisk.lnk'
+$key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nasdisk'
+"$([int](Test-Path -LiteralPath $link)) $([int](Test-Path -LiteralPath $key))"
+"#;
+
+    const REMOVE_OLD_ENTRIES: &str = r#"
+$ErrorActionPreference = 'Stop'
+$link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'nasdisk.lnk'
+if (Test-Path -LiteralPath $link) { Remove-Item -LiteralPath $link -Force }
+$key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nasdisk'
+if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force }
+"#;
+
+    /// What nasdisk's `app-install` (up to 0.2) left, for `cachedisk
+    /// migrate`: its folder in Program Files with nasdisk.exe and the app,
+    /// its Start menu entry and its entry under Installed apps.
+    pub(crate) struct OldInstall {
+        dir: PathBuf,
+        /// nasdisk.exe, nasdisk-app.exe and what installs moved aside.
+        files: Vec<PathBuf>,
+        entries: bool,
+        /// Whether the app was installed (and so is installed again).
+        app: bool,
+    }
+
+    pub(crate) fn old_install() -> OldInstall {
+        let dir = folder().with_file_name("nasdisk");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                n == "nasdisk.exe" || n == "nasdisk-app.exe" || n.ends_with(".old")
+            })
+            .map(|e| e.path())
+            .collect();
+        files.sort();
+        let shown = powershell(OLD_ENTRIES, &[]).unwrap_or_default();
+        let entries = shown.split_whitespace().any(|w| w == "1");
+        let app =
+            entries || files.iter().any(|f| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("nasdisk-app.exe")));
+        OldInstall { dir, files, entries, app }
+    }
+
+    impl OldInstall {
+        pub(crate) fn is_empty(&self) -> bool {
+            self.files.is_empty() && !self.entries
+        }
+
+        pub(crate) fn describe(&self) -> Vec<String> {
+            let mut out = Vec::new();
+            if !self.files.is_empty() {
+                out.push(format!("deletes the old program in {}", self.dir.display()));
+            }
+            if self.entries {
+                out.push("removes nasdisk's Start menu entry and its entry under Installed apps".into());
+            }
+            if self.app {
+                out.push("installs the $disk app in their place".into());
+            }
+            out
+        }
+    }
+
+    /// Takes away what [`old_install`] found, and installs the app in its
+    /// place if it was there: says what it could not do.
+    pub(crate) fn remove_old_install(old: &OldInstall) -> Vec<String> {
+        let mut notes = Vec::new();
+        if old.entries {
+            step("Removing nasdisk's Start menu entry and its entry under Installed apps");
+            if let Err(e) = powershell(REMOVE_OLD_ENTRIES, &[]) {
+                notes.push(format!("cannot remove nasdisk's Start menu entry or its entry under Installed apps: {e}"));
+            }
+        }
+        if !old.files.is_empty() {
+            step(&format!("Deleting the old program in {}", old.dir.display()));
+            for f in &old.files {
+                if std::fs::remove_file(f).is_ok() {
+                    continue;
+                }
+                // In use (an app window that is open): moved aside first.
+                let aside = if f.extension().is_some_and(|e| e == "old") { f.clone() } else { aside_path(f) };
+                if aside != *f && std::fs::rename(f, &aside).is_err() {
+                    notes.push(format!("cannot delete {}: a program runs it", f.display()));
+                    continue;
+                }
+                delete_at_restart(&aside);
+            }
+            if std::fs::remove_dir(&old.dir).is_err() && old.dir.exists() {
+                let others = std::fs::read_dir(&old.dir).into_iter().flatten().flatten().any(|e| {
+                    let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    !n.ends_with(".old")
+                });
+                if others {
+                    notes.push(format!("{} holds other files, and stays", old.dir.display()));
+                } else {
+                    delete_at_restart(&old.dir);
+                }
+            }
+        }
+        if old.app {
+            let exe = std::env::current_exe().ok();
+            let beside = exe.as_deref().and_then(Path::parent).map(|d| d.join(APP));
+            if beside.is_some_and(|a| a.is_file()) {
+                match install() {
+                    Ok(text) => println!("{text}."),
+                    Err(e) => notes.push(format!("cannot install the app: {e}")),
+                }
+            } else {
+                notes.push(format!(
+                    "the old app was installed: run cachedisk app-install from the folder that has {APP} to install \
+                     the new one"
+                ));
+            }
+        }
+        notes
+    }
 
     /// Deletes what earlier installs moved aside, where nothing runs it any
     /// more.

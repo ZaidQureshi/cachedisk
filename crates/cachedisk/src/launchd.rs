@@ -183,34 +183,90 @@ fn program_arguments(plist: &str) -> Vec<String> {
 /// The drives installed as LaunchDaemons, for `cachedisk drives`. Needs no
 /// root.
 pub(crate) fn installed() -> Result<Vec<Installed>, String> {
+    daemons_installed("io.github.zaidqureshi.cachedisk.", MARK)
+}
+
+/// The drives whose daemons are labelled `prefix` + NAME, written by a
+/// `service install` that marked them with `mark`.
+fn daemons_installed(prefix: &str, mark: &str) -> Result<Vec<Installed>, String> {
     let Ok(dir) = fs::read_dir(DAEMON_DIR) else { return Ok(Vec::new()) };
-    let disabled = launchctl(&["print-disabled", "system"]).unwrap_or_default();
-    let mut out: Vec<Installed> = dir
+    let ours: Vec<(String, String)> = dir
         .flatten()
         .filter_map(|e| {
             let file = e.file_name().to_string_lossy().into_owned();
-            let name = file.strip_prefix("io.github.zaidqureshi.cachedisk.")?.strip_suffix(".plist")?.to_string();
+            let name = file.strip_prefix(prefix)?.strip_suffix(".plist")?.to_string();
             let text = fs::read_to_string(e.path()).ok()?;
-            if !text.contains(MARK) {
-                return None;
-            }
-            let label = format!("io.github.zaidqureshi.cachedisk.{name}");
+            text.contains(mark).then_some((name, text))
+        })
+        .collect();
+    if ours.is_empty() {
+        return Ok(Vec::new());
+    }
+    let disabled = launchctl(&["print-disabled", "system"]).unwrap_or_default();
+    let mut out: Vec<Installed> = ours
+        .into_iter()
+        .map(|(name, text)| {
+            let label = format!("{prefix}{name}");
             let (state, pid) = match launchctl(&["print", &format!("system/{label}")]) {
                 Ok(t) if parse_job(&t) == Job::Running => ("running", job_pid(&t)),
                 _ => ("stopped", None),
             };
-            Some(Installed {
+            Installed {
                 name,
                 state,
                 pid,
                 at_boot: Some(!is_disabled(&disabled, &label)),
                 config: config_arg(&program_arguments(&text)),
                 service: label,
-            })
+            }
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
+}
+
+// ------------------------------------------------- before the rename --
+
+/// In the files that `service install` wrote while cachedisk was called
+/// nasdisk (up to 0.2): `cachedisk migrate` replaces them with cachedisk's.
+const OLD_MARK: &str = "Written by `nasdisk service install`; `nasdisk service uninstall` removes it.";
+
+/// The drives set up as LaunchDaemons while cachedisk was called nasdisk
+/// (labelled `org.nasdisk.NAME`).
+pub(crate) fn old_installed() -> Result<Vec<Installed>, String> {
+    daemons_installed("org.nasdisk.", OLD_MARK)
+}
+
+/// The definition of the daemon `label`.
+pub(crate) fn plist_of(label: &str) -> PathBuf {
+    Path::new(DAEMON_DIR).join(format!("{label}.plist"))
+}
+
+/// Starts the daemon `label` again, loading it first if launchd has not
+/// (for `cachedisk migrate`, when it puts a drive back as it was).
+pub(crate) fn start_label(label: &str) -> Result<(), String> {
+    let target = format!("system/{label}");
+    if launchctl(&["print", &target]).is_ok() {
+        launchctl(&["kickstart", &target]).map(|_| ())
+    } else {
+        launchctl(&["bootstrap", "system", &plist_of(label).to_string_lossy()]).map(|_| ())
+    }
+}
+
+/// Unloads the daemon `label`, if launchd has it, and deletes its
+/// definition (its drive is stopped).
+pub(crate) fn remove_label(label: &str) -> Result<(), String> {
+    let target = format!("system/{label}");
+    if launchctl(&["print", &target]).is_ok() {
+        launchctl(&["bootout", &target])?;
+    }
+    let path = plist_of(label);
+    fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))
+}
+
+/// Keeps launchd from starting the daemon `label` at boot.
+pub(crate) fn disable_label(label: &str) -> Result<(), String> {
+    launchctl(&["disable", &format!("system/{label}")]).map(|_| ())
 }
 
 fn install(args: &[String]) -> Result<(), String> {

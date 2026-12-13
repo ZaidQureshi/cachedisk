@@ -25,6 +25,7 @@ mod json;
 mod launchd;
 mod localdisks;
 mod lock;
+mod migrate;
 mod names;
 mod nas;
 #[cfg_attr(windows, allow(dead_code))]
@@ -117,6 +118,11 @@ Commands:
                  apps (Windows; the app's Install button runs it)
   app-uninstall  Take them away again, once no drives are left (Windows;
                  Installed apps runs it through the app)
+  migrate        Move the drives set up while cachedisk was called nasdisk
+                 (0.2 and earlier) to cachedisk: their services, settings
+                 folders and cache folders get cachedisk's names, and the
+                 drives keep their disks' identity; then take the old
+                 program away (without --yes it only says what it would do)
   cache-create   Create the cache file and initialize it
   cache-info     Show the cache's state
   cache-discard  Empty the cache, dropping writes its write log has not yet
@@ -145,7 +151,7 @@ Commands:
 
 All commands but drives, local-disks, nas-find, setup, remove,
 resize-cache, grow, mount, unmount, allow-mount, app-install,
-app-uninstall, list-disks, ram-target, probe-flush, bench-read,
+app-uninstall, migrate, list-disks, ram-target, probe-flush, bench-read,
 read-tree and prefetch need --config FILE (or -c FILE), the
 configuration file. Example:
 
@@ -245,8 +251,13 @@ nas-find options:
                         Windows initiator's, else nas_initiator_name's
                         default)
 
-setup, remove, resize-cache, grow, mount, unmount, allow-mount, app-install
-and app-uninstall options:
+migrate options:
+  --yes                 Do it: stop the drives that run (refused while a
+                        program has one open), move them, and mount them
+                        again; if a step fails, everything is put back
+
+setup, remove, resize-cache, grow, mount, unmount, allow-mount, app-install,
+app-uninstall and migrate options:
   --pipe NAME           Read the request from, and write progress to, the
                         pipe the cachedisk app made (Windows)
   The request is key = value lines, up to a line \"end\". setup needs name,
@@ -379,6 +390,7 @@ fn main() -> ExitCode {
         Some("grow") => setup::grow(&args[1..]),
         Some("app-install") => install::app_install(&args[1..]),
         Some("app-uninstall") => install::app_uninstall(&args[1..]),
+        Some("migrate") => migrate::migrate(&args[1..]),
         #[cfg(windows)]
         Some("service") => service::command(&args[1..]),
         #[cfg(windows)]
