@@ -109,7 +109,7 @@ fn wrong_secret_and_unknown_target_are_refused() {
         Ok(_) => panic!("a wrong secret was accepted"),
     }
     let mut o = options(port);
-    o.target = "iqn.2026-12.local.nasdisk:nobody".into();
+    o.target = "iqn.2026-12.local.cachedisk:nobody".into();
     assert!(matches!(Session::login(&o), Err(LoginError::Refused { class: 2, .. })));
     let mut o = options(port);
     o.chap = None;

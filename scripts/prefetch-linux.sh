@@ -2,10 +2,10 @@
 # Prefetch on Linux, end to end through the kernel's NBD driver, with its
 # speeds: how a game or folder gets onto the SSD cache ahead of use.
 #
-#   sudo scripts/prefetch-linux.sh [path/to/nasdisk] [results dir]
+#   sudo scripts/prefetch-linux.sh [path/to/cachedisk] [results dir]
 #
-# By default `nasdisk ram-target` stands in for the NAS. With
-# NAS_SETTINGS=FILE (the nas_* lines of a nasdisk configuration: nas_serial,
+# By default `cachedisk ram-target` stands in for the NAS. With
+# NAS_SETTINGS=FILE (the nas_* lines of a cachedisk configuration: nas_serial,
 # nas_target, nas_portal, nas_chap_user, nas_chap_secret_file,
 # nas_initiator_name) and WIPE_NAS_VOLUME=yes it runs against a real NAS
 # volume, which it wipes: it refuses a volume that holds anything but a
@@ -17,9 +17,9 @@
 #
 #   cold      from an empty cache, every file read back and hashed, so
 #             from the NAS
-#   plan      nasdisk prefetch --plan: every byte of the files found on
+#   plan      cachedisk prefetch --plan: every byte of the files found on
 #             the disk, none to read through the file system
-#   prefetch  from an empty cache again, nasdisk prefetch on each file
+#   prefetch  from an empty cache again, cachedisk prefetch on each file
 #             system's folder: how long it took, how fast, nothing missed
 #   warm      after a restart, every file read back and hashed, and at
 #             least 99% of what was read came from the SSD cache
@@ -31,7 +31,7 @@
 # FAIL; results land in summary.md in the results directory.
 set -uo pipefail
 
-BIN=$(readlink -f "${1:-target/release/nasdisk}")
+BIN=$(readlink -f "${1:-target/release/cachedisk}")
 OUT=$(mkdir -p "${2:-prefetch-linux-results}" && readlink -f "${2:-prefetch-linux-results}")
 NAS_SETTINGS=${NAS_SETTINGS:-}
 DATA_MIB=${DATA_MIB:-256}
@@ -48,11 +48,11 @@ NAS_SIZE=${NAS_SIZE:-$((PART_MIB * 2 + 8))M}
 LABEL=e2e-trial
 NAME=e2e-prefetch
 MNT=("$OUT/ext4" "$OUT/xfs")
-CONF="$OUT/nasdisk.conf"
+CONF="$OUT/cachedisk.conf"
 SUMMARY="$OUT/summary.md"
 LOG="$OUT/log.txt"
 NAS_PORT=${NAS_PORT:-3272}
-NAS_IQN=iqn.2026-12.local.nasdisk:e2e-prefetch-nas
+NAS_IQN=iqn.2026-12.local.cachedisk:e2e-prefetch-nas
 NAS_SERIAL=NASDISKE2E0002
 
 NAS_PID=
@@ -66,7 +66,7 @@ DATA_BYTES=0
 mkdir -p "${MNT[@]}"
 : > "$LOG"
 {
-  echo "# nasdisk prefetch on Linux, $(uname -m), kernel $(uname -r)"
+  echo "# cachedisk prefetch on Linux, $(uname -m), kernel $(uname -r)"
   echo
   echo "$("$BIN" --version 2>&1); NAS: $([ -n "$NAS_SETTINGS" ] && echo "a real NAS volume" || echo "ram-target");" \
     "$DATA_MIB MiB of test data on each of ext4 and XFS"
@@ -250,7 +250,7 @@ for t in sfdisk mkfs.ext4 mkfs.xfs; do
   fi
 done
 modprobe nbd 2> /dev/null || true
-log "nasdisk prefetch trial: $BIN on $(uname -m), kernel $(uname -r)"
+log "cachedisk prefetch trial: $BIN on $(uname -m), kernel $(uname -r)"
 
 # Setup: the NAS (or its stand-in), the configuration, the cache and the
 # volume.
@@ -271,7 +271,7 @@ nas_target = $NAS_IQN
 nas_portal = 127.0.0.1:$NAS_PORT
 nas_chap_user = nas
 nas_chap_secret_file = $OUT/nas-chap.txt
-nas_initiator_name = iqn.2026-12.local.nasdisk.client:e2e-prefetch
+nas_initiator_name = iqn.2026-12.local.cachedisk.client:e2e-prefetch
 EOF
 fi
 cat >> "$CONF" << EOF

@@ -6,12 +6,12 @@
 
 <p align="center">
   <strong>The capacity of your NAS, at the speed of your SSD.</strong><br>
-  Said “cache disk”. The program is called <code>nasdisk</code>.
+  Said “cache disk”. The program is called <code>cachedisk</code>.
 </p>
 
 <p align="center">
-  <a href="https://github.com/ZaidQureshi/nasdisk/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/ZaidQureshi/nasdisk?include_prereleases&label=release"></a>
-  <a href="https://github.com/ZaidQureshi/nasdisk/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ZaidQureshi/nasdisk/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/ZaidQureshi/cachedisk/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/ZaidQureshi/cachedisk?include_prereleases&label=release"></a>
+  <a href="https://github.com/ZaidQureshi/cachedisk/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ZaidQureshi/cachedisk/actions/workflows/ci.yml/badge.svg"></a>
   <a href="#license"><img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue"></a>
   <img alt="Windows, Linux, macOS" src="https://img.shields.io/badge/runs%20on-Windows%20%7C%20Linux%20%7C%20macOS-555">
 </p>
@@ -53,7 +53,7 @@ the size.
 - **Free and open source**, MIT or Apache-2.0.
 
 <p align="center">
-  <img src="app/tests/snapshots/drives.png" alt="The nasdisk app showing its demo drives: Games (G:), mounted, 1.1 TiB used of 8 TiB, a 1 TiB cache on C: 88% filled, 96% of reads from the SSD in the last minute" width="640">
+  <img src="app/tests/snapshots/drives.png" alt="The $disk app showing its demo drives: Games (G:), mounted, 1.1 TiB used of 8 TiB, a 1 TiB cache on C: 88% filled, 96% of reads from the SSD in the last minute" width="640">
 </p>
 
 ## Performance
@@ -71,7 +71,7 @@ whose NAS sits behind a 2.5 GbE link:
 
 | | Time | Speed |
 | --- | --- | --- |
-| `nasdisk prefetch` the game into the SSD cache (from the NAS) | 9 min 41 s | 273 MiB/s, the NAS link's speed |
+| `cachedisk prefetch` the game into the SSD cache (from the NAS) | 9 min 41 s | 273 MiB/s, the NAS link's speed |
 | Read every file, 8 threads, from the $disk SSD cache | **37 s** | **4,274 MiB/s**, 100% from the SSD |
 | The same files from the same SSD's own NTFS, for comparison | 18 s | 8,882 MiB/s |
 
@@ -153,12 +153,12 @@ Full tables, latencies and how to run the same tests:
  Linux:   apps ── ext4 ── kernel NBD driver (in-tree) ── a socket pair ────┤
  macOS:   apps ── APFS ── disk image driver ── NFS on a root-only socket ──┤
                                                                            ▼
-                       nasdisk serve: the same engine on every system
+                       cachedisk serve: the same engine on every system
                          ├─ SSD write log + read cache (file or partition)
                          └─ NAS: an iSCSI volume on TrueNAS (a sparse zvol)
 ```
 
-On Windows, nasdisk reaches the NAS volume through Windows' own iSCSI
+On Windows, \$disk reaches the NAS volume through Windows' own iSCSI
 initiator; on Linux and macOS it logs in to it with an iSCSI initiator
 built into it. On Linux and macOS nothing listens on a network port; on
 Windows the loopback target listens on 127.0.0.1 only.
@@ -191,18 +191,18 @@ Only TrueNAS has been tested as the NAS.
 
 ## Install
 
-Download from the [releases](https://github.com/ZaidQureshi/nasdisk/releases)
+Download from the [releases](https://github.com/ZaidQureshi/cachedisk/releases)
 and follow the guide for your system: a zvol and iSCSI share on the NAS,
-then the app or a configuration file and `nasdisk service install`.
+then the app or a configuration file and `cachedisk service install`.
 
 | System | Download | Guide |
 | --- | --- | --- |
-| Windows 10 and 11 (x64) | `nasdisk-vX.Y.Z-windows-x64.zip`: signed `nasdisk.exe` and the app, `nasdisk-app.exe`, which installs both | [docs/install.md](docs/install.md) |
-| Debian, Ubuntu | `nasdisk_X.Y.Z_amd64.deb`, `nasdisk_X.Y.Z_arm64.deb` | [docs/linux.md](docs/linux.md) |
-| Fedora, RHEL, Rocky, Alma | `nasdisk-X.Y.Z-1.x86_64.rpm`, `nasdisk-X.Y.Z-1.aarch64.rpm` | [docs/linux.md](docs/linux.md) |
-| Arch Linux | `nasdisk-X.Y.Z-1-x86_64.pkg.tar.zst`, `nasdisk-X.Y.Z-1-aarch64.pkg.tar.zst` | [docs/linux.md](docs/linux.md) |
-| Any Linux (glibc 2.34+) | `nasdisk-vX.Y.Z-linux-x86_64.tar.gz`, `nasdisk-vX.Y.Z-linux-arm64.tar.gz` | [docs/linux.md](docs/linux.md) |
-| macOS 15+ | `nasdisk-vX.Y.Z-macos-universal.tar.gz`, one program for Apple silicon and Intel, signed ad hoc | [docs/macos.md](docs/macos.md) |
+| Windows 10 and 11 (x64) | `cachedisk-vX.Y.Z-windows-x64.zip`: signed `cachedisk.exe` and the app, `cachedisk-app.exe`, which installs both | [docs/install.md](docs/install.md) |
+| Debian, Ubuntu | `cachedisk_X.Y.Z_amd64.deb`, `cachedisk_X.Y.Z_arm64.deb` | [docs/linux.md](docs/linux.md) |
+| Fedora, RHEL, Rocky, Alma | `cachedisk-X.Y.Z-1.x86_64.rpm`, `cachedisk-X.Y.Z-1.aarch64.rpm` | [docs/linux.md](docs/linux.md) |
+| Arch Linux | `cachedisk-X.Y.Z-1-x86_64.pkg.tar.zst`, `cachedisk-X.Y.Z-1-aarch64.pkg.tar.zst` | [docs/linux.md](docs/linux.md) |
+| Any Linux (glibc 2.34+) | `cachedisk-vX.Y.Z-linux-x86_64.tar.gz`, `cachedisk-vX.Y.Z-linux-arm64.tar.gz` | [docs/linux.md](docs/linux.md) |
+| macOS 15+ | `cachedisk-vX.Y.Z-macos-universal.tar.gz`, one program for Apple silicon and Intel, signed ad hoc | [docs/macos.md](docs/macos.md) |
 
 Every download is listed in `SHA256SUMS.txt` and carries a GitHub build
 provenance attestation ([docs/releasing.md](docs/releasing.md) shows how to
@@ -228,22 +228,22 @@ log_size = 8G                           # 0 for a write-through cache
 chap_secret_file = games-chap.txt       # Windows only: the loopback login
 ```
 
-The main commands (`nasdisk --help` lists them all; on Linux and macOS run
+The main commands (`cachedisk --help` lists them all; on Linux and macOS run
 them with `sudo`):
 
 ```
-nasdisk list-disks                                   # Windows: find the NAS disk's serial
-nasdisk chap-create  -c games.conf                   # Windows: loopback login secret
-nasdisk image-format -c games.conf --yes-destroy-data
-nasdisk cache-create -c games.conf
-nasdisk service install -c games.conf --start        # serve from boot
-nasdisk status -c games.conf
-nasdisk stop   -c games.conf
-nasdisk detach -c games.conf                         # write everything back, release
+cachedisk list-disks                                   # Windows: find the NAS disk's serial
+cachedisk chap-create  -c games.conf                   # Windows: loopback login secret
+cachedisk image-format -c games.conf --yes-destroy-data
+cachedisk cache-create -c games.conf
+cachedisk service install -c games.conf --start        # serve from boot
+cachedisk status -c games.conf
+cachedisk stop   -c games.conf
+cachedisk detach -c games.conf                         # write everything back, release
 ```
 
-`nasdisk serve -c games.conf` serves the disk in a console instead of as a
-service, until Ctrl+C or `nasdisk stop`.
+`cachedisk serve -c games.conf` serves the disk in a console instead of as a
+service, until Ctrl+C or `cachedisk stop`.
 
 ### Prefetch
 
@@ -251,8 +251,8 @@ Load a game or a folder into the SSD cache before you use it, so that even
 its first start reads at SSD speed:
 
 ```
-nasdisk prefetch "G:\SteamLibrary\steamapps\common\Some Game"
-nasdisk prefetch --status                            # jobs of the drives being served
+cachedisk prefetch "G:\SteamLibrary\steamapps\common\Some Game"
+cachedisk prefetch --status                            # jobs of the drives being served
 ```
 
 The drive's service fetches what is not on the SSD yet from the NAS in the
@@ -264,7 +264,7 @@ reads files through the file system instead where it cannot (files Windows
 keeps compressed, small files kept inside their inode, other file systems,
 LVM or LUKS on the drive, and macOS). It finds the drive from the paths
 (on macOS, and on Linux for a drive whose configuration is not in
-/etc/nasdisk, name the drive with `-c`). On Windows administrators may
+/etc/cachedisk, name the drive with `-c`). On Windows administrators may
 use it, and accounts allowed to start the drive's service; on Linux and
 macOS, root.
 
@@ -278,11 +278,11 @@ macOS, root.
   READ CAPACITY, REPORT LUNS). On Windows it can refuse connections that do
   not come from the kernel's iSCSI initiator.
 - `crates/iscsi-initiator`: a small iSCSI initiator (RFC 7143) for one LUN,
-  with one session and one connection and one-way CHAP, that nasdisk uses
+  with one session and one connection and one-way CHAP, that \$disk uses
   to reach the NAS on Linux and macOS.
-- `crates/nasdisk-engine`: the cache engine, write log, writeback and the
+- `crates/cachedisk-engine`: the cache engine, write log, writeback and the
   crash simulator.
-- `crates/nasdisk`: the command-line tool; the Windows, systemd and launchd
+- `crates/cachedisk`: the command-line tool; the Windows, systemd and launchd
   services; and the Linux NBD and macOS NFS front ends.
 - `crates/work-queue`, `crates/aligned-buf`: the shared worker queue the
   front ends hand requests to, and the sector-aligned buffers reads use.
@@ -294,10 +294,10 @@ macOS, root.
 - `scripts/`:
   - end-to-end tests of the drive and its service on Linux
     (`e2e-linux-*.sh`, including a machine restart with the drive in use)
-    and macOS (`e2e-macos-*.sh`), with `nasdisk ram-target` standing in
+    and macOS (`e2e-macos-*.sh`), with `cachedisk ram-target` standing in
     for the NAS; see [docs/linux.md](docs/linux.md) and
     [docs/macos.md](docs/macos.md);
-  - PowerShell trials that test nasdisk end to end on a real Windows PC
+  - PowerShell trials that test \$disk end to end on a real Windows PC
     against a TrueNAS test LUN (`trial-*.ps1`; copy
     `trial.local.example.psd1` to `trial.local.psd1` for your NAS's
     settings, and put [DiskSpd](https://github.com/microsoft/diskspd) in
@@ -317,10 +317,10 @@ cargo build --release
 cargo test
 (cd app && cargo build --release)
 scripts/e2e-libiscsi.sh     # Linux, with the libiscsi tools installed
-scripts/package-linux.sh target/release/nasdisk 0.2.0 x86_64 dist   # .deb, .rpm, Arch
+scripts/package-linux.sh target/release/cachedisk 0.2.0 x86_64 dist   # .deb, .rpm, Arch
 ```
 
-The tests include end-to-end runs of `nasdisk serve` (Linux): a small
+The tests include end-to-end runs of `cachedisk serve` (Linux): a small
 initiator writes and reads at random against a model of the disk across clean
 restarts and kills. CI runs the tests on Windows, Linux (x86-64 and ARM64)
 and macOS, the Linux and macOS end-to-end tests of the drive and its
@@ -328,18 +328,18 @@ service, and a restart of a Linux virtual machine with the drive in use.
 Releases are built, signed and published by GitHub Actions; see
 [docs/releasing.md](docs/releasing.md).
 
-`nasdisk ram-target --size 8G` serves a RAM disk with no authentication
+`cachedisk ram-target --size 8G` serves a RAM disk with no authentication
 on 127.0.0.1:3260, to measure the loopback path on its own, or to stand in
 for the NAS in tests.
 
 ## Safety
 
 A misconfigured iSCSI connection can attach the wrong disk. On Windows,
-nasdisk finds the NAS disk by serial number and refuses anything that is
+\$disk finds the NAS disk by serial number and refuses anything that is
 not on the iSCSI bus; on Linux and macOS, its initiator refuses a LUN
 whose serial number is not `nas_serial`. `image-format` shows what is on
 the volume and writes nothing without `--yes-destroy-data`. On Windows
-the disk nasdisk serves has the vendor `NASDISK` and a serial number
+the disk \$disk serves has the vendor `NASDISK` and a serial number
 derived from the volume's UUID, and the trial scripts identify disks by
 vendor, serial number and size and refuse to touch anything else.
 
@@ -348,7 +348,7 @@ volume destroy its contents.
 
 ## Reporting problems
 
-Bugs and questions: [GitHub issues](https://github.com/ZaidQureshi/nasdisk/issues).
+Bugs and questions: [GitHub issues](https://github.com/ZaidQureshi/cachedisk/issues).
 Security problems: see [SECURITY.md](SECURITY.md).
 
 ## License

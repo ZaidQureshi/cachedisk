@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end test of nasdisk on Linux, through the kernel's NBD driver.
+# End-to-end test of cachedisk on Linux, through the kernel's NBD driver.
 #
-#   sudo scripts/e2e-linux-nbd.sh [path/to/nasdisk] [results dir]
+#   sudo scripts/e2e-linux-nbd.sh [path/to/cachedisk] [results dir]
 #
-# By default `nasdisk ram-target` stands in for the NAS (a RAM disk with
+# By default `cachedisk ram-target` stands in for the NAS (a RAM disk with
 # 4 KiB blocks and CHAP, as a TrueNAS zvol). With NAS_SETTINGS=FILE the
 # test runs against a real NAS volume instead: FILE holds the nas_* lines
-# of a nasdisk configuration (nas_serial, nas_target, nas_portal,
+# of a cachedisk configuration (nas_serial, nas_target, nas_portal,
 # nas_chap_user, nas_chap_secret_file, nas_initiator_name), and
 # WIPE_NAS_VOLUME=yes must confirm that the volume may be wiped. The
 # script refuses a volume that holds anything but a blank disk or an
@@ -18,7 +18,7 @@
 #
 #   A  serve killed during a copy: the next serve takes the device back,
 #      the copy finishes, every file verifies
-#   B  nasdisk stop while the drive is mounted: refused, serve keeps going
+#   B  cachedisk stop while the drive is mounted: refused, serve keeps going
 #   C  stop and warm start: every file verifies
 #   F  the NAS away during a copy (OUTAGES: "pause" stops the RAM-disk
 #      NAS, "block" drops this machine's packets to the NAS portal with an
@@ -27,7 +27,7 @@
 #      verifies (read from the NAS), and again from the SSD cache
 #   H  speeds: the NAS read directly (bench-nas), reads through serve from
 #      the NAS and from the SSD cache, a burst of direct writes
-#   P  prefetch into an empty cache: nasdisk prefetch finds the files'
+#   P  prefetch into an empty cache: cachedisk prefetch finds the files'
 #      blocks on the drive with FIEMAP and serve fetches them; read back
 #      after a restart, every file verifies and comes from the SSD cache
 #
@@ -42,7 +42,7 @@
 # summary.md in the results directory.
 set -uo pipefail
 
-BIN=$(readlink -f "${1:-target/release/nasdisk}")
+BIN=$(readlink -f "${1:-target/release/cachedisk}")
 OUT=$(mkdir -p "${2:-nbd-e2e-results}" && readlink -f "${2:-nbd-e2e-results}")
 NAS_SETTINGS=${NAS_SETTINGS:-}
 NAS_SIZE=${NAS_SIZE:-1537M}
@@ -58,11 +58,11 @@ VERIFY_THREADS=${VERIFY_THREADS:-8}
 LABEL=e2e-trial
 NAME=e2e
 MNT="$OUT/mnt"
-CONF="$OUT/nasdisk.conf"
+CONF="$OUT/cachedisk.conf"
 SUMMARY="$OUT/summary.md"
 LOG="$OUT/log.txt"
 NAS_PORT=${NAS_PORT:-3271}
-NAS_IQN=iqn.2026-12.local.nasdisk:e2e-nas
+NAS_IQN=iqn.2026-12.local.cachedisk:e2e-nas
 NAS_SERIAL=NASDISKE2E0001
 if [ -n "$NAS_SETTINGS" ]; then OUTAGES=${OUTAGES:-block}; else OUTAGES=${OUTAGES:-pause block}; fi
 
@@ -78,7 +78,7 @@ DATA_BYTES=0
 mkdir -p "$MNT"
 : > "$LOG"
 {
-  echo "# nasdisk end to end on $(uname -m), kernel $(uname -r)"
+  echo "# cachedisk end to end on $(uname -m), kernel $(uname -r)"
   echo
   echo "$("$BIN" --version 2>&1); NAS: $([ -n "$NAS_SETTINGS" ] && echo "a real NAS volume" || echo "ram-target")"
   echo
@@ -156,7 +156,7 @@ portal() {
 block_nas() {
   local addr port
   { read -r addr; read -r port; } < <(portal)
-  BLOCK_RULE="OUTPUT -p tcp -d $addr --dport $port -m comment --comment nasdisk-e2e -j DROP"
+  BLOCK_RULE="OUTPUT -p tcp -d $addr --dport $port -m comment --comment cachedisk-e2e -j DROP"
   # shellcheck disable=SC2086
   iptables -I $BLOCK_RULE
 }
@@ -320,7 +320,7 @@ if [ "$(id -u)" != 0 ]; then
   exit 2
 fi
 modprobe nbd 2> /dev/null || true
-log "nasdisk end-to-end test: $BIN on $(uname -m), kernel $(uname -r)"
+log "cachedisk end-to-end test: $BIN on $(uname -m), kernel $(uname -r)"
 MARK0=$(dmesg_mark)
 
 # Setup: the NAS (or its stand-in), the configuration, the cache and the
@@ -342,7 +342,7 @@ nas_target = $NAS_IQN
 nas_portal = 127.0.0.1:$NAS_PORT
 nas_chap_user = nas
 nas_chap_secret_file = $OUT/nas-chap.txt
-nas_initiator_name = iqn.2026-12.local.nasdisk.client:e2e
+nas_initiator_name = iqn.2026-12.local.cachedisk.client:e2e
 EOF
 fi
 cat >> "$CONF" << EOF

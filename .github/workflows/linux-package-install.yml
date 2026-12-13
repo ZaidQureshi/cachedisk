@@ -47,33 +47,33 @@ jobs:
           ls -l
           if command -v apt-get > /dev/null; then
             apt-get update -qq
-            apt-get install -y ./nasdisk_*.deb
-            nasdisk --version
-            nasdisk --help > /dev/null
-            test -x /usr/bin/nasdisk
-            test -f /usr/share/doc/nasdisk/copyright
-            dpkg -s nasdisk
-            apt-get remove -y nasdisk
+            apt-get install -y ./cachedisk_*.deb
+            cachedisk --version
+            cachedisk --help > /dev/null
+            test -x /usr/bin/cachedisk
+            test -f /usr/share/doc/cachedisk/copyright
+            dpkg -s cachedisk
+            apt-get remove -y cachedisk
           elif command -v dnf > /dev/null; then
-            dnf install -y ./nasdisk-*.rpm
-            nasdisk --version
-            nasdisk --help > /dev/null
-            rpm -qi nasdisk
-            rpm -V nasdisk
-            dnf remove -y nasdisk
+            dnf install -y ./cachedisk-*.rpm
+            cachedisk --version
+            cachedisk --help > /dev/null
+            rpm -qi cachedisk
+            rpm -V cachedisk
+            dnf remove -y cachedisk
           elif command -v pacman > /dev/null; then
             # The archlinux image leaves docs out (NoExtract), which
             # pacman -Qkk would report as missing files.
             sed -i '/^NoExtract/d' /etc/pacman.conf
             pacman -Syu --noconfirm
-            pacman -U --noconfirm ./nasdisk-*.pkg.tar.zst
-            nasdisk --version
-            nasdisk --help > /dev/null
-            pacman -Qi nasdisk
-            pacman -Qkk nasdisk
-            pacman -R --noconfirm nasdisk
+            pacman -U --noconfirm ./cachedisk-*.pkg.tar.zst
+            cachedisk --version
+            cachedisk --help > /dev/null
+            pacman -Qi cachedisk
+            pacman -Qkk cachedisk
+            pacman -R --noconfirm cachedisk
           else
             echo "no package manager found" >&2
             exit 1
           fi
-          if [ -e /usr/bin/nasdisk ]; then echo 'nasdisk is still installed' >&2; exit 1; fi
+          if [ -e /usr/bin/cachedisk ]; then echo 'cachedisk is still installed' >&2; exit 1; fi

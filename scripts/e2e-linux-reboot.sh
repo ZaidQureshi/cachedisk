@@ -2,19 +2,19 @@
 # Restart test of the Linux service: the machine restarts while the drive
 # is mounted and in use.
 #
-#   sudo NAS_SETTINGS=FILE WIPE_NAS_VOLUME=yes scripts/e2e-linux-reboot.sh prepare path/to/nasdisk DIR
+#   sudo NAS_SETTINGS=FILE WIPE_NAS_VOLUME=yes scripts/e2e-linux-reboot.sh prepare path/to/cachedisk DIR
 #     (systemd restarts the machine REBOOT_DELAY seconds later, 20 by default)
 #   sudo scripts/e2e-linux-reboot.sh check DIR
 #   sudo scripts/e2e-linux-reboot.sh cleanup DIR    (removes everything, after a failure)
 #
-# FILE holds the nas_* lines of a nasdisk configuration, as for
+# FILE holds the nas_* lines of a cachedisk configuration, as for
 # e2e-linux-nbd.sh, for a volume on another machine (the restart ends
 # everything that runs on this one); WIPE_NAS_VOLUME=yes confirms that the
 # volume may be wiped. The script refuses a volume that holds anything but
 # a blank disk or an earlier run of these tests, and refuses a machine
-# where nasdisk is installed already. DIR keeps the results.
+# where cachedisk is installed already. DIR keeps the results.
 #
-# prepare installs nasdisk-e2eboot.service with a mount unit, puts ext4 on
+# prepare installs cachedisk-e2eboot.service with a mount unit, puts ext4 on
 # the drive and copies the test data to it twice: "before", synced, and
 # "unsynced", left in the page cache. Then it starts programs as services
 # of their own, with nothing ordering them against the drive, as for
@@ -36,7 +36,7 @@
 #             shutdown wrote it to the drive
 #   during    every copy finished before the restart verifies
 #   fsck      the file system is clean
-#   detach    nasdisk detach writes everything back to the NAS; uninstall
+#   detach    cachedisk detach writes everything back to the NAS; uninstall
 #             and the script remove everything, the nbd module too if it
 #             was not loaded before prepare
 #
@@ -81,17 +81,17 @@ BOOT_WAIT=${BOOT_WAIT:-300}
 OWNER=${OWNER:-}
 LABEL=e2e-trial
 NAME=e2eboot
-CONF=/etc/nasdisk/$NAME.conf
-SECRET=/etc/nasdisk/$NAME-nas-chap.txt
-STATE=/var/lib/nasdisk-e2e-boot
-MNT=/srv/nasdisk-e2e-boot
-UNIT=nasdisk-$NAME.service
+CONF=/etc/cachedisk/$NAME.conf
+SECRET=/etc/cachedisk/$NAME-nas-chap.txt
+STATE=/var/lib/cachedisk-e2e-boot
+MNT=/srv/cachedisk-e2e-boot
+UNIT=cachedisk-$NAME.service
 MOUNT_UNIT=$(systemd-escape --path --suffix=mount "$MNT")
-DEV=/dev/nasdisk/$NAME
+DEV=/dev/cachedisk/$NAME
 DEV_UNIT=$(systemd-escape --path --suffix=device "$DEV")
-WRITER=nasdisk-e2e-writer.service
-HOLDER=nasdisk-e2e-holder.service
-REBOOTER=nasdisk-e2e-reboot
+WRITER=cachedisk-e2e-writer.service
+HOLDER=cachedisk-e2e-holder.service
+REBOOTER=cachedisk-e2e-reboot
 SUMMARY="$OUT/summary.md"
 LOG="$OUT/log.txt"
 PASSED=0
@@ -145,36 +145,36 @@ make_data() {
 
 # Everything the test installed goes; the NAS volume keeps what it holds.
 remove_all() {
-  local bin=/usr/local/bin/nasdisk
+  local bin=/usr/local/bin/cachedisk
   [ -x "$bin" ] || bin=$(get bin)
   systemctl stop "$REBOOTER.timer" "$WRITER" "$HOLDER" 2> /dev/null
   if [ -f "/etc/systemd/system/$UNIT" ]; then
     systemctl stop "$MOUNT_UNIT" 2> /dev/null || umount -l "$MNT" 2> /dev/null
     if ! "$bin" service uninstall -c "$CONF" >> "$LOG" 2>&1; then
       systemctl kill -s KILL "$UNIT" 2> /dev/null
-      rm -f "/etc/systemd/system/$UNIT" "/etc/systemd/system/$MOUNT_UNIT" "/etc/udev/rules.d/61-nasdisk-$NAME.rules"
+      rm -f "/etc/systemd/system/$UNIT" "/etc/systemd/system/$MOUNT_UNIT" "/etc/udev/rules.d/61-cachedisk-$NAME.rules"
       rm -rf "/etc/systemd/system/$DEV_UNIT.d"
       systemctl daemon-reload
     fi
     systemctl reset-failed "$UNIT" "$MOUNT_UNIT" 2> /dev/null
   fi
-  rm -rf "$STATE" "$OUT/src" /usr/local/bin/nasdisk "/etc/nasdisk/$NAME".* "$SECRET"
+  rm -rf "$STATE" "$OUT/src" /usr/local/bin/cachedisk "/etc/cachedisk/$NAME".* "$SECRET"
   # A copy the writer began in the bare mount point (see check).
   [ -d "$MNT" ] && ! mountpoint -q "$MNT" && rm -rf "${MNT:?}"/during-*
-  rmdir "$MNT" /etc/nasdisk 2> /dev/null
+  rmdir "$MNT" /etc/cachedisk 2> /dev/null
   # The nbd module, if the service loaded it (at install, or at boot) and
   # no device is attached.
   if [ "$(get nbd_before)" = not-loaded ] && [ -d /sys/module/nbd ] && ! compgen -G "/sys/block/nbd*/pid" > /dev/null; then
     rmmod nbd 2> /dev/null && log "unloaded the nbd module"
   fi
-  find /var/lib/apport/coredump /var/lib/systemd/coredump /var/crash -maxdepth 1 -type f -name '*nasdisk*' \
+  find /var/lib/apport/coredump /var/lib/systemd/coredump /var/crash -maxdepth 1 -type f -name '*cachedisk*' \
     -newer "$OUT/state" -print -delete 2> /dev/null | sed 's/^/removed core dump /' >> "$LOG"
   log "removed the service, its units and files, the cache and the test data"
 }
 
 prepare() {
   if [ ! -x "$BIN" ]; then
-    echo "no nasdisk program at $BIN" >&2
+    echo "no cachedisk program at $BIN" >&2
     exit 2
   fi
   if [ -z "$NAS_SETTINGS" ]; then
@@ -186,8 +186,8 @@ prepare() {
     echo "NAS_SETTINGS names a NAS volume, which this test wipes: set WIPE_NAS_VOLUME=yes" >&2
     exit 2
   fi
-  if [ -e /usr/local/bin/nasdisk ] || compgen -G "/etc/systemd/system/nasdisk-*.service" > /dev/null; then
-    echo "nasdisk is installed on this machine already (/usr/local/bin/nasdisk or a nasdisk-*.service); this test" \
+  if [ -e /usr/local/bin/cachedisk ] || compgen -G "/etc/systemd/system/cachedisk-*.service" > /dev/null; then
+    echo "cachedisk is installed on this machine already (/usr/local/bin/cachedisk or a cachedisk-*.service); this test" \
       "would replace it" >&2
     exit 2
   fi
@@ -200,7 +200,7 @@ prepare() {
     echo "nbd_before=$([ -d /sys/module/nbd ] && echo loaded || echo not-loaded)"
   } > "$OUT/state"
   {
-    echo "# nasdisk restart test on $(uname -m), kernel $(uname -r), $(systemctl --version | head -1)"
+    echo "# cachedisk restart test on $(uname -m), kernel $(uname -r), $(systemctl --version | head -1)"
     echo
     echo "$("$BIN" --version 2>&1); the drive $([ "$HOLD" = yes ] && echo "held open" || echo "in use by a copy") at the restart"
     echo
@@ -212,8 +212,8 @@ prepare() {
 
   # The configuration, with a copy of the CHAP secret beside it: the
   # service runs as root, so only root may change either.
-  mkdir -p /etc/nasdisk "$STATE"
-  chmod 755 /etc/nasdisk
+  mkdir -p /etc/cachedisk "$STATE"
+  chmod 755 /etc/cachedisk
   grep -E '^ *nas_' "$NAS_SETTINGS" | grep -vE '^ *nas_chap_secret_file *=' > "$CONF"
   local secret info rc out dirty
   secret=$(sed -n 's/^ *nas_chap_secret_file *= *//p' "$NAS_SETTINGS" | sed 's/ *$//')
@@ -301,7 +301,7 @@ check_after() {
     echo "$OUT holds no restart test (no state file): run prepare first" >&2
     exit 2
   fi
-  local bin=/usr/local/bin/nasdisk since j t_stop t_done t_reboot t_end served mounted n ok i rc out how
+  local bin=/usr/local/bin/cachedisk since j t_stop t_done t_reboot t_end served mounted n ok i rc out how
   {
     echo
     echo "## After the restart"
@@ -413,8 +413,8 @@ check_after() {
   journalctl -b -u "$UNIT" -u "$MOUNT_UNIT" -o short-precise --no-pager > "$OUT/boot-journal.txt" 2>&1
   remove_all
   local left=
-  for i in /usr/local/bin/nasdisk "/etc/systemd/system/$UNIT" "/etc/systemd/system/$MOUNT_UNIT" "$SECRET" \
-    "/etc/systemd/system/$DEV_UNIT.d" "/etc/udev/rules.d/61-nasdisk-$NAME.rules" "$STATE" "$MNT" /etc/nasdisk/"$NAME".*; do
+  for i in /usr/local/bin/cachedisk "/etc/systemd/system/$UNIT" "/etc/systemd/system/$MOUNT_UNIT" "$SECRET" \
+    "/etc/systemd/system/$DEV_UNIT.d" "/etc/udev/rules.d/61-cachedisk-$NAME.rules" "$STATE" "$MNT" /etc/cachedisk/"$NAME".*; do
     [ -e "$i" ] && left="$left $i"
   done
   [ -d "$MNT" ] && left="$left (which holds: $(ls -A "$MNT" | head -n 5 | tr '\n' ' '))"

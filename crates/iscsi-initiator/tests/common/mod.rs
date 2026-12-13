@@ -14,8 +14,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-pub const IQN: &str = "iqn.2026-12.local.nasdisk:test-target";
-pub const INITIATOR: &str = "iqn.2026-12.local.nasdisk:test-initiator";
+pub const IQN: &str = "iqn.2026-12.local.cachedisk:test-target";
+pub const INITIATOR: &str = "iqn.2026-12.local.cachedisk:test-initiator";
 pub const SERIAL: &str = "TESTSERIAL01";
 pub const USER: &str = "tester";
 pub const SECRET: &[u8] = b"test-secret-0001";

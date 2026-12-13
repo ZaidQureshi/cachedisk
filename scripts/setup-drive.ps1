@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    Sets up a nasdisk drive for daily use: a new zvol and iSCSI target on
-    the TrueNAS, a cache file on this PC, the service nasdisk-<Name>, and an
+    Sets up a cachedisk drive for daily use: a new zvol and iSCSI target on
+    the TrueNAS, a cache file on this PC, the service cachedisk-<Name>, and an
     NTFS volume with a fixed drive letter.
 
 .DESCRIPTION
@@ -15,7 +15,7 @@
     On the NAS (midclt over SSH as -NasSsh):
     1. Creates the sparse zvol <NasParent>/<Name> of -VolumeSize, with 64K
        blocks (compression and sync inherited from its parent).
-    2. Creates a DISK extent and the iSCSI target nasdisk-<Name> with it as
+    2. Creates a DISK extent and the iSCSI target cachedisk-<Name> with it as
        LUN 0, with the template target's portal, initiator group, CHAP and
        allowed networks, and its extent's block size and settings.
     Objects that already exist under these names are checked and reused, so
@@ -27,11 +27,11 @@
        itself at boot) and checks the new disk: iSCSI, its size, and the
        LUN's serial number.
     5. Writes <ConfigDir>\<Name>.conf, makes the loopback CHAP secret,
-       FORMATS THE NEW NAS VOLUME FOR NASDISK (refused if it already holds a
-       nasdisk volume, unless -Reformat), and creates the cache file
+       FORMATS THE NEW NAS VOLUME FOR CACHEDISK (refused if it already holds a
+       cachedisk volume, unless -Reformat), and creates the cache file
        (-CacheSize, with a write log of -LogSize).
-    6. INSTALLS THE SERVICE nasdisk-<Name> (automatic start; nasdisk.exe is
-       copied to %ProgramFiles%\nasdisk) and starts it, then makes one NTFS
+    6. INSTALLS THE SERVICE cachedisk-<Name> (automatic start; cachedisk.exe is
+       copied to %ProgramFiles%\cachedisk) and starts it, then makes one NTFS
        volume with 16 KiB clusters on the drive, labelled -Label, as
        -Letter.
 
@@ -48,9 +48,9 @@
     part of NasTarget (the test target), and NasParent is a key of its own.
 
 .EXAMPLE
-    .\setup-drive.ps1 -Name games -Letter G -RemoveCache C:\ProgramData\nasdisk\trial-cache.bin
+    .\setup-drive.ps1 -Name games -Letter G -RemoveCache C:\ProgramData\cachedisk\trial-cache.bin
 .EXAMPLE
-    .\setup-drive.ps1 -Name games -Letter G -NasSsh admin@192.0.2.10 -NasPortal 192.0.2.10 -NasUser mypc -NasParent tank/nasdisk -TemplateTarget nasdisk-test -CheckOnly
+    .\setup-drive.ps1 -Name games -Letter G -NasSsh admin@192.0.2.10 -NasPortal 192.0.2.10 -NasUser mypc -NasParent tank/cachedisk -TemplateTarget cachedisk-test -CheckOnly
 #>
 [CmdletBinding()]
 param(
@@ -64,8 +64,8 @@ param(
     [string]$RemoveCache,
     [long]$MinFreeAfterCache = 15GB,
     # Default: the release build of the worktree this script is in.
-    [string]$Nasdisk,
-    [string]$ConfigDir = "$env:ProgramData\nasdisk",
+    [string]$Cachedisk,
+    [string]$ConfigDir = "$env:ProgramData\cachedisk",
     [string]$OutDir,
 
     # The NAS (see the description for their defaults). An SSH login on the
@@ -80,9 +80,9 @@ param(
     [string]$TemplateTarget,
     # The CHAP user name the NAS expects from this PC.
     [string]$NasUser,
-    [string]$NasChapFile = "$env:USERPROFILE\.nasdisk\nas-chap.txt",
+    [string]$NasChapFile = "$env:USERPROFILE\.cachedisk\nas-chap.txt",
 
-    # Format the NAS volume even if it already holds a nasdisk volume.
+    # Format the NAS volume even if it already holds a cachedisk volume.
     [switch]$Reformat,
     # Only the checks and the NAS's settings, changing nothing (needs no
     # elevation).
@@ -94,7 +94,7 @@ $ErrorActionPreference = 'Stop'
 
 # Defaults that use $PSScriptRoot are set here, not in param() (see
 # trial-service.ps1).
-if (-not $Nasdisk) { $Nasdisk = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\target\release\nasdisk.exe')) }
+if (-not $Cachedisk) { $Cachedisk = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\target\release\cachedisk.exe')) }
 if (-not $OutDir) {
     $OutDir = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\target\setup\$Name-$(Get-Date -Format 'yyyyMMdd-HHmmss')"))
 }
@@ -126,7 +126,7 @@ $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.
 if (-not $CheckOnly -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this script elevated (as administrator).'
 }
-if (-not (Test-Path -LiteralPath $Nasdisk)) { throw "Not found: $Nasdisk" }
+if (-not (Test-Path -LiteralPath $Cachedisk)) { throw "Not found: $Cachedisk" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $results = New-Object System.Collections.Generic.List[object]
 $notes = New-Object System.Collections.Generic.List[string]
@@ -137,10 +137,10 @@ $CachePath = Join-Path $ConfigDir "$Name-cache.bin"
 $LoopChapFile = Join-Path $ConfigDir "$Name-chap.txt"
 $StatusPath = Join-Path $ConfigDir "$Name.status"
 $ServiceLog = Join-Path $ConfigDir "$Name.log"
-$ServiceName = "nasdisk-$Name"
-$LoopIqn = "iqn.2026-12.local.nasdisk:$Name"
+$ServiceName = "cachedisk-$Name"
+$LoopIqn = "iqn.2026-12.local.cachedisk:$Name"
 $Zvol = "$NasParent/$Name"
-$TargetName = "nasdisk-$Name"
+$TargetName = "cachedisk-$Name"
 $NasTarget = $null
 $NasSerial = $null
 $NasSizeBytes = 0L
@@ -301,7 +301,7 @@ function Get-DriveSerial {
 }
 
 function Write-Summary {
-    $lines = @("nasdisk drive setup '$Name' $(Get-Date -Format s)", '') + @($notes)
+    $lines = @("cachedisk drive setup '$Name' $(Get-Date -Format s)", '') + @($notes)
     if ($failures.Count -gt 0) { $lines += @('', 'FAILED:') + @($failures) }
     Set-Content -LiteralPath (Join-Path $OutDir 'summary.txt') -Value $lines -Encoding UTF8
 }
@@ -309,12 +309,12 @@ function Write-Summary {
 # ------------------------------------------------------------------ main --
 
 try {
-    Write-Log "nasdisk drive setup '$Name', results in $OutDir"
+    Write-Log "cachedisk drive setup '$Name', results in $OutDir"
     Disable-QuickEdit
-    Add-Note ('nasdisk: ' + ((Invoke-Native $Nasdisk @('--version')).Output -join ' ') + " ($Nasdisk)")
-    $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Nasdisk))
-    try { Add-Note ('nasdisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
-    $sig = Get-AuthenticodeSignature -FilePath $Nasdisk
+    Add-Note ('cachedisk: ' + ((Invoke-Native $Cachedisk @('--version')).Output -join ' ') + " ($Cachedisk)")
+    $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Cachedisk))
+    try { Add-Note ('cachedisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
+    $sig = Get-AuthenticodeSignature -FilePath $Cachedisk
     $signer = if ($sig.SignerCertificate) { $sig.SignerCertificate.GetNameInfo('SimpleName', $false) } else { 'none' }
     Add-Note "Signature: $($sig.Status), signer $signer"
     Write-Log ('PowerShell {0}, Windows {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.Version)
@@ -323,7 +323,7 @@ try {
     if ($Letter -notmatch '^[A-Za-z]:?$') { throw "-Letter must be a drive letter, not '$Letter'" }
     $Letter = $Letter.Substring(0, 1).ToUpper()
     if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
-        throw "The service $ServiceName exists already: this drive is set up (nasdisk status -c $ConfPath)"
+        throw "The service $ServiceName exists already: this drive is set up (cachedisk status -c $ConfPath)"
     }
     if ((Test-Path -LiteralPath "${Letter}:\") -or
         @(Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='${Letter}:'" -ErrorAction SilentlyContinue).Count -gt 0 -or
@@ -410,7 +410,7 @@ try {
         if ((Get-Prop $ext 'disk') -ne $disk) { throw "The NAS has an extent $TargetName already, for $(Get-Prop $ext 'disk'), not $disk" }
         Add-Note "NAS: extent $TargetName exists already; reusing it"
     } else {
-        $body = [ordered]@{ name = $TargetName; type = 'DISK'; disk = $disk; comment = "nasdisk drive $Name"; enabled = $true; ro = $false }
+        $body = [ordered]@{ name = $TargetName; type = 'DISK'; disk = $disk; comment = "cachedisk drive $Name"; enabled = $true; ro = $false }
         foreach ($k in @('blocksize', 'pblocksize', 'insecure_tpc', 'xen', 'rpm', 'avail_threshold')) {
             if ($tplExt.PSObject.Properties[$k]) { $body[$k] = $tplExt.$k }
         }
@@ -423,7 +423,7 @@ try {
     if ($tgt) {
         Add-Note "NAS: target $TargetName exists already; reusing it"
     } else {
-        $body = [ordered]@{ name = $TargetName; alias = "nasdisk $Name"; mode = (Get-Prop $tpl 'mode'); groups = $groups
+        $body = [ordered]@{ name = $TargetName; alias = "cachedisk $Name"; mode = (Get-Prop $tpl 'mode'); groups = $groups
             auth_networks = $networks }
         $tgt = Invoke-NasCall 'iscsi.target.create' @((ConvertTo-Json -Compress -Depth 6 -InputObject $body))
         Add-Note "NAS: made the target $NasTarget"
@@ -448,19 +448,19 @@ try {
     # 4. Log in to the new LUN.
     $nasLun = Connect-NasTarget
     Add-Note "Logged in to $NasTarget (not persistently): disk $($nasLun.Number), $(Format-GiB $nasLun.Size), serial $NasSerial"
-    $null = Invoke-Nasdisk @('list-disks')
+    $null = Invoke-Cachedisk @('list-disks')
 
     # 5. Configuration, secret, format, cache.
     New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
     if (Test-Path -LiteralPath $ConfPath) { Add-Note "Replacing $ConfPath (left by an earlier run)" }
     Set-Content -LiteralPath $ConfPath -Encoding ASCII -Value @(
-        "# nasdisk drive '$Name', written by setup-drive.ps1 on $(Get-Date -Format s)",
+        "# cachedisk drive '$Name', written by setup-drive.ps1 on $(Get-Date -Format s)",
         "name = $Name",
         "nas_serial = $NasSerial",
         "cache_path = $CachePath",
         "cache_size = $CacheSize",
         "log_size = $LogSize",
-        'chap_user = nasdisk',
+        'chap_user = cachedisk',
         "chap_secret_file = $LoopChapFile",
         '# The NAS login the service makes itself at boot.',
         "nas_target = $NasTarget",
@@ -469,29 +469,29 @@ try {
         "nas_chap_secret_file = $NasChapFile"
     )
     Copy-Item -LiteralPath $ConfPath -Destination (Join-Path $OutDir "$Name.conf") -Force
-    $null = Invoke-Nasdisk @('chap-create', '-c', $ConfPath)
-    $info = (Invoke-Nasdisk @('image-info', '-c', $ConfPath)).Output -join "`n"
+    $null = Invoke-Cachedisk @('chap-create', '-c', $ConfPath)
+    $info = (Invoke-Cachedisk @('image-info', '-c', $ConfPath)).Output -join "`n"
     if ($info -notmatch 'blank \(not formatted\)') {
-        if (-not $Reformat) { throw "The NAS volume holds a nasdisk volume already; nothing was formatted (-Reformat formats it anyway)" }
-        Add-Note 'The NAS volume held a nasdisk volume already; formatting it again (-Reformat)'
+        if (-not $Reformat) { throw "The NAS volume holds a cachedisk volume already; nothing was formatted (-Reformat formats it anyway)" }
+        Add-Note 'The NAS volume held a cachedisk volume already; formatting it again (-Reformat)'
     }
-    Add-Note "Formatting the NAS volume (disk $($nasLun.Number), serial $NasSerial) for nasdisk"
-    $null = Invoke-Nasdisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
-    $info = (Invoke-Nasdisk @('image-info', '-c', $ConfPath)).Output -join "`n"
+    Add-Note "Formatting the NAS volume (disk $($nasLun.Number), serial $NasSerial) for cachedisk"
+    $null = Invoke-Cachedisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
+    $info = (Invoke-Cachedisk @('image-info', '-c', $ConfPath)).Output -join "`n"
     $m = [regex]::Match($info, 'virtual disk:\s+.*\((\d+) bytes\)')
     if (-not $m.Success) { throw 'image-info does not show the virtual disk size' }
     $VirtualBytes = [long]$m.Groups[1].Value
     $create = @('cache-create', '-c', $ConfPath)
     if (Test-Path -LiteralPath $CachePath) { $create += '--replace' }
-    $null = Invoke-Nasdisk $create
-    $ci = Invoke-Nasdisk @('cache-info', '-c', $ConfPath)
+    $null = Invoke-Cachedisk $create
+    $ci = Invoke-Cachedisk @('cache-info', '-c', $ConfPath)
     if (-not ($ci.Output -match 'writes:\s+write-back')) { throw 'The new cache is not in write-back mode' }
     Add-Note "Cache $CachePath ($CacheSize, write log $LogSize)"
 
     # 6. The service and the volume.
     $t = Get-Date
     $script:Installed = $true
-    $null = Invoke-Nasdisk @('service', 'install', '-c', $ConfPath, '--start')
+    $null = Invoke-Cachedisk @('service', 'install', '-c', $ConfPath, '--start')
     $st = Wait-Serving 120
     Add-Note ('Installed and started {0} in {1:N1} s; drive: {2}' -f $ServiceName, ((Get-Date) - $t).TotalSeconds, $st['drive'])
     $svc = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'"
@@ -537,15 +537,15 @@ try {
     $cluster = [regex]::Match($fsi, 'Bytes Per Cluster\s*:\s*([\d,]+)').Groups[1].Value
     Add-Note ('Volume {0}: "{1}", {2}, {3} free of {4}, clusters {5} bytes, {6}' -f $Letter, $vol.FileSystemLabel, $vol.FileSystem,
         (Format-GiB $vol.SizeRemaining), (Format-GiB $vol.Size), $cluster, $vol.HealthStatus)
-    $r = Invoke-Nasdisk @('status', '-c', $ConfPath)
+    $r = Invoke-Cachedisk @('status', '-c', $ConfPath)
     foreach ($l in $r.Output) { if ($l -match '^(service|state|nas|drive|log|writeback) = ') { Add-Note "status: $l" } }
-    Add-Note "DONE: the drive is ${Letter}: and starts with Windows. nasdisk status -c $ConfPath shows how it is doing."
+    Add-Note "DONE: the drive is ${Letter}: and starts with Windows. cachedisk status -c $ConfPath shows how it is doing."
 } catch {
     $failures.Add($_.Exception.Message)
     Write-Log "FAILED: $($_.Exception.Message)"
     Write-Log ($_.ScriptStackTrace)
     if ($script:Installed) {
-        Write-Log "The service $ServiceName was installed; it is left as it is (nasdisk service uninstall -c $ConfPath removes it)."
+        Write-Log "The service $ServiceName was installed; it is left as it is (cachedisk service uninstall -c $ConfPath removes it)."
     }
 } finally {
     Write-Summary

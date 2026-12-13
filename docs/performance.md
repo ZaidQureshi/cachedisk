@@ -30,8 +30,8 @@ $disk drive (NTFS, 16 KiB clusters, 8 TiB NAS volume, 1 TiB cache).
 
 | Step | Time | Speed | Where the data came from |
 | --- | --- | --- | --- |
-| `nasdisk prefetch` the game folder | 9 min 41 s | 273 MiB/s | the NAS (the 2.5 GbE link's speed) |
-| `nasdisk read-tree --threads 8 --unbuffered` the folder, right after | 41 s | 3,865 MiB/s | 100% from the SSD cache |
+| `cachedisk prefetch` the game folder | 9 min 41 s | 273 MiB/s | the NAS (the 2.5 GbE link's speed) |
+| `cachedisk read-tree --threads 8 --unbuffered` the folder, right after | 41 s | 3,865 MiB/s | 100% from the SSD cache |
 | The same, later (2 runs) | 37.0 s, 37.1 s | 4,281, 4,267 MiB/s | 100% from the SSD cache |
 | The same files copied to the SSD's own NTFS (2 runs) | 19.4 s, 16.5 s | 8,179, 9,584 MiB/s | the SSD, through NTFS |
 
@@ -62,7 +62,7 @@ alternated, 3 rounds; medians.
 | 1 MiB sequential, 4 threads at queue depth 8 | 4,225 MiB/s | 10,775 MiB/s | 39% | 6.67 / 36.1 ms | 2.75 / 9.05 ms |
 
 Windows reads the drive through its own iSCSI initiator, over one TCP
-connection on 127.0.0.1 to `nasdisk serve`, which reads the cache file and
+connection on 127.0.0.1 to `cachedisk serve`, which reads the cache file and
 answers. The initiator's 64 KiB receive window and one connection are
 what limit large reads; many small reads at once wait on the same
 connection. `iscsi_connections` (several connections per session) did not
@@ -91,7 +91,7 @@ settings turned back to how 0.1.0 worked (`worker_wake = oldest`,
 8 workers). What changed and why: [linux.md](linux.md#speed).
 
 The gap that remains is the path itself: each request goes from the
-kernel's NBD driver over a socket to `nasdisk serve`, which reads the
+kernel's NBD driver over a socket to `cachedisk serve`, which reads the
 cache file and sends the data back over the socket. Several programs
 reading small blocks at once are where a local file system pulls ahead
 most.
@@ -100,11 +100,11 @@ most.
 
 - Windows: `scripts/speed-variants.ps1` (DiskSpd against the drive,
   restarting its service between rounds) and `scripts/bench-loopback.ps1`
-  (the loopback path alone, against `nasdisk ram-target`).
+  (the loopback path alone, against `cachedisk ram-target`).
 - Linux: `sudo scripts/speed-linux.sh` against a RAM disk target, or with
   `NAS_SETTINGS=` and a NAS volume you can wipe
   (`WIPE_NAS_VOLUME=yes`); `scripts/speed-linux-docker.sh` runs it in a
   privileged container.
-- Prefetch: `nasdisk prefetch FOLDER`, then `nasdisk read-tree FOLDER
-  --threads 8 --unbuffered` (Windows) and `nasdisk status -c FILE` for the
+- Prefetch: `cachedisk prefetch FOLDER`, then `cachedisk read-tree FOLDER
+  --threads 8 --unbuffered` (Windows) and `cachedisk status -c FILE` for the
   share of reads the SSD answered.

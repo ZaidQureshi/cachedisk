@@ -28,9 +28,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "site"
 
 # The name people type. The display name is "$disk" (said "cache disk").
-COMMAND = "nasdisk"
+COMMAND = "cachedisk"
 # The repository, as owner/name. GitHub Actions sets GITHUB_REPOSITORY.
-REPO = os.environ.get("GITHUB_REPOSITORY", "ZaidQureshi/nasdisk")
+REPO = os.environ.get("GITHUB_REPOSITORY", "ZaidQureshi/cachedisk")
 
 # The docs pages: (group, [(slug, source, section, menu title)]). `section`
 # takes one "## " section of the source as the whole page.

@@ -1,6 +1,6 @@
 //! A small user-mode iSCSI initiator (RFC 7143) for one LUN of one target.
 //!
-//! nasdisk uses it on Linux and macOS to reach the NAS volume without the
+//! cachedisk uses it on Linux and macOS to reach the NAS volume without the
 //! operating system's initiator (macOS has none). It does what that needs
 //! and no more: one session with one connection, ErrorRecoveryLevel 0, no
 //! digests, one-way CHAP, and the SCSI commands of [`scsi`].

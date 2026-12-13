@@ -1,6 +1,6 @@
-# nasdisk setup and remove end to end on Windows, with a RAM disk iSCSI
+# cachedisk setup and remove end to end on Windows, with a RAM disk iSCSI
 # target standing in for the NAS: scripts/e2e-windows-setup.ps1 sets a
-# drive up in one go (as the nasdisk app does), uses, unmounts and mounts
+# drive up in one go (as the cachedisk app does), uses, unmounts and mounts
 # it (checking what the app's icon by the clock shows), removes it, and sets
 # it up again on the same volume.
 name: Windows end to end (setup)
@@ -49,13 +49,13 @@ jobs:
           fi
           rustup toolchain install stable --profile minimal && rustup default stable
       - name: Build
-        run: cargo build --release --locked -p nasdisk
+        run: cargo build --release --locked -p cachedisk
       - name: Build the app, for what its icon by the clock shows
         working-directory: app
-        run: cargo build --locked --bin nasdisk-app
+        run: cargo build --locked --bin cachedisk-app
       - name: End to end
         shell: pwsh
-        run: scripts/e2e-windows-setup.ps1 -Exe target/release/nasdisk.exe -App app/target/debug/nasdisk-app.exe -Out "$env:RUNNER_TEMP/setup-e2e"
+        run: scripts/e2e-windows-setup.ps1 -Exe target/release/cachedisk.exe -App app/target/debug/cachedisk-app.exe -Out "$env:RUNNER_TEMP/setup-e2e"
       - name: Summary and logs
         if: always()
         shell: pwsh

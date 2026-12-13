@@ -1,15 +1,15 @@
 <#
 .SYNOPSIS
     Checks whether the Windows iSCSI initiator adds connections to a session
-    (MC/S) when nasdisk allows them, and compares reads over one connection,
+    (MC/S) when cachedisk allows them, and compares reads over one connection,
     added connections, and two sessions.
 
 .DESCRIPTION
     Must run elevated. Written for Windows PowerShell 5.1.
 
-    It works only with its own RAM disk targets: `nasdisk ram-target` on
+    It works only with its own RAM disk targets: `cachedisk ram-target` on
     127.0.0.1 ports -Port and -Port + 1 (never 3260), named
-    iqn.2026-12.local.nasdisk:mcs-check1 and :mcs-check2. It refuses to
+    iqn.2026-12.local.cachedisk:mcs-check1 and :mcs-check2. It refuses to
     start when something listens on those ports, logs in only to those
     names, and checks each disk (iSCSI bus, not boot or system, size and
     serial number) before DiskSpd reads it. Every test only reads. Logins
@@ -42,11 +42,11 @@
     targets' logs, the iscsicli output and the DiskSpd output.
 
 .EXAMPLE
-    .\mcs-check.ps1 -Nasdisk .\target\release\nasdisk.exe -DiskSpd C:\Tools\DiskSpd\amd64\diskspd.exe
+    .\mcs-check.ps1 -Cachedisk .\target\release\cachedisk.exe -DiskSpd C:\Tools\DiskSpd\amd64\diskspd.exe
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string]$Nasdisk,
+    [Parameter(Mandatory = $true)][string]$Cachedisk,
     [Parameter(Mandatory = $true)][string]$DiskSpd,
     [string]$OutDir = "$PSScriptRoot\..\target\trials\mcs-$(Get-Date -Format 'yyyyMMdd-HHmmss')",
     [int]$Port = 3262,
@@ -69,10 +69,10 @@ if ($Port -le 3260 -or $Port -ge 65535) { throw '-Port must be above 3260 (3260 
 if ($FollowUp -and (@($Steps | Where-Object { $_ -lt 1 -or $_ -gt $MaxConnections }).Count -gt 0)) {
     throw "-Steps must be connection counts from 1 to -MaxConnections ($MaxConnections)"
 }
-foreach ($f in @($Nasdisk, $DiskSpd)) {
+foreach ($f in @($Cachedisk, $DiskSpd)) {
     if (-not (Test-Path -LiteralPath $f)) { throw "Not found: $f" }
 }
-$Nasdisk = (Resolve-Path -LiteralPath $Nasdisk).Path
+$Cachedisk = (Resolve-Path -LiteralPath $Cachedisk).Path
 $DiskSpd = (Resolve-Path -LiteralPath $DiskSpd).Path
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
@@ -84,8 +84,8 @@ $started = New-Object System.Collections.Generic.List[object]
 
 $Portal = '127.0.0.1'
 $Targets = @(
-    [pscustomobject]@{ Name = 'target1'; Port = $Port; Iqn = 'iqn.2026-12.local.nasdisk:mcs-check1'; Serial = 'NASDISKMCS0001' }
-    [pscustomobject]@{ Name = 'target2'; Port = $Port + 1; Iqn = 'iqn.2026-12.local.nasdisk:mcs-check2'; Serial = 'NASDISKMCS0002' }
+    [pscustomobject]@{ Name = 'target1'; Port = $Port; Iqn = 'iqn.2026-12.local.cachedisk:mcs-check1'; Serial = 'NASDISKMCS0001' }
+    [pscustomobject]@{ Name = 'target2'; Port = $Port + 1; Iqn = 'iqn.2026-12.local.cachedisk:mcs-check2'; Serial = 'NASDISKMCS0002' }
 )
 # Reads in flight are per disk.
 $OneDiskTests = @(
@@ -162,16 +162,16 @@ function Invoke-Iscsicli([string]$Label, [string[]]$ArgList) {
 # selection blocks console output, and with it the script).
 function Disable-QuickEdit {
     try {
-        Add-Type -Namespace NasdiskMcs -Name ConsoleMode -MemberDefinition @'
+        Add-Type -Namespace CachediskMcs -Name ConsoleMode -MemberDefinition @'
 [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr h, out uint mode);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr h, uint mode);
 '@
-        $h = [NasdiskMcs.ConsoleMode]::GetStdHandle(-10)
+        $h = [CachediskMcs.ConsoleMode]::GetStdHandle(-10)
         [uint32]$mode = 0
-        if ([NasdiskMcs.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
+        if ([CachediskMcs.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
             $new = [uint32](($mode -band 0xFFBF) -bor 0x80)
-            if ([NasdiskMcs.ConsoleMode]::SetConsoleMode($h, $new)) { Write-Log 'QuickEdit is off for this window' }
+            if ([CachediskMcs.ConsoleMode]::SetConsoleMode($h, $new)) { Write-Log 'QuickEdit is off for this window' }
         }
     } catch {
         Write-Log "Could not turn QuickEdit off: $($_.Exception.Message)"
@@ -312,8 +312,8 @@ function Start-Target($T, [string[]]$Extra) {
     $log = Join-Path $OutDir "$($T.Name)-$($started.Count + 1).log"
     $argList = @('ram-target', '--listen', "${Portal}:$($T.Port)", '--iqn', $T.Iqn, '--serial', $T.Serial,
         '--size', "$SizeBytes", '--prefault', '--stats', '2') + $Extra
-    Write-Log ('{0}: nasdisk {1}' -f $T.Name, ($argList -join ' '))
-    $p = Start-Process -FilePath $Nasdisk -ArgumentList $argList -NoNewWindow -PassThru `
+    Write-Log ('{0}: cachedisk {1}' -f $T.Name, ($argList -join ' '))
+    $p = Start-Process -FilePath $Cachedisk -ArgumentList $argList -NoNewWindow -PassThru `
         -RedirectStandardError $log -RedirectStandardOutput "$log.out"
     $null = $p.Handle # keeps ExitCode readable after the process ends
     $run = [pscustomobject]@{ T = $T; Process = $p; Log = $log }
@@ -392,11 +392,11 @@ function Invoke-Suite([string]$Config, $Tests, [int[]]$Disks, [int]$Connections)
 # ------------------------------------------------------------------ main --
 
 Disable-QuickEdit
-Add-Note "nasdisk: $((Invoke-Native $Nasdisk @('--version')).Output -join ' ') ($Nasdisk)"
+Add-Note "cachedisk: $((Invoke-Native $Cachedisk @('--version')).Output -join ' ') ($Cachedisk)"
 Add-Note "Windows: $([Environment]::OSVersion.VersionString), build $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').CurrentBuild)"
 Add-Note "Other iSCSI sessions before: $(Get-OtherSessions)"
-$svc = Get-Service -Name 'nasdisk-games' -ErrorAction SilentlyContinue
-if ($svc) { Add-Note "nasdisk-games before: $($svc.Status)" }
+$svc = Get-Service -Name 'cachedisk-games' -ErrorAction SilentlyContinue
+if ($svc) { Add-Note "cachedisk-games before: $($svc.Status)" }
 
 try {
     foreach ($T in $Targets) {
@@ -487,11 +487,11 @@ try {
     foreach ($T in $Targets) { Disconnect-My $T -RemovePortal }
     foreach ($r in $started) { Stop-Target $r }
     Add-Note "Other iSCSI sessions after: $(Get-OtherSessions)"
-    $svc = Get-Service -Name 'nasdisk-games' -ErrorAction SilentlyContinue
-    if ($svc) { Add-Note "nasdisk-games after: $($svc.Status)" }
+    $svc = Get-Service -Name 'cachedisk-games' -ErrorAction SilentlyContinue
+    if ($svc) { Add-Note "cachedisk-games after: $($svc.Status)" }
 
     $table = ($results | Format-Table -AutoSize | Out-String -Width 200)
-    $body = @('nasdisk MC/S check', "Finished $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')", '', 'Results', $table, 'Notes') +
+    $body = @('cachedisk MC/S check', "Finished $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')", '', 'Results', $table, 'Notes') +
         @($notes | ForEach-Object { "- $_" }) + @('', 'Failures') +
         $(if ($failures.Count) { @($failures | ForEach-Object { "- $_" }) } else { @('- none') })
     Set-Content -LiteralPath $summaryPath -Value $body -Encoding UTF8

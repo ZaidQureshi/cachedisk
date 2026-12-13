@@ -12,7 +12,7 @@
 # file and the CHAP secret file it names are handed to the container
 # read-only, at the same paths.
 #
-# The container builds nasdisk from a copy of this clone, sees the
+# The container builds cachedisk from a copy of this clone, sees the
 # machine's /dev (the nbd device nodes appear there when the module loads)
 # and /lib/modules (read-only), loads the nbd module if it isn't loaded and
 # unloads it at the end if it loaded it. The cache file and the local test
@@ -42,8 +42,8 @@ if [ "${1:-}" = --inside ]; then
   # A copy, so that the build writes nothing into the caller's clone.
   mkdir -p /work && tar -C /src --exclude=target -cf - Cargo.toml Cargo.lock crates scripts | tar -C /work -xf - ||
     { say "copying the sources failed"; exit 12; }
-  say "building nasdisk with $(rustc --version)"
-  (cd /work && CARGO_TARGET_DIR=/build cargo build -q --release --locked -p nasdisk) ||
+  say "building cachedisk with $(rustc --version)"
+  (cd /work && CARGO_TARGET_DIR=/build cargo build -q --release --locked -p cachedisk) ||
     { say "the build failed"; exit 12; }
   loaded=no
   if [ ! -d /sys/module/nbd ]; then
@@ -52,7 +52,7 @@ if [ "${1:-}" = --inside ]; then
     say "loaded the nbd module"
   fi
   rc=0
-  /work/scripts/speed-linux.sh /build/release/nasdisk /out || rc=$?
+  /work/scripts/speed-linux.sh /build/release/cachedisk /out || rc=$?
   if [ $loaded = yes ]; then
     sleep 2
     if rmmod nbd; then say "unloaded the nbd module"; else say "could not unload the nbd module"; fi
@@ -119,7 +119,7 @@ had_image=no
 docker image inspect "$IMAGE" > /dev/null 2>&1 && had_image=yes
 rc=0
 # The machine's host name, so that the default initiator name is the one
-# nasdisk uses on this machine outside the container.
+# cachedisk uses on this machine outside the container.
 docker run --rm --privileged --hostname "$(hostname)" "${mounts[@]}" "${envs[@]}" \
   "$IMAGE" bash /src/scripts/speed-linux-docker.sh --inside || rc=$?
 

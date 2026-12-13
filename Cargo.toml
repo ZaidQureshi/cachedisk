@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/aligned-buf", "crates/work-queue", "crates/iscsi-target", "crates/iscsi-initiator", "crates/nasdisk-engine", "crates/nasdisk"]
+members = ["crates/aligned-buf", "crates/work-queue", "crates/iscsi-target", "crates/iscsi-initiator", "crates/cachedisk-engine", "crates/cachedisk"]
 
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.81"
-repository = "https://github.com/ZaidQureshi/nasdisk"
+repository = "https://github.com/ZaidQureshi/cachedisk"
 
 [profile.release]
 debug = 1

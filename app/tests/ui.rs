@@ -5,13 +5,13 @@
 //! cargo test` makes them again); other systems draw text slightly
 //! differently.
 
+use cachedisk_app::app::Screen;
+use cachedisk_app::backend::{Backend, CacheChange, Demo, Install, NasAddress, NasVolume, Plan, TrayState};
+use cachedisk_app::model::{DriveInfo, LocalDisk, Status};
+use cachedisk_app::{theme, App};
 use eframe::egui::{self, accesskit::Role, Theme};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, SnapshotOptions};
-use nasdisk_app::app::Screen;
-use nasdisk_app::backend::{Backend, CacheChange, Demo, Install, NasAddress, NasVolume, Plan, TrayState};
-use nasdisk_app::model::{DriveInfo, LocalDisk, Status};
-use nasdisk_app::{theme, App};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -207,7 +207,7 @@ impl Backend for LoginFails {
     }
     fn resize_cache(&self, _: &DriveInfo, _: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
         progress("Writing everything back to the NAS and releasing the volume");
-        Err("nasdisk-games refused to detach: game.exe has G:\\save.dat open. Close it and try again.".into())
+        Err("cachedisk-games refused to detach: game.exe has G:\\save.dat open. Close it and try again.".into())
     }
     fn grow(&self, _: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
         progress("Unmounting the drive");
@@ -311,7 +311,7 @@ fn resize_a_cache() {
     h.get_by_label("Resize the cache").click();
     h.run();
     assert!(has(&h, "Done: the cache of scratch is now 300 GiB on C:, empty: it fills again as the drive is used."));
-    assert!(has(&h, r"C:\ProgramData\nasdisk\scratch-cache.bin"));
+    assert!(has(&h, r"C:\ProgramData\cachedisk\scratch-cache.bin"));
     assert!(h.query_by_label("Resize the cache of scratch").is_none());
 }
 
@@ -487,7 +487,7 @@ struct Broken;
 
 impl Backend for Broken {
     fn drives(&self) -> Result<Vec<DriveInfo>, String> {
-        Err("cannot run nasdisk: not found".into())
+        Err("cannot run cachedisk: not found".into())
     }
     fn status(&self, _: &str) -> Result<Status, String> {
         Err("no".into())
@@ -526,7 +526,7 @@ fn an_error_says_what_went_wrong() {
     let mut h = harness_with(Arc::new(Broken), Theme::Light);
     h.run();
     assert!(has(&h, "Cannot list the drives"));
-    assert!(has(&h, "cannot run nasdisk: not found"));
+    assert!(has(&h, "cannot run cachedisk: not found"));
     h.get_by_label("Try again").click();
     h.run();
     assert!(has(&h, "Cannot list the drives"));
@@ -549,12 +549,12 @@ impl Unzipped {
         Unzipped {
             demo: Demo::at(NOW, true),
             state: Install {
-                here: r"C:\Users\sam\Downloads\nasdisk-v0.2.0-windows-x64".into(),
-                folder: r"C:\Program Files\nasdisk".into(),
+                here: r"C:\Users\sam\Downloads\cachedisk-v0.2.0-windows-x64".into(),
+                folder: r"C:\Program Files\cachedisk".into(),
                 is_installed: false,
                 version: Some(version.into()),
                 installed_version: installed_version.map(Into::into),
-                same_nasdisk: installed_version == Some(version),
+                same_cachedisk: installed_version == Some(version),
                 same_app: installed_version == Some(version),
             },
             install_fails: false,
@@ -604,10 +604,12 @@ impl Backend for Unzipped {
     fn install(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
         if self.install_fails {
             progress("Checking the files");
-            progress(r"Copying nasdisk and the app to C:\Program Files\nasdisk");
-            return Err(r"cannot move C:\Program Files\nasdisk\nasdisk.exe aside: The process cannot access the file \
+            progress(r"Copying cachedisk and the app to C:\Program Files\cachedisk");
+            return Err(
+                r"cannot move C:\Program Files\cachedisk\cachedisk.exe aside: The process cannot access the file \
                          because it is being used by another process. (os error 32)"
-                .into());
+                    .into(),
+            );
         }
         self.demo.install(progress)
     }
@@ -647,26 +649,26 @@ fn install_from_where_it_was_unzipped() {
     let (opened, tray) = (backend.opened.clone(), backend.tray.clone());
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    assert!(has(&h, "Install nasdisk on this PC"));
-    assert!(has(&h, r"This copy runs from C:\Users\sam\Downloads\nasdisk-v0.2.0-windows-x64."));
-    assert!(has(&h, r"Install puts nasdisk and this app in C:\Program Files\nasdisk"));
+    assert!(has(&h, "Install cachedisk on this PC"));
+    assert!(has(&h, r"This copy runs from C:\Users\sam\Downloads\cachedisk-v0.2.0-windows-x64."));
+    assert!(has(&h, r"Install puts cachedisk and this app in C:\Program Files\cachedisk"));
     // Asked before the icon by the clock stays: ticked to start with.
-    let tick = h.get_by_label("Show nasdisk by the clock and start it when I sign in");
+    let tick = h.get_by_label("Show cachedisk by the clock and start it when I sign in");
     assert_eq!(tick.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     snapshot(&mut h, "drives-install");
-    h.get_by_label("Install nasdisk").click();
+    h.get_by_label("Install cachedisk").click();
     h.run();
-    assert!(has(&h, "nasdisk is installed"));
+    assert!(has(&h, "cachedisk is installed"));
     assert!(has(
         &h,
         concat!(
-            "nasdisk ",
+            "cachedisk ",
             env!("CARGO_PKG_VERSION"),
-            r" is installed in C:\Program Files\nasdisk, with an entry in the Start menu; ",
+            r" is installed in C:\Program Files\cachedisk, with an entry in the Start menu; ",
             "its icon is by the clock."
         )
     ));
-    assert!(has(&h, "From now on, open nasdisk from the Start menu"));
+    assert!(has(&h, "From now on, open cachedisk from the Start menu"));
     assert_eq!(tray.lock().unwrap().1, ["shown: true"]);
     h.get_by_label("Open the installed app").click();
     h.run();
@@ -679,16 +681,16 @@ fn install_without_the_icon_by_the_clock() {
     let tray = backend.tray.clone();
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    h.get_by_label("Show nasdisk by the clock and start it when I sign in").click();
+    h.get_by_label("Show cachedisk by the clock and start it when I sign in").click();
     h.run();
-    h.get_by_label("Install nasdisk").click();
+    h.get_by_label("Install cachedisk").click();
     h.run();
     assert!(has(
         &h,
         concat!(
-            "nasdisk ",
+            "cachedisk ",
             env!("CARGO_PKG_VERSION"),
-            r" is installed in C:\Program Files\nasdisk, with an entry in the Start menu."
+            r" is installed in C:\Program Files\cachedisk, with an entry in the Start menu."
         )
     ));
     assert!(tray.lock().unwrap().1.is_empty());
@@ -710,7 +712,7 @@ fn the_installed_app_has_settings_for_its_icon_by_the_clock() {
     assert_eq!(tray.lock().unwrap().1, ["notify: false"]);
     assert_eq!(h.get_by_label(notify).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
     // Hidden, it cannot notify: that box waits until it shows again.
-    h.get_by_label("Show nasdisk by the clock and start it when I sign in").click();
+    h.get_by_label("Show cachedisk by the clock and start it when I sign in").click();
     h.run();
     assert_eq!(tray.lock().unwrap().1, ["notify: false", "shown: false"]);
     assert!(h.get_by_label(notify).accesskit_node().is_disabled());
@@ -729,21 +731,21 @@ fn install_over_another_version_says_what_changes() {
     backend.install_fails = true;
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    assert!(has(&h, "nasdisk 0.1.0 is there now: Install replaces it with nasdisk 0.2.0."));
+    assert!(has(&h, "cachedisk 0.1.0 is there now: Install replaces it with cachedisk 0.2.0."));
     // games is mounted.
     assert!(has(
         &h,
-        "Drives that are mounted keep running nasdisk 0.1.0 until they are unmounted or Windows restarts."
+        "Drives that are mounted keep running cachedisk 0.1.0 until they are unmounted or Windows restarts."
     ));
-    h.get_by_label("Install nasdisk").click();
+    h.get_by_label("Install cachedisk").click();
     h.run();
-    assert!(has(&h, r"Copying nasdisk and the app to C:\Program Files\nasdisk: failed"));
+    assert!(has(&h, r"Copying cachedisk and the app to C:\Program Files\cachedisk: failed"));
     assert!(has(&h, "being used by another process"));
     assert!(!h.get_by_label("Try again").accesskit_node().is_disabled());
     // Not now: the card goes until the app opens again.
     h.get_by_label("Not now").click();
     h.run();
-    assert!(!has(&h, "Install nasdisk on this PC"));
+    assert!(!has(&h, "Install cachedisk on this PC"));
     assert!(has(&h, "NAS connected"));
 }
 
@@ -751,35 +753,35 @@ fn install_over_another_version_says_what_changes() {
 fn the_same_version_installed_opens_from_the_start_menu() {
     let mut h = harness_with(Arc::new(Unzipped::new(Some("0.2.0"), "0.2.0")), Theme::Light);
     h.run();
-    assert!(has(&h, "nasdisk is installed on this PC"));
+    assert!(has(&h, "cachedisk is installed on this PC"));
     assert!(has(&h, "The installed one is the same, and opens from the Start menu."));
-    assert!(h.query_by_label("Install nasdisk").is_none());
+    assert!(h.query_by_label("Install cachedisk").is_none());
 }
 
 #[test]
 fn the_same_version_built_differently_is_replaced() {
     // A test build of the version that is installed, with no app there yet.
     let mut backend = Unzipped::new(Some("0.2.0"), "0.2.0");
-    (backend.state.same_nasdisk, backend.state.same_app) = (false, false);
+    (backend.state.same_cachedisk, backend.state.same_app) = (false, false);
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    assert!(has(&h, "nasdisk 0.2.0 is there now, built differently: Install replaces it with this copy's."));
+    assert!(has(&h, "cachedisk 0.2.0 is there now, built differently: Install replaces it with this copy's."));
     assert!(has(
         &h,
-        "Drives that are mounted keep running nasdisk 0.2.0 until they are unmounted or Windows restarts."
+        "Drives that are mounted keep running cachedisk 0.2.0 until they are unmounted or Windows restarts."
     ));
-    assert!(h.query_by_label("Install nasdisk").is_some());
+    assert!(h.query_by_label("Install cachedisk").is_some());
 }
 
 #[test]
-fn the_same_nasdisk_installed_gets_the_app_beside_it() {
+fn the_same_cachedisk_installed_gets_the_app_beside_it() {
     let mut backend = Unzipped::new(Some("0.2.0"), "0.2.0");
     backend.state.same_app = false;
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    assert!(has(&h, "nasdisk 0.2.0 is there already: Install puts this app beside it."));
+    assert!(has(&h, "cachedisk 0.2.0 is there already: Install puts this app beside it."));
     assert!(!has(&h, "keep running"));
-    assert!(h.query_by_label("Install nasdisk").is_some());
+    assert!(h.query_by_label("Install cachedisk").is_some());
 }
 
 #[test]
@@ -788,8 +790,8 @@ fn the_installed_app_offers_no_install() {
     backend.state.is_installed = true;
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
-    assert!(!has(&h, "Install nasdisk"));
-    assert!(!has(&h, "nasdisk is installed"));
+    assert!(!has(&h, "Install cachedisk"));
+    assert!(!has(&h, "cachedisk is installed"));
 }
 
 #[test]
@@ -797,13 +799,13 @@ fn uninstall_waits_until_the_drives_are_removed() {
     let mut h = harness();
     h.state_mut().screen = Screen::Uninstall;
     h.run();
-    assert!(has(&h, "Uninstall nasdisk"));
+    assert!(has(&h, "Uninstall cachedisk"));
     assert!(has(&h, "Remove the drives first: games and scratch."));
-    assert!(h.query_by_role_and_label(Role::Button, "Uninstall nasdisk").is_none());
+    assert!(h.query_by_role_and_label(Role::Button, "Uninstall cachedisk").is_none());
     snapshot(&mut h, "uninstall-drives-left");
     h.get_by_label("Go to the drives").click();
     h.run();
-    assert!(has(&h, "Once the drives are removed, nasdisk can be uninstalled."));
+    assert!(has(&h, "Once the drives are removed, cachedisk can be uninstalled."));
     for _ in 0..2 {
         h.query_all_by_label("Manage").next().unwrap().click();
         h.run();
@@ -815,14 +817,14 @@ fn uninstall_waits_until_the_drives_are_removed() {
     assert!(has(&h, "No drives yet"));
     h.get_by_label("Back to Uninstall").click();
     h.run();
-    assert!(has(&h, r"the programs in C:\Program Files\nasdisk"));
+    assert!(has(&h, r"the programs in C:\Program Files\cachedisk"));
     snapshot(&mut h, "uninstall");
-    h.get_by_role_and_label(Role::Button, "Uninstall nasdisk").click();
+    h.get_by_role_and_label(Role::Button, "Uninstall cachedisk").click();
     h.run();
-    assert!(has(&h, "nasdisk is uninstalled"));
+    assert!(has(&h, "cachedisk is uninstalled"));
     assert!(has(
         &h,
-        "nasdisk is uninstalled; Windows deletes its last files when it restarts. You can close this window."
+        "cachedisk is uninstalled; Windows deletes its last files when it restarts. You can close this window."
     ));
 }
 

@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Measures a nasdisk drive's cached reads under each of several sets of
+    Measures a cachedisk drive's cached reads under each of several sets of
     settings (tcp_send_buffer, tcp_coalesce_us, tcp_send_chunk, workers,
-    iscsi_connections): a test build of nasdisk serves the drive with one
+    iscsi_connections): a test build of cachedisk serves the drive with one
     set at a time while DiskSpd reads a file on the drive that the cache
     holds.
 
@@ -12,11 +12,11 @@
     holding a file on the drive would block: close Steam and Task Manager
     first.
 
-    Checks first, changing nothing: the service nasdisk-<Name> is installed
+    Checks first, changing nothing: the service cachedisk-<Name> is installed
     and running, Steam is not running, -TestFile exists, and -Exe knows the
     switches.
 
-    1. Saves the installed nasdisk.exe and <Name>.conf in -OutDir, and the
+    1. Saves the installed cachedisk.exe and <Name>.conf in -OutDir, and the
        configuration beside itself as <Name>.conf.bak-<time>.
     2. INSTALLS THE TEST BUILD: stops the service (it refuses while a
        program has the drive open; the script asks again for a minute),
@@ -31,7 +31,7 @@
        system's TCP retransmissions, and the service's log lines, which
        say where the loopback connection's time went.
     4. PUTS EVERYTHING BACK, also when a step failed: stops the service,
-       restores <Name>.conf, and the saved nasdisk.exe's service install
+       restores <Name>.conf, and the saved cachedisk.exe's service install
        copies it back to Program Files and starts the service. With
        -KeepTestBuild, and only if every step passed, the test build stays
        installed and just <Name>.conf goes back (with a restart). With
@@ -58,12 +58,12 @@
     DiskSpd output and the service's log lines, in -OutDir.
 
 .EXAMPLE
-    .\speed-variants.ps1 -Exe .\target\release\nasdisk.exe -TestFile 'G:\Games\big.pak' -DiskSpd C:\Tools\DiskSpd\amd64\diskspd.exe
+    .\speed-variants.ps1 -Exe .\target\release\cachedisk.exe -TestFile 'G:\Games\big.pak' -DiskSpd C:\Tools\DiskSpd\amd64\diskspd.exe
 #>
 [CmdletBinding()]
 param(
     [string]$Name = 'games',
-    # The test build of nasdisk.exe.
+    # The test build of cachedisk.exe.
     [Parameter(Mandatory = $true)][string]$Exe,
     # A large file on the drive that the cache holds. It is only read.
     [Parameter(Mandatory = $true)][string]$TestFile,
@@ -75,7 +75,7 @@ param(
     [int]$Warmup = 5,
     # How often the service logs its statistics while the tests run.
     [int]$StatsInterval = 10,
-    [string]$ConfigDir = "$env:ProgramData\nasdisk",
+    [string]$ConfigDir = "$env:ProgramData\cachedisk",
     [string]$OutDir,
     # Also read the cache file itself with -Exe's bench-read.
     [switch]$CacheBench,
@@ -151,8 +151,8 @@ $notes = New-Object System.Collections.Generic.List[string]
 $failures = New-Object System.Collections.Generic.List[string]
 $results = New-Object System.Collections.Generic.List[object]
 $ConfPath = Join-Path $ConfigDir "$Name.conf"
-$ServiceName = "nasdisk-$Name"
-$Installed = Join-Path $env:ProgramFiles 'nasdisk\nasdisk.exe'
+$ServiceName = "cachedisk-$Name"
+$Installed = Join-Path $env:ProgramFiles 'cachedisk\cachedisk.exe'
 $script:OrigConf = $null
 $script:ConfBackup = $null
 $script:SavedExe = $null
@@ -178,22 +178,22 @@ function Add-Note([string]$Msg) {
 # the script at its next output until the selection ends; turn it off.
 function Disable-QuickEdit {
     try {
-        Add-Type -Namespace NasdiskSpeed -Name ConsoleMode -MemberDefinition @'
+        Add-Type -Namespace CachediskSpeed -Name ConsoleMode -MemberDefinition @'
 [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr h, out uint mode);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr h, uint mode);
 '@
-        $h = [NasdiskSpeed.ConsoleMode]::GetStdHandle(-10)
+        $h = [CachediskSpeed.ConsoleMode]::GetStdHandle(-10)
         [uint32]$mode = 0
-        if ([NasdiskSpeed.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
-            $null = [NasdiskSpeed.ConsoleMode]::SetConsoleMode($h, [uint32](($mode -band 0xFFBF) -bor 0x80))
+        if ([CachediskSpeed.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
+            $null = [CachediskSpeed.ConsoleMode]::SetConsoleMode($h, [uint32](($mode -band 0xFFBF) -bor 0x80))
         }
     } catch {
         Write-Log "Could not turn QuickEdit off: $($_.Exception.Message)"
     }
 }
 
-Add-Type -Namespace NasdiskSpeed -Name Timer -MemberDefinition @'
+Add-Type -Namespace CachediskSpeed -Name Timer -MemberDefinition @'
 [DllImport("ntdll.dll")] public static extern int NtQueryTimerResolution(out uint MinimumResolution, out uint MaximumResolution, out uint CurrentResolution);
 '@
 
@@ -203,7 +203,7 @@ function Get-TimerMs {
     [uint32]$coarsest = 0
     [uint32]$finest = 0
     [uint32]$current = 0
-    $null = [NasdiskSpeed.Timer]::NtQueryTimerResolution([ref]$coarsest, [ref]$finest, [ref]$current)
+    $null = [CachediskSpeed.Timer]::NtQueryTimerResolution([ref]$coarsest, [ref]$finest, [ref]$current)
     return $current / 10000.0
 }
 
@@ -233,7 +233,7 @@ function Wait-TaskManagerClosed([int]$TimeoutSec = 600) {
     }
 }
 
-# Runs a nasdisk.exe; returns its output lines and exit code, and logs both.
+# Runs a cachedisk.exe; returns its output lines and exit code, and logs both.
 function Invoke-Exe([string]$Path, [string[]]$ArgList) {
     Write-Log ("$Path " + ($ArgList -join ' '))
     $eap = $ErrorActionPreference
@@ -316,8 +316,8 @@ function Get-DriveIqn {
     $iqn = Get-ConfValue $script:OrigConf 'iqn'
     if ($iqn) { return $iqn }
     $n = Get-ConfValue $script:OrigConf 'name'
-    if (-not $n) { $n = 'nasdisk' }
-    return "iqn.2026-12.local.nasdisk:$($n.ToLower())"
+    if (-not $n) { $n = 'cachedisk' }
+    return "iqn.2026-12.local.cachedisk:$($n.ToLower())"
 }
 
 # How many connections the drive's session has now (0 without one).
@@ -433,10 +433,10 @@ function Invoke-Test([string]$Label, $Test) {
     }
 }
 
-# Stops the service, puts the saved configuration and nasdisk.exe back,
+# Stops the service, puts the saved configuration and cachedisk.exe back,
 # and starts it again.
 function Restore-Drive {
-    Add-Note 'Putting the saved configuration and nasdisk.exe back'
+    Add-Note 'Putting the saved configuration and cachedisk.exe back'
     try {
         Stop-Drive
     } catch {
@@ -447,13 +447,13 @@ function Restore-Drive {
     }
     Copy-Item -LiteralPath $script:ConfBackup -Destination $ConfPath -Force
     $r = Invoke-Exe $script:SavedExe @('service', 'install', '-c', $ConfPath, '--start')
-    if ($r.ExitCode -ne 0) { $failures.Add("The saved nasdisk.exe did not start the service (exit $($r.ExitCode))") }
+    if ($r.ExitCode -ne 0) { $failures.Add("The saved cachedisk.exe did not start the service (exit $($r.ExitCode))") }
     $hash = (Get-FileHash -LiteralPath $Installed -Algorithm SHA256).Hash
     $sig = (Get-AuthenticodeSignature -LiteralPath $Installed).Status
     if ($hash -ne $script:SavedHash) {
-        $failures.Add("$Installed is not the saved nasdisk.exe (SHA256 $hash)")
+        $failures.Add("$Installed is not the saved cachedisk.exe (SHA256 $hash)")
     } else {
-        Add-Note "$Installed is the saved nasdisk.exe again (signature: $sig)"
+        Add-Note "$Installed is the saved cachedisk.exe again (signature: $sig)"
     }
     $t = Get-Date
     while (-not (Test-Path -LiteralPath $TestFile) -and ((Get-Date) - $t).TotalSeconds -lt 90) { Start-Sleep -Milliseconds 250 }
@@ -617,7 +617,7 @@ function Keep-Variant([string]$Variant) {
 }
 
 function Write-Summary {
-    $lines = @("nasdisk speed variants for '$Name' $(Get-Date -Format s)", '') + @($notes)
+    $lines = @("cachedisk speed variants for '$Name' $(Get-Date -Format s)", '') + @($notes)
     if ($results.Count -gt 0) {
         $lines += @('', ($results | Format-Table -AutoSize | Out-String -Width 400))
         $results | Export-Csv -LiteralPath (Join-Path $OutDir 'results.csv') -NoTypeInformation
@@ -627,7 +627,7 @@ function Write-Summary {
 }
 
 try {
-    Write-Log "nasdisk speed variants for '$Name', results in $OutDir"
+    Write-Log "cachedisk speed variants for '$Name', results in $OutDir"
     Disable-QuickEdit
 
     # 0. Checks, changing nothing.
@@ -664,13 +664,13 @@ try {
     Add-Note ('Timer resolution now: {0} ms' -f (Get-TimerMs))
 
     # 1. Save what is installed.
-    $script:SavedExe = Join-Path $OutDir 'nasdisk-installed.exe'
+    $script:SavedExe = Join-Path $OutDir 'cachedisk-installed.exe'
     Copy-Item -LiteralPath $Installed -Destination $script:SavedExe
     $script:SavedHash = (Get-FileHash -LiteralPath $script:SavedExe -Algorithm SHA256).Hash
     $script:ConfBackup = "$ConfPath.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
     Copy-Item -LiteralPath $ConfPath -Destination $script:ConfBackup
     Copy-Item -LiteralPath $ConfPath -Destination (Join-Path $OutDir "$Name.conf.orig")
-    Add-Note ('Saved the installed nasdisk.exe ({0}, signature: {1}) as {2}, and the configuration as {3}' -f
+    Add-Note ('Saved the installed cachedisk.exe ({0}, signature: {1}) as {2}, and the configuration as {3}' -f
         ((Invoke-Exe $Installed @('--version')).Output -join ' '), (Get-AuthenticodeSignature -LiteralPath $Installed).Status,
         $script:SavedExe, $script:ConfBackup)
     Add-Note ('Test build: {0} ({1}, SHA256 {2})' -f $Exe, ((Invoke-Exe $Exe @('--version')).Output -join ' '),

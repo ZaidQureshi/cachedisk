@@ -1,4 +1,4 @@
-# Builds nasdisk.exe and the app (nasdisk-app.exe), signs both with Azure
+# Builds cachedisk.exe and the app (cachedisk-app.exe), signs both with Azure
 # Artifact Signing, builds the Linux programs (x86_64, arm64) with their
 # .deb, .rpm and Arch packages (each installed on its distributions before
 # the release is drafted) and the macOS
@@ -74,12 +74,12 @@ jobs:
           signing-account-name: ${{ env.SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ env.SIGNING_PROFILE }}
           files: |
-            ${{ github.workspace }}\target\release\nasdisk.exe
-            ${{ github.workspace }}\app\target\release\nasdisk-app.exe
+            ${{ github.workspace }}\target\release\cachedisk.exe
+            ${{ github.workspace }}\app\target\release\cachedisk-app.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
-          description: nasdisk
+          description: cachedisk
           description-url: https://github.com/${{ github.repository }}
           # Only the Azure CLI sign-in made by azure/login above.
           exclude-environment-credential: true
@@ -96,7 +96,7 @@ jobs:
       - name: Verify the signatures
         shell: pwsh
         run: |
-          foreach ($file in 'target\release\nasdisk.exe', 'app\target\release\nasdisk-app.exe') {
+          foreach ($file in 'target\release\cachedisk.exe', 'app\target\release\cachedisk-app.exe') {
             $sig = Get-AuthenticodeSignature $file
             $sig | Format-List Path, Status, StatusMessage, SignerCertificate, TimeStamperCertificate
             if ($sig.Status -ne 'Valid') { throw "The signature of $file is $($sig.Status)" }
@@ -106,16 +106,16 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          $name = "nasdisk-$env:GITHUB_REF_NAME-windows-x64"
+          $name = "cachedisk-$env:GITHUB_REF_NAME-windows-x64"
           New-Item -ItemType Directory -Path dist, "dist\$name" | Out-Null
-          Copy-Item target\release\nasdisk.exe, app\target\release\nasdisk-app.exe, README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md "dist\$name"
+          Copy-Item target\release\cachedisk.exe, app\target\release\cachedisk-app.exe, README.md, LICENSE-MIT, LICENSE-APACHE, CHANGELOG.md "dist\$name"
           Copy-Item docs\install.md "dist\$name\INSTALL.md"
           # The licences of the crates and the font the app is built from.
           python scripts\third-party-notices.py "dist\$name\THIRD-PARTY-NOTICES.txt" app\Cargo.toml x86_64-pc-windows-msvc "the Inter 4.0 font" OFL-1.1 app\fonts\LICENSE-Inter.txt
           if ($LASTEXITCODE -ne 0) { throw 'third-party-notices.py failed' }
           Compress-Archive -Path "dist\$name" -DestinationPath "dist\$name.zip"
-          Copy-Item target\release\nasdisk.exe dist\nasdisk.exe
-          Copy-Item target\release\nasdisk.pdb "dist\nasdisk-$env:GITHUB_REF_NAME.pdb"
+          Copy-Item target\release\cachedisk.exe dist\cachedisk.exe
+          Copy-Item target\release\cachedisk.pdb "dist\cachedisk-$env:GITHUB_REF_NAME.pdb"
           Remove-Item -Recurse "dist\$name"
 
       - name: Attest build provenance
@@ -123,7 +123,7 @@ jobs:
         with:
           subject-path: |
             dist/*.zip
-            dist/nasdisk.exe
+            dist/cachedisk.exe
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -177,16 +177,16 @@ jobs:
         run: cargo test --release --locked
 
       - name: Build
-        run: cargo build --release --locked -p nasdisk
+        run: cargo build --release --locked -p cachedisk
 
       - name: Check the glibc it needs
-        run: scripts/check-glibc.sh target/release/nasdisk 2.34
+        run: scripts/check-glibc.sh target/release/cachedisk 2.34
 
       - name: Package
         run: |
-          name="nasdisk-$GITHUB_REF_NAME-linux-${{ matrix.arch }}"
+          name="cachedisk-$GITHUB_REF_NAME-linux-${{ matrix.arch }}"
           mkdir -p "dist/$name"
-          cp target/release/nasdisk README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/$name/"
+          cp target/release/cachedisk README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/$name/"
           cp docs/linux.md "dist/$name/INSTALL.md"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -r "dist/$name"
@@ -196,7 +196,7 @@ jobs:
       - name: Packages
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          scripts/package-linux.sh target/release/nasdisk "${GITHUB_REF_NAME#v}" ${{ matrix.arch }} dist
+          scripts/package-linux.sh target/release/cachedisk "${GITHUB_REF_NAME#v}" ${{ matrix.arch }} dist
           ls -l dist
 
       - name: Attest build provenance
@@ -247,19 +247,19 @@ jobs:
       # browser's quarantine flag.
       - name: Build
         run: |
-          cargo build --release --locked -p nasdisk --target aarch64-apple-darwin --target x86_64-apple-darwin
+          cargo build --release --locked -p cachedisk --target aarch64-apple-darwin --target x86_64-apple-darwin
           mkdir -p target/universal
-          lipo -create -output target/universal/nasdisk \
-            target/aarch64-apple-darwin/release/nasdisk target/x86_64-apple-darwin/release/nasdisk
-          lipo -info target/universal/nasdisk
-          codesign --force --sign - target/universal/nasdisk
-          target/universal/nasdisk --version
+          lipo -create -output target/universal/cachedisk \
+            target/aarch64-apple-darwin/release/cachedisk target/x86_64-apple-darwin/release/cachedisk
+          lipo -info target/universal/cachedisk
+          codesign --force --sign - target/universal/cachedisk
+          target/universal/cachedisk --version
 
       - name: Package
         run: |
-          name="nasdisk-$GITHUB_REF_NAME-macos-universal"
+          name="cachedisk-$GITHUB_REF_NAME-macos-universal"
           mkdir -p "dist/$name"
-          cp target/universal/nasdisk README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/$name/"
+          cp target/universal/cachedisk README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/$name/"
           cp docs/macos.md "dist/$name/INSTALL.md"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           rm -r "dist/$name"
@@ -306,5 +306,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --draft \
             --verify-tag \
-            --title "nasdisk $TAG" \
-            --notes "nasdisk $TAG: a signed Windows x64 build with the nasdisk app, Linux builds for x86_64 and arm64 as archives and as .deb (Debian, Ubuntu), .rpm (Fedora, RHEL and its rebuilds) and Arch packages (experimental; they need glibc 2.34 or newer), and a macOS build for Apple silicon and Intel (experimental; macOS 15 or newer, not signed by Apple). See CHANGELOG.md for what changed and INSTALL.md (in each archive) to set it up. Check a download with SHA256SUMS.txt, or with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"
+            --title "cachedisk $TAG" \
+            --notes "cachedisk $TAG: a signed Windows x64 build with the cachedisk app, Linux builds for x86_64 and arm64 as archives and as .deb (Debian, Ubuntu), .rpm (Fedora, RHEL and its rebuilds) and Arch packages (experimental; they need glibc 2.34 or newer), and a macOS build for Apple silicon and Intel (experimental; macOS 15 or newer, not signed by Apple). See CHANGELOG.md for what changed and INSTALL.md (in each archive) to set it up. Check a download with SHA256SUMS.txt, or with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"

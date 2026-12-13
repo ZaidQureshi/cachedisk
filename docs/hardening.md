@@ -1,7 +1,7 @@
 # Robustness and the Windows service
 
 [write-back.md](write-back.md) makes write-back crash safe on a NAS that
-answers. This note covers what makes nasdisk safe to leave running every
+answers. This note covers what makes \$disk safe to leave running every
 day: it rides out NAS outages and
 reboots, refuses a volume that was rolled back under it, starts and stops
 with Windows, and writes back about twice as fast as a simple
@@ -16,14 +16,14 @@ down are in [linux.md](linux.md) and [macos.md](macos.md).
 
 1. **A NAS outage never takes the drive down.** Cached reads and all
    writes keep working. A read that needs the NAS fails with "not ready"
-   rather than hanging, and nasdisk picks the NAS up again when it returns,
+   rather than hanging, and \$disk picks the NAS up again when it returns,
    under whatever disk number Windows gives it.
 2. **A NAS that loses acknowledged writes without an error is noticed.**
    A NAS reboot or iSCSI service restart inside the initiator's retry window
    makes writeback send again from the verified point.
 3. **A volume that changed under the cache is never mixed with cached
    data.** A rollback to a snapshot, a restore, or another cache attaching
-   makes nasdisk refuse to serve the volume, or start cold when that is
+   makes \$disk refuse to serve the volume, or start cold when that is
    safe, and say what to do.
 4. **Commands never drop unwritten data by accident.** Replacing a cache,
    discarding one, and releasing a volume whose cache is lost all say what
@@ -137,12 +137,12 @@ sent when it ends, and the connection keeps reading meanwhile.
 ## 2. Hidden NAS reboots
 
 If the NAS reboots, or its iSCSI service restarts, while the initiator holds
-requests, Windows replays them on a new connection and nasdisk sees no
+requests, Windows replays them on a new connection and \$disk sees no
 error. Writes the NAS had acknowledged but not flushed may be gone, and the
 next flush succeeds on the restarted NAS. Without a check, verify would free
 log space for data the NAS no longer has.
 
-One option is to compare the NAS's boot ID through the TrueNAS API. That needs an API key and HTTPS inside nasdisk, and misses an iSCSI
+One option is to compare the NAS's boot ID through the TrueNAS API. That needs an API key and HTTPS inside \$disk, and misses an iSCSI
 service restart. Instead, `NasDevice::connection` reports an identity for
 the connection that carries the NAS disk: on Windows, the iSCSI API
 (`GetIScsiSessionList`, `GetDevicesForIScsiSession`) gives the session that
@@ -156,7 +156,7 @@ verified point. A reconnect that lost nothing just costs a resend. The
 recovery thread does the same check when the link comes back.
 
 In write-through mode there is no log to send again from, so a hidden NAS
-reboot can lose unflushed writes, as with any iSCSI disk; nasdisk logs a
+reboot can lose unflushed writes, as with any iSCSI disk; \$disk logs a
 warning when the identity changes.
 
 **Limit.** Between the hidden restart and the next check, writeback may
@@ -209,7 +209,7 @@ zero):
   every 10 s); one that is not the one this process wrote fences the link.
 
 **What to do after a refusal.** Keep the rolled-back volume and drop what
-the cache holds for it (`nasdisk cache-discard`), or roll the zvol forward
+the cache holds for it (`cachedisk cache-discard`), or roll the zvol forward
 to the newest snapshot and start again. The message names both.
 
 ## 4. Commands that protect unwritten data
@@ -217,16 +217,16 @@ to the newest snapshot and start again. The message names both.
 - `cache-create --replace` scans the existing cache's log (as open does)
   and refuses when it holds records the NAS lacks, unless
   `--discard-unwritten` is given. It prints how much would be lost.
-- `nasdisk cache-discard -c CONFIG --yes`: drops the cache's log and saved
+- `cachedisk cache-discard -c CONFIG --yes`: drops the cache's log and saved
   map, releases the volume if it is marked dirty for this cache, and prints
   what was dropped. For a rollback you want to keep, or a deliberate reset.
-- `nasdisk image-release -c CONFIG --force`: clears the volume's dirty flag
+- `cachedisk image-release -c CONFIG --force`: clears the volume's dirty flag
   when its cache is lost for good. The volume is then a crash state (see
   `docs/write-back.md`, guarantee 3), so Windows treats it like a disk after
   a power cut.
-- `nasdisk detach`: the running service logs the drive out (if
+- `cachedisk detach`: the running service logs the drive out (if
   Windows refuses, it names the program holding the drive), writes
-  everything back, releases the volume and stops. `nasdisk status` shows
+  everything back, releases the volume and stops. `cachedisk status` shows
   the progress.
 
 Open also says which command fits: a volume tied to another cache's log
@@ -237,9 +237,9 @@ volume to `cache-discard`.
 
 ### Commands
 
-- `nasdisk service install -c CONFIG` copies the program to
-  `%ProgramFiles%\nasdisk\nasdisk.exe` (a LocalSystem service must not run
-  a file its user can replace) and registers the service `nasdisk-<name>`:
+- `cachedisk service install -c CONFIG` copies the program to
+  `%ProgramFiles%\cachedisk\cachedisk.exe` (a LocalSystem service must not run
+  a file its user can replace) and registers the service `cachedisk-<name>`:
   LocalSystem, automatic start, depending on MSiSCSI, a 60 s preshutdown
   allowance, and recovery actions that restart it 5 s after a crash (5 s,
   5 s, then 60 s, the count reset after a day), well inside the
@@ -247,15 +247,15 @@ volume to `cache-discard`.
   reason that will not go away (a refused rollback, a missing cache) stops
   the service with an error instead of looping. It also registers the
   event log source. Installing again updates the registration.
-- `nasdisk service start` starts it and waits until the drive is logged
-  in; `nasdisk service uninstall` stops it (as `stop` below) and removes it.
-- `nasdisk stop` stops the service (its own control, 130; see Stop), or a
+- `cachedisk service start` starts it and waits until the drive is logged
+  in; `cachedisk service uninstall` stops it (as `stop` below) and removes it.
+- `cachedisk stop` stops the service (its own control, 130; see Stop), or a
   console `serve` through its stop event, and waits.
-- `nasdisk detach` asks the service to log the drive out, write everything
-  back, release the volume and stop (a service control, 128). `nasdisk
+- `cachedisk detach` asks the service to log the drive out, write everything
+  back, release the volume and stop (a service control, 128). `cachedisk
   status` shows the progress. The service stays installed and starts again
   at the next boot.
-- `nasdisk service-run` is what the Service Control Manager starts; `serve`
+- `cachedisk service-run` is what the Service Control Manager starts; `serve`
   stays for running in a console, and `serve --login` makes it log the
   drive in and out as the service does.
 
@@ -270,7 +270,7 @@ works or a stop is requested. If Windows has a persistent login to that
 target (`ReportIScsiPersistentLoginsW`), which it makes by itself at boot,
 that login gets 20 s first. A NAS session that exists but is reconnecting
 is left to the initiator, so the NAS is never logged in twice (without
-MPIO that would show the volume as two disks, which nasdisk refuses).
+MPIO that would show the volume as two disks, which \$disk refuses).
 Without these settings the service waits for the disk.
 
 The service reports itself running at once and waits inside, so a NAS that
@@ -286,7 +286,7 @@ Wait for the NAS disk (and log in to it, above), open the cache (replaying
 the log), start the target, then log the drive in through the Windows
 iSCSI API: a static target `127.0.0.1:<port>` (not persistent) and
 `LoginIScsiTargetW` with the loopback CHAP secret, not persistent either,
-since the drive must only appear once nasdisk serves it. If a session to
+since the drive must only appear once \$disk serves it. If a session to
 our target already exists (the service was restarted after a crash and the
 initiator is reconnecting, or a console serve was replaced), it is reused,
 not logged in again. The disk is then made online and writable
@@ -302,7 +302,7 @@ else, so a stop refused because the drive is in use would leave a running
 service that never hears of the shutdown. The Services console's Stop is
 therefore greyed out and `sc stop` answers that the control is not valid;
 stopping MSiSCSI, which the drive needs, fails too while the service runs,
-since the service depends on it. `nasdisk stop` sends the service's own
+since the service depends on it. `cachedisk stop` sends the service's own
 control 130 instead.
 
 The handler only records the request and returns (the Service Control
@@ -314,8 +314,8 @@ with `ISDSC_DEVICE_BUSY_ON_SESSION` and Windows logs Kernel-PnP event 225
 in the System log, naming the program and its process id. The service then
 stays running, still taking controls, reports "stop refused: <program>
 (process N) has the drive open" in the status file (with the time in
-milliseconds, so `nasdisk stop` matches it to its own request) and the
-event log, and `nasdisk stop` prints it and fails. Only once the logout
+milliseconds, so `cachedisk stop` matches it to its own request) and the
+event log, and `cachedisk stop` prints it and fails. Only once the logout
 succeeded does the service report stop pending, stop the target and close
 the cache. While the service waits for the NAS volume a stop ends it at
 once (nothing is served yet), and a detach is refused (the log can only be
@@ -323,7 +323,7 @@ written back to the NAS).
 
 ### Preshutdown
 
-At shutdown the drive must be dismounted while nasdisk still serves it:
+At shutdown the drive must be dismounted while \$disk still serves it:
 after the service has stopped, Windows' final flush of the volume would
 fail and leave it dirty. On `SERVICE_CONTROL_PRESHUTDOWN` the service reports stop
 pending from the handler itself, then, with stop-pending checkpoints every
@@ -356,7 +356,7 @@ service then keeps running with the drive logged out, waits until the log
 is empty (writeback goes on; a NAS that is down only delays it), and closes
 the cache, which releases the volume (a new generation, not tied to this
 cache). The status file then says `detached` with the time, which is how
-`nasdisk detach` knows it finished rather than stopped early. A stop during
+`cachedisk detach` knows it finished rather than stopped early. A stop during
 a detach stops at once and leaves the rest of the log for the next start.
 
 A panic on any thread ends the service's process (after logging it and an
@@ -376,14 +376,14 @@ is not retried.
   number, log use, writeback rate over the last 10 s and in all, the read
   hit rate over the last minute, the bytes left while detaching, the last
   error, and the last refused stop. Numbers also appear raw (bytes, Unix
-  seconds) for scripts. `nasdisk status` prints it, says when it is stale
+  seconds) for scripts. `cachedisk status` prints it, says when it is stale
   (more than 5 s old: serve is not running), and on Windows adds the
   service's state.
 - The service logs to `log_path` (default `<name>.log` beside the
   configuration file) with the time of day on each line, starting a new
   file at 64 MiB and keeping one old one.
 - Warnings and errors also go to the Application event log, source
-  `nasdisk`, with `EventCreate.exe`'s message table (event ids 1-1000 show
+  `cachedisk`, with `EventCreate.exe`'s message table (event ids 1-1000 show
   the text as it is): 100 started, 101 stopped, 102 detached, 200 warning,
   201 stop refused, 202 NAS down with the log filling, 203 log nearly full,
   300 error, 301 start refused, 302 link fenced, 303 cache device errors.
@@ -581,7 +581,7 @@ scripts in `scripts/` (settings in `scripts/trial.local.psd1`):
 - `trial-service.ps1`: installs the service and lets it log in to the NAS
   and the drive; kills it during a copy (Windows restarts it within
   seconds, it takes over the drive's session and the copy completes);
-  tries Windows' own stop (refused) and `nasdisk stop` with a file open
+  tries Windows' own stop (refused) and `cachedisk stop` with a file open
   (refused, naming the program), then stops it after the file is closed;
   starts it again (warm) and reads the files back; shows a test alert;
   detaches, empties the cache and reads everything back from the NAS. With

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Measures the nasdisk loopback iSCSI path through the
+    Measures the cachedisk loopback iSCSI path through the
     Windows inbox iSCSI initiator, tries larger initiator settings, and
     checks whether cache flushes reach the NAS's disks.
 
@@ -9,7 +9,7 @@
     for Windows PowerShell 5.1.
 
     Loopback: for each -LoopConfig entry ("name=ram-target options") the
-    script starts `nasdisk ram-target` with those options, logs in, finds
+    script starts `cachedisk ram-target` with those options, logs in, finds
     the disk by serial number and size, runs the DiskSpd tests on the raw
     disk, logs out and stops the target. After the first entry's tests it
     also runs the flush probe, as a baseline for the NAS. The target
@@ -21,7 +21,7 @@
     has no sessions), repeats the first loopback entry as "tuned", then
     restores the saved values and restarts the initiator again. Until they
     are restored, the saved values are kept in
-    %USERPROFILE%\.nasdisk\iscsi-initiator-original.json, and a later run
+    %USERPROFILE%\.cachedisk\iscsi-initiator-original.json, and a later run
     restores from that file.
 
     -NasBench runs the round 1 NAS tests and the TRIM check: EVERYTHING ON
@@ -46,12 +46,12 @@
 
 .EXAMPLE
     .\bench-loopback.ps1 -SkipLoopback -NasFlushProbe -NasPortal 192.0.2.10 `
-        -NasTarget iqn.2005-10.org.freenas.ctl:nasdisk-test -NasUser mypc -NasSizeBytes 100GB `
-        -NasZvol tank/nasdisk/test -SshTarget admin@192.0.2.10
+        -NasTarget iqn.2005-10.org.freenas.ctl:cachedisk-test -NasUser mypc -NasSizeBytes 100GB `
+        -NasZvol tank/cachedisk/test -SshTarget admin@192.0.2.10
 #>
 [CmdletBinding()]
 param(
-    [string]$Nasdisk = "$PSScriptRoot\..\target\release\nasdisk.exe",
+    [string]$Cachedisk = "$PSScriptRoot\..\target\release\cachedisk.exe",
     [string]$DiskSpd = "$PSScriptRoot\..\tools\diskspd\amd64\diskspd.exe",
     [string]$OutDir = "$PSScriptRoot\..\target\trials\$(Get-Date -Format 'yyyyMMdd-HHmmss')",
     [int]$Seconds = 10,
@@ -61,7 +61,7 @@ param(
     # --iqn and --size itself.
     [string[]]$LoopConfig = @('default=--prefault'),
     [switch]$SkipLoopback,
-    [string]$LoopTarget = 'iqn.2026-12.local.nasdisk:ramdisk',
+    [string]$LoopTarget = 'iqn.2026-12.local.cachedisk:ramdisk',
     [string]$LoopSerial = 'NASDISKRAM0001',
     [long]$LoopSizeBytes = 8GB,
 
@@ -80,7 +80,7 @@ param(
     [int]$NasPort = 3260,
     [string]$NasTarget,
     [string]$NasUser,
-    [string]$ChapFile = "$env:USERPROFILE\.nasdisk\nas-chap.txt",
+    [string]$ChapFile = "$env:USERPROFILE\.cachedisk\nas-chap.txt",
     [long]$NasSizeBytes,
     [string]$NasSerial,
     [long]$NasTestBytes = 4GB,
@@ -101,7 +101,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Run this script elevated (as administrator).'
 }
 if (-not (Test-Path -LiteralPath $DiskSpd)) { throw "DiskSpd not found at $DiskSpd" }
-if (-not (Test-Path -LiteralPath $Nasdisk)) { throw "nasdisk.exe not found at $Nasdisk" }
+if (-not (Test-Path -LiteralPath $Cachedisk)) { throw "cachedisk.exe not found at $Cachedisk" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $summaryPath = Join-Path $OutDir 'summary.txt'
 $results = New-Object System.Collections.Generic.List[object]
@@ -162,18 +162,18 @@ function Invoke-Native([string]$Exe, [string[]]$ArgList) {
 # selection blocks console output, and with it the script).
 function Disable-QuickEdit {
     try {
-        Add-Type -Namespace NasdiskBench -Name ConsoleMode -MemberDefinition @'
+        Add-Type -Namespace CachediskBench -Name ConsoleMode -MemberDefinition @'
 [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr h, out uint mode);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr h, uint mode);
 '@
-        $h = [NasdiskBench.ConsoleMode]::GetStdHandle(-10)
+        $h = [CachediskBench.ConsoleMode]::GetStdHandle(-10)
         [uint32]$mode = 0
-        if ([NasdiskBench.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
+        if ([CachediskBench.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
             # Clear ENABLE_QUICK_EDIT_MODE (0x40); ENABLE_EXTENDED_FLAGS (0x80)
             # makes the change stick.
             $new = [uint32](($mode -band 0xFFBF) -bor 0x80)
-            if ([NasdiskBench.ConsoleMode]::SetConsoleMode($h, $new)) { Write-Log 'QuickEdit is off for this window' }
+            if ([CachediskBench.ConsoleMode]::SetConsoleMode($h, $new)) { Write-Log 'QuickEdit is off for this window' }
         }
     } catch {
         Write-Log "Could not turn QuickEdit off: $($_.Exception.Message)"
@@ -280,8 +280,8 @@ function Start-RamTarget([string]$Name, [string]$Options) {
     $log = Join-Path $OutDir "ram-target-$Name.log"
     $argList = @('ram-target', '--listen', '127.0.0.1:3260', '--iqn', $LoopTarget, '--size', "$LoopSizeBytes") +
         @($Options -split '\s+' | Where-Object { $_ })
-    Write-Log ('{0}: nasdisk {1}' -f $Name, ($argList -join ' '))
-    $p = Start-Process -FilePath $Nasdisk -ArgumentList $argList -NoNewWindow -PassThru `
+    Write-Log ('{0}: cachedisk {1}' -f $Name, ($argList -join ' '))
+    $p = Start-Process -FilePath $Cachedisk -ArgumentList $argList -NoNewWindow -PassThru `
         -RedirectStandardError $log -RedirectStandardOutput "$log.out"
     $null = $p.Handle # keeps ExitCode readable after the process ends
     $deadline = (Get-Date).AddSeconds(120)
@@ -466,14 +466,14 @@ function Format-ZilDelta($Before, $After) {
     return ('ZIL {0} [{1}]' -f ($parts -join ', '), $src)
 }
 
-# Times 4 KiB writes in each mode with `nasdisk probe-flush`.
+# Times 4 KiB writes in each mode with `cachedisk probe-flush`.
 function Invoke-Probe([string]$Prefix, [int]$DiskNumber, [long]$SizeBytes, [switch]$Zil) {
     $first = $true
     foreach ($mode in 'write', 'flush', 'write-through', 'scsi-sync') {
         $z0 = $null
         $z1 = $null
         if ($Zil) { $z0 = Get-ZilStats }
-        $r = Invoke-Native $Nasdisk @('probe-flush', '--disk', "$DiskNumber", '--expect-size', "$SizeBytes",
+        $r = Invoke-Native $Cachedisk @('probe-flush', '--disk', "$DiskNumber", '--expect-size', "$SizeBytes",
             '--mode', $mode, '--count', "$ProbeCount")
         if ($Zil) { $z1 = Get-ZilStats }
         foreach ($line in $r.Output) {
@@ -505,7 +505,7 @@ function Test-Trim([int]$DiskNumber) {
     Initialize-Disk -Number $DiskNumber -PartitionStyle GPT
     $part = New-Partition -DiskNumber $DiskNumber -UseMaximumSize -AssignDriveLetter:$false
     # A quick NTFS format sends TRIM for the whole volume.
-    $part | Format-Volume -FileSystem NTFS -AllocationUnitSize 16384 -NewFileSystemLabel 'nasdisk-trim-test' `
+    $part | Format-Volume -FileSystem NTFS -AllocationUnitSize 16384 -NewFileSystemLabel 'cachedisk-trim-test' `
         -Confirm:$false | Out-Null
     $after = $before
     for ($i = 0; $i -lt 12; $i++) {
@@ -673,7 +673,7 @@ function Restart-Initiator {
 
 function Invoke-TuneExperiment {
     $key = Get-InitiatorKey
-    $backupDir = Join-Path $env:USERPROFILE '.nasdisk'
+    $backupDir = Join-Path $env:USERPROFILE '.cachedisk'
     $backup = Join-Path $backupDir 'iscsi-initiator-original.json'
     $current = Get-InitiatorValues $key
     Add-Note ('initiator settings at start: ' + (Format-Values $current))
@@ -733,9 +733,9 @@ function Invoke-TuneExperiment {
 # ------------------------------------------------------------------ main --
 
 try {
-    Write-Log "nasdisk loopback benchmark, results in $OutDir"
+    Write-Log "cachedisk loopback benchmark, results in $OutDir"
     Disable-QuickEdit
-    Write-Log ('nasdisk: ' + ((Invoke-Native $Nasdisk @('--version')).Output -join ' '))
+    Write-Log ('cachedisk: ' + ((Invoke-Native $Cachedisk @('--version')).Output -join ' '))
     Write-Log ('DiskSpd: ' + (Get-Item -LiteralPath $DiskSpd).VersionInfo.FileVersion)
     Write-Log ('PowerShell {0}, Windows {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.Version)
     foreach ($p in $RemovePortal) { Remove-Portal $p }

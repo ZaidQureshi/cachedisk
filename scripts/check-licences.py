@@ -15,7 +15,7 @@ import re
 import subprocess
 import sys
 
-# OSI-approved licences that permit what nasdisk does (MIT OR Apache-2.0
+# OSI-approved licences that permit what cachedisk does (MIT OR Apache-2.0
 # code, binaries handed out without their source).
 ALLOWED = {
     "0BSD",

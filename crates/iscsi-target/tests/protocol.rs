@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const IQN: &str = "iqn.2026-12.test.nasdisk:protocol";
+const IQN: &str = "iqn.2026-12.test.cachedisk:protocol";
 const BS: usize = 512;
 
 struct MemDisk(Mutex<Vec<u8>>);
@@ -272,7 +272,7 @@ fn start_target_on_with(dev: Arc<dyn BlockDevice>, setup: impl FnOnce(&mut Targe
     addr
 }
 
-const CHAP_USER: &str = "iqn.2026-12.test.nasdisk:initiator";
+const CHAP_USER: &str = "iqn.2026-12.test.cachedisk:initiator";
 const CHAP_SECRET: &[u8] = b"0123456789abcdef";
 
 fn start_chap_target() -> SocketAddr {
@@ -348,7 +348,7 @@ impl Initiator {
     fn chap_login(addr: SocketAddr, user: &str, secret: &[u8], extra_step3: &[(&str, &str)]) -> (Initiator, (u8, u8)) {
         let mut ini = Initiator::connect(addr);
         let base = [
-            ("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"),
+            ("InitiatorName", "iqn.2026-12.test.cachedisk:initiator"),
             ("SessionType", "Normal"),
             ("TargetName", IQN),
             ("AuthMethod", "CHAP,None"),
@@ -409,7 +409,7 @@ impl Initiator {
         let mut ini = Initiator { s, cmd_sn, exp_stat_sn: 0, next_itt: 1 };
         let mut text = Vec::new();
         let base = [
-            ("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"),
+            ("InitiatorName", "iqn.2026-12.test.cachedisk:initiator"),
             ("SessionType", "Normal"),
             ("TargetName", IQN),
             ("HeaderDigest", "None"),
@@ -1324,7 +1324,7 @@ fn chap_cannot_be_skipped_or_made_mutual() {
     let mut ini = Initiator::connect(addr);
     let (r, _) = ini.login_step(
         0x80 | (1 << 2) | 3,
-        &[("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"), ("SessionType", "Normal"), ("TargetName", IQN)],
+        &[("InitiatorName", "iqn.2026-12.test.cachedisk:initiator"), ("SessionType", "Normal"), ("TargetName", IQN)],
     );
     assert_eq!((r.bhs[36], r.bhs[37]), (0x02, 0x01));
     // Offering only None.
@@ -1332,7 +1332,7 @@ fn chap_cannot_be_skipped_or_made_mutual() {
     let (r, _) = ini.login_step(
         0x80 | 1,
         &[
-            ("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"),
+            ("InitiatorName", "iqn.2026-12.test.cachedisk:initiator"),
             ("SessionType", "Normal"),
             ("TargetName", IQN),
             ("AuthMethod", "None"),
@@ -1351,7 +1351,7 @@ fn discovery_needs_no_chap() {
     let mut ini = Initiator::connect(addr);
     let (r, _) = ini.login_step(
         0x80 | (1 << 2) | 3,
-        &[("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"), ("SessionType", "Discovery")],
+        &[("InitiatorName", "iqn.2026-12.test.cachedisk:initiator"), ("SessionType", "Discovery")],
     );
     assert_eq!(r.bhs[36], 0);
     assert_eq!(r.bhs[1] & 0x83, 0x83);
@@ -1364,7 +1364,7 @@ fn no_chap_configured_still_allows_auth_none() {
     let (r, kv) = ini.login_step(
         0x80 | 1,
         &[
-            ("InitiatorName", "iqn.2026-12.test.nasdisk:initiator"),
+            ("InitiatorName", "iqn.2026-12.test.cachedisk:initiator"),
             ("SessionType", "Normal"),
             ("TargetName", IQN),
             ("AuthMethod", "CHAP,None"),

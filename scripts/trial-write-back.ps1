@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    Trial: nasdisk with write-back (a write log on the cache file)
+    Trial: cachedisk with write-back (a write log on the cache file)
     on this PC, end to end, with the TrueNAS test LUN as the NAS volume,
-    including a crash of nasdisk in the middle of a copy.
+    including a crash of cachedisk in the middle of a copy.
 
 .DESCRIPTION
     Must run elevated. Written for Windows PowerShell 5.1.
@@ -12,9 +12,9 @@
        left by an earlier run.
     2. Writes the configuration to -ConfigDir (io = overlapped, a write
        log of -LogSize), makes the loopback CHAP secret, FORMATS THE TEST
-       LUN FOR NASDISK (everything on it is lost) and creates the cache
+       LUN FOR CACHEDISK (everything on it is lost) and creates the cache
        file with its write log (replacing the read cache trial's cache).
-    3. Starts `nasdisk serve`, logs the Windows iSCSI initiator in over
+    3. Starts `cachedisk serve`, logs the Windows iSCSI initiator in over
        127.0.0.1 with CHAP, and creates a GPT disk with one NTFS volume
        (16 KiB clusters).
     4. Copies a test folder onto the volume (by default the largest Steam
@@ -23,7 +23,7 @@
        in again and checks the SHA-256 of every file while writeback runs
        (reads come from the log and the NAS), then waits until writeback
        has caught up.
-    5. Starts a second copy and, -KillAfter seconds into it, kills nasdisk
+    5. Starts a second copy and, -KillAfter seconds into it, kills cachedisk
        (as a crash would: no stop, no close), starts it again at once and
        waits for the initiator to reconnect. The copy carries on (Windows
        holds its requests and sends them again) or retries. Then robocopy
@@ -47,17 +47,17 @@
     and iSCSI events in Windows' event logs during the trial) in -OutDir.
 
     Task Manager must be closed: it holds every disk open, and Windows then
-    refuses to log out of the nasdisk drive. The script waits for it.
+    refuses to log out of the cachedisk drive. The script waits for it.
 
 .EXAMPLE
     .\trial-write-back.ps1
 #>
 [CmdletBinding()]
 param(
-    [string]$Nasdisk = "$PSScriptRoot\..\target\release\nasdisk.exe",
+    [string]$Cachedisk = "$PSScriptRoot\..\target\release\cachedisk.exe",
     [string]$DiskSpd = "$PSScriptRoot\..\tools\diskspd\amd64\diskspd.exe",
     [string]$OutDir = "$PSScriptRoot\..\target\trials\write-back-$(Get-Date -Format 'yyyyMMdd-HHmmss')",
-    [string]$ConfigDir = "$env:ProgramData\nasdisk",
+    [string]$ConfigDir = "$env:ProgramData\cachedisk",
     [string]$Name = 'trial',
     [string]$CacheSize = '48G',
     [string]$LogSize = '4G',
@@ -68,7 +68,7 @@ param(
     [int]$NasPort = 3260,
     [string]$NasTarget = (& "$PSScriptRoot\trial-defaults.ps1" NasTarget),
     [string]$NasUser = (& "$PSScriptRoot\trial-defaults.ps1" NasUser),
-    [string]$NasChapFile = "$env:USERPROFILE\.nasdisk\nas-chap.txt",
+    [string]$NasChapFile = "$env:USERPROFILE\.cachedisk\nas-chap.txt",
     [string]$NasSerial = (& "$PSScriptRoot\trial-defaults.ps1" NasSerial),
     [long]$NasSizeBytes = 100GB,
 
@@ -81,7 +81,7 @@ param(
     [string]$Zvol = (& "$PSScriptRoot\trial-defaults.ps1" Zvol),
     [string]$NasSsh = (& "$PSScriptRoot\trial-defaults.ps1" NasSsh),
 
-    # Seconds into the second copy at which nasdisk is killed.
+    # Seconds into the second copy at which cachedisk is killed.
     [int]$KillAfter = 5,
     [int]$Seconds = 10
 )
@@ -93,7 +93,7 @@ $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this script elevated (as administrator).'
 }
-foreach ($f in $Nasdisk, $DiskSpd) {
+foreach ($f in $Cachedisk, $DiskSpd) {
     if (-not (Test-Path -LiteralPath $f)) { throw "Not found: $f" }
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -104,8 +104,8 @@ $failures = New-Object System.Collections.Generic.List[string]
 $ConfPath = Join-Path $ConfigDir "$Name.conf"
 $CachePath = Join-Path $ConfigDir "$Name-cache.bin"
 $LoopChapFile = Join-Path $ConfigDir "$Name-chap.txt"
-$LoopIqn = "iqn.2026-12.local.nasdisk:$Name"
-$LoopUser = 'nasdisk'
+$LoopIqn = "iqn.2026-12.local.cachedisk:$Name"
+$LoopUser = 'cachedisk'
 $LoopPortal = '127.0.0.1'
 $LoopPort = 3260
 $VirtualBytes = $NasSizeBytes - 1MB
@@ -126,11 +126,11 @@ $trialStart = Get-Date
 # ----------------------------------------------------------------- main --
 
 try {
-    Write-Log "nasdisk write-back trial, results in $OutDir"
+    Write-Log "cachedisk write-back trial, results in $OutDir"
     Disable-QuickEdit
-    Write-Log ('nasdisk: ' + ((Invoke-Native $Nasdisk @('--version')).Output -join ' '))
-    $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Nasdisk))
-    try { Add-Note ('nasdisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
+    Write-Log ('cachedisk: ' + ((Invoke-Native $Cachedisk @('--version')).Output -join ' '))
+    $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Cachedisk))
+    try { Add-Note ('cachedisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
     Write-Log ('PowerShell {0}, Windows {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.Version)
     Write-Environment
     Wait-TaskManagerClosed
@@ -138,7 +138,7 @@ try {
     # 1. The NAS LUN, and no leftover session to the loopback target.
     $nasLun = Connect-Nas
     Clear-StaleLoopSession
-    $null = Invoke-Nasdisk @('list-disks')
+    $null = Invoke-Cachedisk @('list-disks')
 
     # 2. Configuration, secret, format, cache with a write log.
     $cacheBytes = ConvertFrom-Size $CacheSize
@@ -148,15 +148,15 @@ try {
         throw "Not enough free space for a $CacheSize cache: $(Format-GiB $free) free, and $(Format-GiB $MinFreeAfterCache) must stay free"
     }
     Write-Config
-    $null = Invoke-Nasdisk @('chap-create', '-c', $ConfPath)
-    Add-Note "Formatting the NAS test LUN (disk $($nasLun.Number), serial $NasSerial) for nasdisk"
+    $null = Invoke-Cachedisk @('chap-create', '-c', $ConfPath)
+    Add-Note "Formatting the NAS test LUN (disk $($nasLun.Number), serial $NasSerial) for cachedisk"
     $zBefore = Get-ZvolBytes
-    $fmt = Invoke-Nasdisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
+    $fmt = Invoke-Cachedisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
     foreach ($l in @($fmt.Output | Where-Object { $_ -match 'trim' })) { Add-Note "image-format: $l" }
     $zAfter = Wait-ZvolSettled
     Add-Note ('zvol {0} after image-format: {1} referenced (was {2})' -f $Zvol, (Format-Zvol $zAfter), (Format-Zvol $zBefore))
-    $null = Invoke-Nasdisk @('cache-create', '-c', $ConfPath, '--replace')
-    $ci = Invoke-Nasdisk @('cache-info', '-c', $ConfPath)
+    $null = Invoke-Cachedisk @('cache-create', '-c', $ConfPath, '--replace')
+    $ci = Invoke-Cachedisk @('cache-info', '-c', $ConfPath)
     if (-not ($ci.Output -match 'writes:\s+write-back')) { throw 'The new cache is not in write-back mode' }
 
     # 3. Serve, log in, make the volume.
@@ -209,7 +209,7 @@ try {
     # Without MPIO the initiator holds requests for 60 s (MaxRequestHoldTime)
     # and then fails them: Windows loses the writes it had queued.
     if ($restarted -gt 20) { $failures.Add(('the restart after the kill took {0:N1} s; it must stay well under 60 s' -f $restarted)) }
-    $code = Wait-Copy $copy2 'copy 2 (nasdisk killed and restarted during it)'
+    $code = Wait-Copy $copy2 'copy 2 (cachedisk killed and restarted during it)'
     $sw.Stop()
     Add-Result "copy 2 (killed and restarted at $KillAfter s)" ([math]::Round($src.Bytes / 1MB / $sw.Elapsed.TotalSeconds, 0)) `
         $null $null $null "robocopy exit code $code"
@@ -252,12 +252,12 @@ try {
     Wait-WrittenBack 'logout'
     Start-Sleep -Seconds 3
     Stop-Serve
-    $null = Invoke-Nasdisk @('cache-info', '-c', $ConfPath)
+    $null = Invoke-Cachedisk @('cache-info', '-c', $ConfPath)
     if (Test-ImageDirty) {
         throw 'After a clean stop with the log written back, the volume is still marked dirty (tied to the cache)'
     }
     Add-Note 'After the clean stop the volume is released (dirty flag clear); replacing the cache with an empty one'
-    $null = Invoke-Nasdisk @('cache-create', '-c', $ConfPath, '--replace')
+    $null = Invoke-Cachedisk @('cache-create', '-c', $ConfPath, '--replace')
     $disk = Start-Disk 'empty-cache'
     $D = Mount-TrialVolume $disk
     $dest = "${D}:\data\$leaf"
@@ -299,8 +299,8 @@ try {
     Stop-Disk
     # A session whose serve died stays, reconnecting, until logged out.
     try { Clear-StaleLoopSession } catch { $failures.Add("logout: $($_.Exception.Message)"); Write-Log $_.Exception.Message }
-    try { $null = Invoke-Nasdisk @('cache-info', '-c', $ConfPath) -AllowFailure } catch { }
-    try { $null = Invoke-Nasdisk @('image-info', '-c', $ConfPath) -AllowFailure } catch { }
+    try { $null = Invoke-Cachedisk @('cache-info', '-c', $ConfPath) -AllowFailure } catch { }
+    try { $null = Invoke-Cachedisk @('image-info', '-c', $ConfPath) -AllowFailure } catch { }
     try { Write-SystemEvents $trialStart } catch { Write-Log "System log: $($_.Exception.Message)" }
     $text = ($results | Select-Object Test, 'MiB/s', IOPS, AvgMs, P99Ms, Note | Format-Table -AutoSize | Out-String -Width 220)
     $text += "`r`nNotes:`r`n" + ($notes -join "`r`n") + "`r`n"

@@ -1,7 +1,7 @@
 //! The window: the Drives screen, Add a drive (five steps), Manage, and
 //! Uninstall (which Installed apps opens).
 //!
-//! Everything slow (running nasdisk, waiting for the system's permission
+//! Everything slow (running cachedisk, waiting for the system's permission
 //! prompt) happens on threads of its own; the window keeps drawing, and
 //! picks the answers up as they come.
 
@@ -160,7 +160,7 @@ pub enum Screen {
     Add,
     /// Manage the drive of this name.
     Manage(String),
-    /// Take nasdisk off this computer (Installed apps opens the app here).
+    /// Take cachedisk off this computer (Installed apps opens the app here).
     Uninstall,
 }
 
@@ -259,7 +259,7 @@ struct Growing {
     shown: bool,
 }
 
-/// Installing or uninstalling nasdisk: under way, failed, or done.
+/// Installing or uninstalling cachedisk: under way, failed, or done.
 #[derive(Default)]
 struct AppChange {
     running: bool,
@@ -300,7 +300,7 @@ pub struct App {
     removal: Option<Removal>,
     resizing: Option<Resizing>,
     growing: Option<Growing>,
-    /// Where nasdisk is installed, once asked.
+    /// Where cachedisk is installed, once asked.
     install: Option<Install>,
     install_asked: bool,
     /// Not now: no Install card until the app opens again.
@@ -316,7 +316,7 @@ pub struct App {
     tray: Option<TrayState>,
     /// A change to them is on its way.
     tray_pending: bool,
-    /// nasdisk's icon beside its name, drawn for the screen's pixels: how
+    /// cachedisk's icon beside its name, drawn for the screen's pixels: how
     /// many it is wide, and the picture.
     mark: Option<(u32, egui::TextureHandle)>,
 }
@@ -537,7 +537,7 @@ impl App {
     /// the drives that are running every second.
     fn schedule(&mut self, now: f64) {
         if self.uninstalling.done.is_some() {
-            // nasdisk is gone: nothing to ask.
+            // cachedisk is gone: nothing to ask.
             return;
         }
         if !self.install_asked {
@@ -628,10 +628,10 @@ impl App {
                 self.mark(ui);
             }
             let title = match &self.screen {
-                Screen::Drives => "nasdisk".to_string(),
+                Screen::Drives => "cachedisk".to_string(),
                 Screen::Add => "Add a drive".to_string(),
                 Screen::Manage(name) => format!("Manage {name}"),
-                Screen::Uninstall => "Uninstall nasdisk".to_string(),
+                Screen::Uninstall => "Uninstall cachedisk".to_string(),
             };
             ui.label(RichText::new(title).family(theme::semibold()).size(18.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -642,7 +642,7 @@ impl App {
         });
     }
 
-    /// nasdisk's icon, beside its name: drawn at the screen's own pixels,
+    /// cachedisk's icon, beside its name: drawn at the screen's own pixels,
     /// so that it is as sharp as the one by the clock.
     fn mark(&mut self, ui: &mut Ui) {
         const SIDE: f32 = 24.0;
@@ -651,7 +651,7 @@ impl App {
         if self.mark.as_ref().is_none_or(|(at, _)| *at != pixels) {
             let i = icon::app(pixels);
             let image = egui::ColorImage::from_rgba_unmultiplied([i.size as usize; 2], &i.rgba);
-            self.mark = Some((pixels, ui.ctx().load_texture("nasdisk-icon", image, egui::TextureOptions::LINEAR)));
+            self.mark = Some((pixels, ui.ctx().load_texture("cachedisk-icon", image, egui::TextureOptions::LINEAR)));
         }
         if let Some((_, picture)) = &self.mark {
             ui.add(egui::Image::new((picture.id(), egui::Vec2::splat(pixels as f32 / per_point))));
@@ -693,7 +693,7 @@ impl App {
             let mut back = false;
             note_frame(ui, theme::accent(theme), |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Once the drives are removed, nasdisk can be uninstalled.");
+                    ui.label("Once the drives are removed, cachedisk can be uninstalled.");
                     back = ui.button("Back to Uninstall").clicked();
                 });
             });
@@ -770,7 +770,7 @@ impl App {
             ui.add_space(2.0);
             ui.add_enabled(
                 !pending,
-                Checkbox::new(&mut shown, "Show nasdisk by the clock and start it when I sign in"),
+                Checkbox::new(&mut shown, "Show cachedisk by the clock and start it when I sign in"),
             );
             ui.add_enabled(!pending && shown, Checkbox::new(&mut notify, "Notify me about problems with the drives"));
             ui.label(
@@ -960,7 +960,7 @@ impl App {
                         .on_disabled_hover_text(if !self.windows {
                             "Comes to Linux and macOS later"
                         } else if cache.is_none() {
-                            "nasdisk cannot read where this drive's cache is"
+                            "cachedisk cannot read where this drive's cache is"
                         } else {
                             "Wait for the change under way"
                         })
@@ -1022,7 +1022,7 @@ impl App {
         card(ui, theme, |ui| {
             ui.label(RichText::new(format!("Remove {}?", d.name)).family(theme::semibold()).size(16.0));
             ui.label(
-                "nasdisk first writes everything the cache holds back to the NAS, then takes the drive off this \
+                "cachedisk first writes everything the cache holds back to the NAS, then takes the drive off this \
                  computer. The volume on the NAS keeps everything it holds: it can be set up again, here or on \
                  another computer.",
             );
@@ -1074,9 +1074,10 @@ impl App {
         let mut cancel = false;
         card(ui, theme, |ui| {
             ui.label(RichText::new(format!("Resize the cache of {}", d.name)).family(theme::semibold()).size(16.0));
-            let mut text = "nasdisk first writes everything the cache holds back to the NAS, then makes a new, empty \
+            let mut text =
+                "cachedisk first writes everything the cache holds back to the NAS, then makes a new, empty \
                             cache, which fills again as the drive is used."
-                .to_string();
+                    .to_string();
             if d.service_state == "running" {
                 text += " The drive is unmounted for a moment and mounted again: programs must close their files \
                          on it first.";
@@ -1260,7 +1261,7 @@ impl App {
 
     // ----------------------------------------------------------- install --
 
-    /// Install, for a copy that runs from where it was unzipped: nasdisk and
+    /// Install, for a copy that runs from where it was unzipped: cachedisk and
     /// the app go to Program Files, with a Start menu entry.
     fn install_card(&mut self, ui: &mut Ui, theme: Theme) {
         let Some(i) = self.install.clone() else { return };
@@ -1268,46 +1269,46 @@ impl App {
             return;
         }
         let c = &self.installing;
-        let same_installed = i.same_nasdisk && i.same_app;
+        let same_installed = i.same_cachedisk && i.same_app;
         let (mut install, mut open, mut hide) = (false, false, false);
         card(ui, theme, |ui| {
             if let Some(done) = &c.done {
-                ui.label(RichText::new("nasdisk is installed").family(theme::semibold()).size(16.0));
+                ui.label(RichText::new("cachedisk is installed").family(theme::semibold()).size(16.0));
                 ui.label(format!(
-                    "{}. From now on, open nasdisk from the Start menu; this copy in {} is no longer needed.",
+                    "{}. From now on, open cachedisk from the Start menu; this copy in {} is no longer needed.",
                     capitalized(done),
                     i.here
                 ));
             } else if same_installed && c.error.is_none() && !c.running {
-                ui.label(RichText::new("nasdisk is installed on this PC").family(theme::semibold()).size(16.0));
+                ui.label(RichText::new("cachedisk is installed on this PC").family(theme::semibold()).size(16.0));
                 ui.label(format!(
                     "This copy runs from {}. The installed one is the same, and opens from the Start menu.",
                     i.here
                 ));
             } else {
-                ui.label(RichText::new("Install nasdisk on this PC").family(theme::semibold()).size(16.0));
+                ui.label(RichText::new("Install cachedisk on this PC").family(theme::semibold()).size(16.0));
                 ui.label(format!(
-                    "This copy runs from {}. Install puts nasdisk and this app in {}, and adds nasdisk to the Start \
+                    "This copy runs from {}. Install puts cachedisk and this app in {}, and adds cachedisk to the Start \
                      menu and to Installed apps. Windows asks for an administrator's permission once.",
                     i.here, i.folder
                 ));
                 if let Some(old) = &i.installed_version {
                     let mut text = match &i.version {
-                        _ if i.same_nasdisk => {
-                            format!("nasdisk {old} is there already: Install puts this app beside it.")
+                        _ if i.same_cachedisk => {
+                            format!("cachedisk {old} is there already: Install puts this app beside it.")
                         }
                         Some(new) if new != old => {
-                            format!("nasdisk {old} is there now: Install replaces it with nasdisk {new}.")
+                            format!("cachedisk {old} is there now: Install replaces it with cachedisk {new}.")
                         }
                         // The same version built from other code (a test
                         // build), or one that does not say.
                         _ => format!(
-                            "nasdisk {old} is there now, built differently: Install replaces it with this copy's."
+                            "cachedisk {old} is there now, built differently: Install replaces it with this copy's."
                         ),
                     };
-                    if !i.same_nasdisk && self.drives.iter().any(|d| d.service_state != "stopped") {
+                    if !i.same_cachedisk && self.drives.iter().any(|d| d.service_state != "stopped") {
                         text += &format!(
-                            " Drives that are mounted keep running nasdisk {old} until they are unmounted or Windows \
+                            " Drives that are mounted keep running cachedisk {old} until they are unmounted or Windows \
                              restarts."
                         );
                     }
@@ -1315,7 +1316,7 @@ impl App {
                 }
                 ui.add_enabled(
                     !c.running,
-                    Checkbox::new(&mut self.install_tray, "Show nasdisk by the clock and start it when I sign in"),
+                    Checkbox::new(&mut self.install_tray, "Show cachedisk by the clock and start it when I sign in"),
                 );
                 steps(ui, theme, &self.progress, c.running, c.error.is_some());
                 if let Some(e) = &c.error {
@@ -1327,7 +1328,7 @@ impl App {
                 if c.done.is_some() || (same_installed && c.error.is_none() && !c.running) {
                     open = primary(ui, theme, "Open the installed app").clicked();
                 } else {
-                    let label = if c.error.is_some() { "Try again" } else { "Install nasdisk" };
+                    let label = if c.error.is_some() { "Try again" } else { "Install cachedisk" };
                     install = ui.add_enabled(!c.running, primary_button(theme, label)).clicked();
                 }
                 hide = ui.add_enabled(!c.running, Button::new("Not now")).clicked();
@@ -1353,7 +1354,7 @@ impl App {
         }
     }
 
-    /// Takes nasdisk off this computer, once its drives are removed.
+    /// Takes cachedisk off this computer, once its drives are removed.
     fn uninstall_screen(&mut self, ui: &mut Ui, theme: Theme) {
         self.uninstall_seen = true;
         let folder = self.install.as_ref().map_or_else(crate::backend::install_folder_text, |i| i.folder.clone());
@@ -1361,15 +1362,15 @@ impl App {
         let (mut go, mut cancel, mut close, mut to_drives) = (false, false, false, false);
         card(ui, theme, |ui| {
             if let Some(done) = &c.done {
-                ui.label(RichText::new("nasdisk is uninstalled").family(theme::semibold()).size(17.0));
+                ui.label(RichText::new("cachedisk is uninstalled").family(theme::semibold()).size(17.0));
                 ui.label(format!("{}. You can close this window.", capitalized(done)));
                 ui.add_space(6.0);
                 close = primary(ui, theme, "Close").clicked();
                 return;
             }
-            ui.label(RichText::new("Uninstall nasdisk").family(theme::semibold()).size(17.0));
+            ui.label(RichText::new("Uninstall cachedisk").family(theme::semibold()).size(17.0));
             ui.label(format!(
-                "This takes nasdisk and this app off this PC: the programs in {folder}, the entry in the Start menu \
+                "This takes cachedisk and this app off this PC: the programs in {folder}, the entry in the Start menu \
                  and the one under Installed apps. Windows asks for an administrator's permission."
             ));
             if !self.loaded {
@@ -1403,7 +1404,7 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 cancel = ui.add_enabled(!c.running, Button::new("Cancel")).clicked();
-                go = ui.add_enabled(!c.running, danger_button(theme, "Uninstall nasdisk")).clicked();
+                go = ui.add_enabled(!c.running, danger_button(theme, "Uninstall cachedisk")).clicked();
                 if c.running && self.progress.is_empty() {
                     ui.spinner();
                     ui.label("Waiting for permission\u{2026}");
@@ -1475,7 +1476,7 @@ impl App {
     }
 
     fn step_nas(&mut self, ui: &mut Ui, theme: Theme) {
-        Self::step_heading(ui, "Which NAS?", "nasdisk asks the NAS which volumes it offers over iSCSI.", theme);
+        Self::step_heading(ui, "Which NAS?", "cachedisk asks the NAS which volumes it offers over iSCSI.", theme);
         let w = &mut self.wizard;
         labelled_text(ui, theme, "NAS address (name or IP address)", &mut w.host, false);
         labelled_text(ui, theme, "Port", &mut w.port, false);
@@ -1517,7 +1518,7 @@ impl App {
         Self::step_heading(
             ui,
             "Which volume?",
-            "The volume becomes the drive. A volume that is already a nasdisk drive keeps what it holds.",
+            "The volume becomes the drive. A volume that is already a cachedisk drive keeps what it holds.",
             theme,
         );
         let w = &mut self.wizard;
@@ -1532,8 +1533,8 @@ impl App {
             let what = match (&v.in_use_by, &v.contents) {
                 (Some(d), _) => format!("used by the drive {d} on this computer"),
                 (None, Contents::Blank) => "blank".to_string(),
-                (None, Contents::Nasdisk(label)) if label.is_empty() => "already a nasdisk drive".to_string(),
-                (None, Contents::Nasdisk(label)) => format!("already a nasdisk drive (\"{label}\")"),
+                (None, Contents::Cachedisk(label)) if label.is_empty() => "already a cachedisk drive".to_string(),
+                (None, Contents::Cachedisk(label)) => format!("already a cachedisk drive (\"{label}\")"),
                 (None, Contents::Other(x)) => format!("holds other data ({x}), which would be erased"),
                 (None, Contents::Unknown(why)) => format!("cannot be used: {why}"),
             };
@@ -1556,7 +1557,7 @@ impl App {
                 if let Some(v) = chosen {
                     w.name = suggested_name(v);
                     w.label = match &v.contents {
-                        Contents::Nasdisk(l) => l.clone(),
+                        Contents::Cachedisk(l) => l.clone(),
                         _ => capitalized(&w.name),
                     };
                 }
@@ -1689,7 +1690,7 @@ impl App {
             labelled_text(ui, theme, "Mount at (a folder)", &mut w.mount_at, false);
         }
         let formats = w.volume.and_then(|i| match &w.volumes {
-            Some(Ok(v)) => v.get(i).map(|v| !matches!(v.contents, Contents::Nasdisk(_))),
+            Some(Ok(v)) => v.get(i).map(|v| !matches!(v.contents, Contents::Cachedisk(_))),
             _ => None,
         });
         let label_ok = formats != Some(true) || valid_label(w.label.trim());
@@ -1728,7 +1729,7 @@ impl App {
                 chap_user: w.chap_user.trim().to_string(),
                 chap_secret: w.chap_secret.clone(),
             },
-            format: !matches!(volume.contents, Contents::Nasdisk(_)),
+            format: !matches!(volume.contents, Contents::Cachedisk(_)),
             volume,
             cache_root: disk.root,
             cache_size,
@@ -1776,7 +1777,7 @@ impl App {
                 ),
             );
         } else {
-            ui.label("The volume is already a nasdisk drive: what it holds stays.");
+            ui.label("The volume is already a cachedisk drive: what it holds stays.");
         }
         let w = &mut self.wizard;
         steps(ui, theme, &self.progress, w.setting_up, w.error.is_some());
@@ -1836,7 +1837,7 @@ fn default_cache_gib(d: &LocalDisk, whole: Option<u64>) -> u64 {
 
 /// The cache that holds all of a volume of `size` bytes, in GiB: room for
 /// all of it, the two maps of that room (a 8192nd each, see
-/// nasdisk_engine::format; counted twice to be safe), a few MiB of headers,
+/// cachedisk_engine::format; counted twice to be safe), a few MiB of headers,
 /// and the write log `log_for` gives a cache of a size (in bytes).
 fn whole_volume_cache_gib(size: u64, log_for: impl Fn(u64) -> u64) -> u64 {
     let mut gib = 0;
@@ -1851,11 +1852,11 @@ fn whole_volume_cache_gib(size: u64, log_for: impl Fn(u64) -> u64) -> u64 {
 }
 
 /// The name a drive on a volume gets at first: the volume's name in lower
-/// case, without the "nasdisk-" its NAS target may start with (as
+/// case, without the "cachedisk-" its NAS target may start with (as
 /// scripts/setup-drive.ps1 names them).
 fn suggested_name(v: &NasVolume) -> String {
     let name = v.short_name().to_ascii_lowercase();
-    match name.strip_prefix("nasdisk-") {
+    match name.strip_prefix("cachedisk-") {
         Some(rest) if !rest.is_empty() => rest.to_string(),
         _ => name,
     }
@@ -1866,11 +1867,11 @@ pub fn write_log_size(cache: u64) -> u64 {
     (cache / 16 / GIB).clamp(1, 64) * GIB
 }
 
-/// The smallest write log nasdisk setup takes.
+/// The smallest write log cachedisk setup takes.
 const MIN_LOG: u64 = 64 << 20;
 
 /// The biggest write log a cache of `cache` bytes takes: half of it, in
-/// whole MiB (as nasdisk setup checks).
+/// whole MiB (as cachedisk setup checks).
 fn max_log(cache: u64) -> u64 {
     (cache / 2) >> 20 << 20
 }
@@ -1942,7 +1943,7 @@ struct CacheNow {
     log: u64,
 }
 
-/// A drive's cache, from its settings (what nasdisk reads when it starts),
+/// A drive's cache, from its settings (what cachedisk reads when it starts),
 /// else from its status file.
 fn cache_now(d: &DriveInfo) -> Option<CacheNow> {
     let (set, st) = (d.settings.as_ref(), d.status.as_ref());
@@ -1997,7 +1998,7 @@ fn local_disk_label(d: &LocalDisk) -> String {
     text
 }
 
-/// A drive name nasdisk setup takes: letters, digits and dashes, not at
+/// A drive name cachedisk setup takes: letters, digits and dashes, not at
 /// either end.
 pub fn valid_name(s: &str) -> bool {
     !s.is_empty()
@@ -2227,10 +2228,10 @@ fn list_names(names: &[&str]) -> String {
     }
 }
 
-/// The first letter in capitals, but for nasdisk's own name (and its
+/// The first letter in capitals, but for cachedisk's own name (and its
 /// services' names), which stays as it is written.
 fn capitalized(s: &str) -> String {
-    if s.starts_with("nasdisk") {
+    if s.starts_with("cachedisk") {
         return s.to_string();
     }
     let mut c = s.chars();
@@ -2257,7 +2258,7 @@ mod tests {
 
     #[test]
     fn a_volume_is_used_by_the_drive_with_its_serial_or_target() {
-        let games = "iqn.2005-10.org.freenas.ctl:nasdisk-games";
+        let games = "iqn.2005-10.org.freenas.ctl:cachedisk-games";
         let drives = [drive("games", games, Some("093D9290AD13C59")), drive("other", "iqn.x:other", None)];
         assert_eq!(used_by(&drives, &volume(games, 1 << 40, "093d9290ad13c59")), Some("games".into()));
         // The NAS showed no serial (it asks for a sign-in): the name tells.
@@ -2271,10 +2272,10 @@ mod tests {
 
     #[test]
     fn a_drive_is_named_after_its_volume() {
-        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:nasdisk-apptest", 0, "")), "apptest");
+        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:cachedisk-apptest", 0, "")), "apptest");
         assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:Games", 0, "")), "games");
-        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:nasdisk-", 0, "")), "nasdisk-");
-        assert_eq!(capitalized(&suggested_name(&volume("iqn.x:nasdisk-apptest", 0, ""))), "Apptest");
+        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:cachedisk-", 0, "")), "cachedisk-");
+        assert_eq!(capitalized(&suggested_name(&volume("iqn.x:cachedisk-apptest", 0, ""))), "Apptest");
     }
 
     #[test]

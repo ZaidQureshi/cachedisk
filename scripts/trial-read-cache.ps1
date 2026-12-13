@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Trial: the nasdisk SSD read cache on this PC, end to end, with
+    Trial: the cachedisk SSD read cache on this PC, end to end, with
     the TrueNAS test LUN as the NAS volume.
 
 .DESCRIPTION
@@ -9,23 +9,23 @@
     1. Logs in to the TrueNAS test LUN if needed and checks it by serial
        number, size and bus.
     2. Writes the configuration to -ConfigDir, makes the loopback CHAP
-       secret, FORMATS THE TEST LUN FOR NASDISK (everything on it is lost)
+       secret, FORMATS THE TEST LUN FOR CACHEDISK (everything on it is lost)
        and creates the cache file. -Reuse skips this step and keeps both.
-    3. Starts `nasdisk serve`, logs the Windows iSCSI initiator in over
+    3. Starts `cachedisk serve`, logs the Windows iSCSI initiator in over
        127.0.0.1 with CHAP, and creates a GPT disk with one NTFS volume
        (16 KiB clusters) on the new disk.
     4. Copies a test folder onto the volume (by default the largest Steam
        game of at most -MaxSourceBytes; the Steam library is only read),
        then checks the SHA-256 of every file twice: after logging out and
        in again (cold SSD cache), and after a clean restart of serve (warm
-       cache), each pass timed. Then reads the folder with nasdisk
+       cache), each pass timed. Then reads the folder with cachedisk
        read-tree, unbuffered, with 1 and 8 threads (the source on C: too,
        for comparison).
     5. Runs DiskSpd on a test file on the volume, unbuffered: first reads
        (from the NAS), repeated reads (from the SSD), random 4 KiB reads,
        and writes (which go through to the NAS).
     6. With serve stopped, times random reads of the cache file itself
-       (DiskSpd and nasdisk bench-read; reads only), to tell the SSD's
+       (DiskSpd and cachedisk bench-read; reads only), to tell the SSD's
        speed apart from the rest of the stack.
     7. Restarts serve with io = overlapped (step 3 to 5 use io = handles):
        checks every file again, repeats read-tree and the DiskSpd reads,
@@ -57,10 +57,10 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Nasdisk = "$PSScriptRoot\..\target\release\nasdisk.exe",
+    [string]$Cachedisk = "$PSScriptRoot\..\target\release\cachedisk.exe",
     [string]$DiskSpd = "$PSScriptRoot\..\tools\diskspd\amd64\diskspd.exe",
     [string]$OutDir = "$PSScriptRoot\..\target\trials\read-cache-$(Get-Date -Format 'yyyyMMdd-HHmmss')",
-    [string]$ConfigDir = "$env:ProgramData\nasdisk",
+    [string]$ConfigDir = "$env:ProgramData\cachedisk",
     [string]$Name = 'trial',
     [string]$CacheSize = '48G',
     [long]$MinFreeAfterCache = 20GB,
@@ -70,7 +70,7 @@ param(
     [int]$NasPort = 3260,
     [string]$NasTarget = (& "$PSScriptRoot\trial-defaults.ps1" NasTarget),
     [string]$NasUser = (& "$PSScriptRoot\trial-defaults.ps1" NasUser),
-    [string]$NasChapFile = "$env:USERPROFILE\.nasdisk\nas-chap.txt",
+    [string]$NasChapFile = "$env:USERPROFILE\.cachedisk\nas-chap.txt",
     [string]$NasSerial = (& "$PSScriptRoot\trial-defaults.ps1" NasSerial),
     [long]$NasSizeBytes = 100GB,
 
@@ -95,7 +95,7 @@ $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run this script elevated (as administrator).'
 }
-foreach ($f in $Nasdisk, $DiskSpd) {
+foreach ($f in $Cachedisk, $DiskSpd) {
     if (-not (Test-Path -LiteralPath $f)) { throw "Not found: $f" }
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -106,8 +106,8 @@ $failures = New-Object System.Collections.Generic.List[string]
 $ConfPath = Join-Path $ConfigDir "$Name.conf"
 $CachePath = Join-Path $ConfigDir "$Name-cache.bin"
 $LoopChapFile = Join-Path $ConfigDir "$Name-chap.txt"
-$LoopIqn = "iqn.2026-12.local.nasdisk:$Name"
-$LoopUser = 'nasdisk'
+$LoopIqn = "iqn.2026-12.local.cachedisk:$Name"
+$LoopUser = 'cachedisk'
 $LoopPortal = '127.0.0.1'
 $LoopPort = 3260
 $VirtualBytes = $NasSizeBytes - 1MB
@@ -127,18 +127,18 @@ $script:LogSize = $null
 # ----------------------------------------------------------------- main --
 
 try {
-    Write-Log "nasdisk read cache trial, results in $OutDir"
+    Write-Log "cachedisk read cache trial, results in $OutDir"
     Disable-QuickEdit
-    Write-Log ('nasdisk: ' + ((Invoke-Native $Nasdisk @('--version')).Output -join ' '))
-    $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Nasdisk))
-    try { Add-Note ('nasdisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
+    Write-Log ('cachedisk: ' + ((Invoke-Native $Cachedisk @('--version')).Output -join ' '))
+    $repo = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $Cachedisk))
+    try { Add-Note ('cachedisk commit: ' + ((Invoke-Native 'git.exe' @('-C', $repo, 'log', '-1', '--format=%h %s')).Output -join ' ')) } catch { }
     Write-Log ('PowerShell {0}, Windows {1}' -f $PSVersionTable.PSVersion, [Environment]::OSVersion.Version)
     Write-Environment
 
     # 1. The NAS LUN, and no leftover session to the loopback target.
     $nasLun = Connect-Nas
     Clear-StaleLoopSession
-    $null = Invoke-Nasdisk @('list-disks')
+    $null = Invoke-Cachedisk @('list-disks')
 
     # 2. Configuration, secret, format, cache.
     if (-not $Reuse) {
@@ -149,19 +149,19 @@ try {
             throw "Not enough free space for a $CacheSize cache: $(Format-GiB $free) free, and $(Format-GiB $MinFreeAfterCache) must stay free"
         }
         Write-Config
-        $null = Invoke-Nasdisk @('chap-create', '-c', $ConfPath)
-        Add-Note "Formatting the NAS test LUN (disk $($nasLun.Number), serial $NasSerial) for nasdisk"
+        $null = Invoke-Cachedisk @('chap-create', '-c', $ConfPath)
+        Add-Note "Formatting the NAS test LUN (disk $($nasLun.Number), serial $NasSerial) for cachedisk"
         $zBefore = Get-ZvolBytes
-        $fmt = Invoke-Nasdisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
+        $fmt = Invoke-Cachedisk @('image-format', '-c', $ConfPath, '--yes-destroy-data', '--label', $Name)
         foreach ($l in @($fmt.Output | Where-Object { $_ -match 'trim' })) { Add-Note "image-format: $l" }
         $zAfter = Wait-ZvolSettled
         Add-Note ('zvol {0} after image-format: {1} referenced (was {2})' -f $Zvol, (Format-Zvol $zAfter), (Format-Zvol $zBefore))
-        $null = Invoke-Nasdisk @('cache-create', '-c', $ConfPath, '--replace')
+        $null = Invoke-Cachedisk @('cache-create', '-c', $ConfPath, '--replace')
     } elseif (-not (Test-Path -LiteralPath $ConfPath)) {
         throw "-Reuse needs an existing configuration at $ConfPath"
     }
-    $null = Invoke-Nasdisk @('image-info', '-c', $ConfPath)
-    $null = Invoke-Nasdisk @('cache-info', '-c', $ConfPath)
+    $null = Invoke-Cachedisk @('image-info', '-c', $ConfPath)
+    $null = Invoke-Cachedisk @('cache-info', '-c', $ConfPath)
 
     # 3. Serve, log in, make the volume.
     $disk = Start-Disk 'first'
@@ -281,7 +281,7 @@ try {
     Get-NewStats 'trim'
 
     if ($KeepRunning) {
-        Add-Note "Left running: drive ${D}: is the nasdisk volume. Stop with: Disconnect-IscsiTarget -NodeAddress $LoopIqn, then nasdisk stop -c $ConfPath"
+        Add-Note "Left running: drive ${D}: is the cachedisk volume. Stop with: Disconnect-IscsiTarget -NodeAddress $LoopIqn, then cachedisk stop -c $ConfPath"
     }
 } catch {
     $failures.Add("main: $($_.Exception.Message)")
@@ -289,7 +289,7 @@ try {
     Write-Log "$($_.ScriptStackTrace)"
 } finally {
     if (-not $KeepRunning -or $failures.Count -gt 0) { Stop-Disk }
-    try { $null = Invoke-Nasdisk @('cache-info', '-c', $ConfPath) -AllowFailure } catch { }
+    try { $null = Invoke-Cachedisk @('cache-info', '-c', $ConfPath) -AllowFailure } catch { }
     $text = ($results | Select-Object Test, 'MiB/s', IOPS, AvgMs, P99Ms, Note | Format-Table -AutoSize | Out-String -Width 220)
     $text += "`r`nNotes:`r`n" + ($notes -join "`r`n") + "`r`n"
     if ($failures.Count -gt 0) { $text += "`r`nFailures:`r`n" + ($failures -join "`r`n") + "`r`n" }

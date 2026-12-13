@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
 # End-to-end test of the Linux service (systemd):
 #
-#   sudo scripts/e2e-linux-service.sh [path/to/nasdisk] [results dir]
+#   sudo scripts/e2e-linux-service.sh [path/to/cachedisk] [results dir]
 #
-# By default `nasdisk ram-target` stands in for the NAS. With
+# By default `cachedisk ram-target` stands in for the NAS. With
 # NAS_SETTINGS=FILE the test runs against a real NAS volume instead: FILE
-# holds the nas_* lines of a nasdisk configuration, as for
+# holds the nas_* lines of a cachedisk configuration, as for
 # e2e-linux-nbd.sh, and WIPE_NAS_VOLUME=yes must confirm that the volume
 # may be wiped. The script refuses a volume that holds anything but a
 # blank disk or an earlier run of these tests.
 #
-# It installs nasdisk-e2esvc.service with a mount unit, a udev rule and
-# /usr/local/bin/nasdisk, and removes them all at the end; it refuses to
-# run on a machine where nasdisk is installed already. It checks:
+# It installs cachedisk-e2esvc.service with a mount unit, a udev rule and
+# /usr/local/bin/cachedisk, and removes them all at the end; it refuses to
+# run on a machine where cachedisk is installed already. It checks:
 #
-#   install   the unit starts, serves /dev/nasdisk/e2esvc, and mounts it
-#   refusals  a plain systemctl stop is refused; nasdisk stop is refused
+#   install   the unit starts, serves /dev/cachedisk/e2esvc, and mounts it
+#   refusals  a plain systemctl stop is refused; cachedisk stop is refused
 #             while the drive is mounted
 #   crash     serve killed during a copy: systemd starts it again, it takes
 #             the device back, the copy finishes, every file verifies
-#   restart   nasdisk service restart during a copy: the same, in place
+#   restart   cachedisk service restart during a copy: the same, in place
 #   watchdog  serve frozen: systemd's watchdog ends it and starts it again
 #   shutdown  SIGTERM, as at shutdown, with a file open on the drive: serve
 #             syncs the file system and detaches anyway; what was written
@@ -35,14 +35,14 @@
 #             short of memory, and nothing hangs. Only with STRESS_TEST=yes,
 #             the default with the ram-target alone: it would squeeze
 #             whatever else the machine runs.
-#   detach    nasdisk detach writes everything back and the unit ends
+#   detach    cachedisk detach writes everything back and the unit ends
 #             cleanly; uninstall removes everything
 #
 # Needs root, the nbd module, e2fsprogs and iptables. Results land in
 # summary.md; OWNER=uid:gid hands the results dir to that user at the end.
 set -uo pipefail
 
-BIN=$(readlink -f "${1:-target/release/nasdisk}")
+BIN=$(readlink -f "${1:-target/release/cachedisk}")
 OUT=$(mkdir -p "${2:-svc-e2e-results}" && readlink -f "${2:-svc-e2e-results}")
 NAS_SETTINGS=${NAS_SETTINGS:-}
 WATCHDOG_TEST=${WATCHDOG_TEST:-yes}
@@ -53,15 +53,15 @@ LOG_SIZE=${LOG_SIZE:-256M}
 OWNER=${OWNER:-}
 LABEL=e2e-trial
 NAME=e2esvc
-CONF=/etc/nasdisk/$NAME.conf
-SECRET=/etc/nasdisk/$NAME-nas-chap.txt
-STATE=/var/lib/nasdisk-e2e
+CONF=/etc/cachedisk/$NAME.conf
+SECRET=/etc/cachedisk/$NAME-nas-chap.txt
+STATE=/var/lib/cachedisk-e2e
 # Not under /mnt: GitHub's runners list a disk for /mnt in fstab that
 # some of them lack, and a mount below it needs that mount.
-MNT=/srv/nasdisk-e2e
-UNIT=nasdisk-$NAME.service
+MNT=/srv/cachedisk-e2e
+UNIT=cachedisk-$NAME.service
 MOUNT_UNIT=$(systemd-escape --path --suffix=mount "$MNT")
-DEV=/dev/nasdisk/$NAME
+DEV=/dev/cachedisk/$NAME
 DEV_UNIT=$(systemd-escape --path --suffix=device "$DEV")
 DROPIN_DIR=/etc/systemd/system/$DEV_UNIT.d
 NAS_PORT=3272
@@ -85,10 +85,10 @@ if [ -n "$NAS_SETTINGS" ]; then
     exit 2
   fi
 fi
-# The test installs nasdisk and removes it at the end: not where it is
+# The test installs cachedisk and removes it at the end: not where it is
 # installed for real.
-if [ -e /usr/local/bin/nasdisk ] || compgen -G "/etc/systemd/system/nasdisk-*.service" > /dev/null; then
-  echo "nasdisk is installed on this machine already (/usr/local/bin/nasdisk or a nasdisk-*.service); this test" \
+if [ -e /usr/local/bin/cachedisk ] || compgen -G "/etc/systemd/system/cachedisk-*.service" > /dev/null; then
+  echo "cachedisk is installed on this machine already (/usr/local/bin/cachedisk or a cachedisk-*.service); this test" \
     "would replace it" >&2
   exit 2
 fi
@@ -96,7 +96,7 @@ fi
 : > "$LOG"
 touch "$OUT/.started"
 {
-  echo "# nasdisk service end to end on $(uname -m), kernel $(uname -r), $(systemctl --version | head -1)"
+  echo "# cachedisk service end to end on $(uname -m), kernel $(uname -r), $(systemctl --version | head -1)"
   echo
   echo "$("$BIN" --version 2>&1); NAS: $([ -n "$NAS_SETTINGS" ] && echo "a real NAS volume" || echo "ram-target")"
   echo
@@ -119,7 +119,7 @@ diagnose() {
   for d in /sys/block/nbd*; do
     [ -e "$d/pid" ] && { echo "-- $d: pid $(cat "$d/pid"), backend $(cat "$d/backend" 2> /dev/null)"; udevadm info --query=property "/dev/${d##*/}" | grep -E 'DEVLINKS|SYSTEMD|TAGS|ID_FS_TYPE'; }
   done
-  journalctl --since "$T0" --no-pager -o short-precise _PID=1 | grep -E 'nasdisk|nbd|\.mount|\.device' | tail -n 40
+  journalctl --since "$T0" --no-pager -o short-precise _PID=1 | grep -E 'cachedisk|nbd|\.mount|\.device' | tail -n 40
 }
 result() { # result PASS|FAIL step detail
   echo "| $2 | $1 | $3 |" >> "$SUMMARY"
@@ -174,7 +174,7 @@ portal() {
 nas_rule() {
   local addr port
   { read -r addr; read -r port; } < <(portal)
-  iptables "$1" OUTPUT -p tcp -d "$addr" --dport "$port" -j DROP -m comment --comment nasdisk-e2esvc
+  iptables "$1" OUTPUT -p tcp -d "$addr" --dport "$port" -j DROP -m comment --comment cachedisk-e2esvc
 }
 # A fresh mount, so that the reads reach the drive.
 remount() { systemctl restart "$MOUNT_UNIT" && wait_for 30 mountpoint -q "$MNT"; }
@@ -198,17 +198,17 @@ cleanup() {
     systemctl stop "$MOUNT_UNIT" 2> /dev/null || umount -l "$MNT" 2> /dev/null
     "$BIN" service uninstall -c "$CONF" >> "$LOG" 2>&1 || {
       systemctl kill -s KILL "$UNIT" 2> /dev/null
-      rm -f "/etc/systemd/system/$UNIT" "/etc/systemd/system/$MOUNT_UNIT" "/etc/udev/rules.d/61-nasdisk-$NAME.rules"
+      rm -f "/etc/systemd/system/$UNIT" "/etc/systemd/system/$MOUNT_UNIT" "/etc/udev/rules.d/61-cachedisk-$NAME.rules"
       rm -rf "$DROPIN_DIR"
       systemctl daemon-reload
     }
   fi
   [ -n "$NAS_PID" ] && kill "$NAS_PID" 2> /dev/null && rm -f "$OUT/nas-chap.txt"
-  rm -rf "$STATE" "$OUT/src" /usr/local/bin/nasdisk "/etc/nasdisk/$NAME".* "$SECRET"
-  rmdir "$MNT" /etc/nasdisk 2> /dev/null
+  rm -rf "$STATE" "$OUT/src" /usr/local/bin/cachedisk "/etc/cachedisk/$NAME".* "$SECRET"
+  rmdir "$MNT" /etc/cachedisk 2> /dev/null
   # Core dumps of the serve the watchdog step ended, if the system keeps
   # them there.
-  find /var/lib/apport/coredump /var/lib/systemd/coredump /var/crash -maxdepth 1 -type f -name '*nasdisk*' \
+  find /var/lib/apport/coredump /var/lib/systemd/coredump /var/crash -maxdepth 1 -type f -name '*cachedisk*' \
     -newer "$OUT/.started" -print -delete 2> /dev/null | sed 's/^/removed core dump /' >> "$LOG"
   if [ -n "$NBD_LOADED" ]; then sleep 1 && rmmod nbd 2> /dev/null && log "unloaded the nbd module"; fi
   journalctl -u "$UNIT" -u "$MOUNT_UNIT" -u "$DEV_UNIT" --since "$T0" --no-pager > "$OUT/journal.txt" 2>&1
@@ -220,24 +220,24 @@ trap cleanup EXIT
 if [ ! -d /sys/module/nbd ]; then modprobe nbd 2> /dev/null && NBD_LOADED=yes; fi
 
 # The NAS (or the ram-target), the configuration, the cache and the volume.
-mkdir -p /etc/nasdisk "$STATE"
-chmod 755 /etc/nasdisk
+mkdir -p /etc/cachedisk "$STATE"
+chmod 755 /etc/cachedisk
 if [ -z "$NAS_SETTINGS" ]; then
   # The ram-target, and settings for it as a real NAS would have them.
   (umask 077 && printf 'e2e-nas-secret02\n' > "$OUT/nas-chap.txt")
   "$BIN" ram-target --listen "127.0.0.1:$NAS_PORT" --size 1537M --block-size 4096 --serial NASDISKSVC0001 \
-    --iqn iqn.2026-12.local.nasdisk:svc-nas --chap-user nas --chap-secret-file "$OUT/nas-chap.txt" \
+    --iqn iqn.2026-12.local.cachedisk:svc-nas --chap-user nas --chap-secret-file "$OUT/nas-chap.txt" \
     > "$OUT/ram-target.log" 2>&1 &
   NAS_PID=$!
   wait_for 10 grep -q "serving a" "$OUT/ram-target.log" || { result FAIL setup "ram-target did not start"; exit 1; }
   NAS_SETTINGS=$OUT/nas-settings.conf
   cat > "$NAS_SETTINGS" << EOF
 nas_serial = NASDISKSVC0001
-nas_target = iqn.2026-12.local.nasdisk:svc-nas
+nas_target = iqn.2026-12.local.cachedisk:svc-nas
 nas_portal = 127.0.0.1:$NAS_PORT
 nas_chap_user = nas
 nas_chap_secret_file = $OUT/nas-chap.txt
-nas_initiator_name = iqn.2026-12.local.nasdisk.client:svc
+nas_initiator_name = iqn.2026-12.local.cachedisk.client:svc
 EOF
 fi
 # The service's configuration, with a copy of the CHAP secret beside it:
@@ -269,7 +269,7 @@ fi
 check setup "cache and volume created" sh -c "'$BIN' cache-create -c '$CONF' && '$BIN' image-format -c '$CONF' --yes-destroy-data --label $LABEL"
 make_data
 
-# install: the unit starts and serves /dev/nasdisk/NAME, then mounts it.
+# install: the unit starts and serves /dev/cachedisk/NAME, then mounts it.
 if out=$("$BIN" service install -c "$CONF" --start 2>&1) && [ "$(systemctl is-active "$UNIT")" = active ] &&
   wait_for 10 test -b "$DEV"; then
   result PASS "install" "$(echo "$out" | tail -n 1) $DEV -> $(readlink -f "$DEV")"
@@ -455,7 +455,7 @@ time.sleep(1200)
   HOG=
   swapon -a
   if [ "$(main_pid)" = "$old" ] && ! journal_has "$t" "Main process exited" &&
-    ! dmesg | grep -qE "blocked for more than|Out of memory: Killed process [0-9]+ \(nasdisk\)"; then
+    ! dmesg | grep -qE "blocked for more than|Out of memory: Killed process [0-9]+ \(cachedisk\)"; then
     result PASS "low memory serve" "serve $old kept running; no hung task, no OOM kill of serve"
   else
     result FAIL "low memory serve" "serve $old -> $(main_pid); $(dmesg | grep -E 'blocked for more than|Out of memory' | tail -n 2 | tr '\n' ' ')"
@@ -474,7 +474,7 @@ else
   result FAIL "detach" "$(echo "$out" | tail -n 2 | tr '\n' ' '); unit $(systemctl is-active "$UNIT")"
 fi
 if out=$("$BIN" service uninstall -c "$CONF" 2>&1) && [ ! -e "/etc/systemd/system/$UNIT" ] &&
-  [ ! -e "/etc/systemd/system/$MOUNT_UNIT" ] && [ ! -e "/etc/udev/rules.d/61-nasdisk-$NAME.rules" ] &&
+  [ ! -e "/etc/systemd/system/$MOUNT_UNIT" ] && [ ! -e "/etc/udev/rules.d/61-cachedisk-$NAME.rules" ] &&
   [ ! -e "$DROPIN_DIR" ]; then
   result PASS "uninstall" "$(echo "$out" | tail -n 1)"
 else

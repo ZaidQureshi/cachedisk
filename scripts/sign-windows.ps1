@@ -10,7 +10,7 @@
   (3-day) signing certificate expires. See docs/signing.md.
 
 .EXAMPLE
-  scripts\sign-windows.ps1 -Path target\release\nasdisk.exe `
+  scripts\sign-windows.ps1 -Path target\release\cachedisk.exe `
       -Dlib C:\tools\signing\bin\x64\Azure.CodeSigning.Dlib.dll
 #>
 [CmdletBinding()]
@@ -18,8 +18,8 @@ param(
     [Parameter(Mandatory = $true)][string[]]$Path,
     [Parameter(Mandatory = $true)][string]$Dlib,
     [string]$Endpoint = 'https://eus.codesigning.azure.net/',
-    [string]$Account = 'nasdisk',
-    [string]$CertificateProfile = 'nasdisk',
+    [string]$Account = 'cachedisk',
+    [string]$CertificateProfile = 'cachedisk',
     [string]$SignTool,
     [string]$TimestampUrl = 'http://timestamp.acs.microsoft.com'
 )
@@ -54,7 +54,7 @@ $metadata = [ordered]@{
         'SharedTokenCacheCredential', 'VisualStudioCredential', 'VisualStudioCodeCredential',
         'AzurePowerShellCredential', 'AzureDeveloperCliCredential', 'InteractiveBrowserCredential')
 }
-$metaFile = Join-Path ([IO.Path]::GetTempPath()) ("nasdisk-sign-{0}.json" -f [guid]::NewGuid())
+$metaFile = Join-Path ([IO.Path]::GetTempPath()) ("cachedisk-sign-{0}.json" -f [guid]::NewGuid())
 # No byte-order mark: the signing client rejects a metadata file that has one
 # (Windows PowerShell's Set-Content -Encoding UTF8 writes one).
 [IO.File]::WriteAllText($metaFile, ($metadata | ConvertTo-Json), (New-Object Text.UTF8Encoding $false))

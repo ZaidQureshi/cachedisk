@@ -11,7 +11,7 @@ on:
       - 'scripts/package-linux.sh'
       - '.github/workflows/linux-package-install.yml'
       - '.github/workflows/linux-packages.yml'
-      - 'crates/nasdisk/src/systemd.rs'
+      - 'crates/cachedisk/src/systemd.rs'
   workflow_dispatch:
 
 permissions:
@@ -43,12 +43,12 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Build
-        run: cargo build --release --locked -p nasdisk
+        run: cargo build --release --locked -p cachedisk
       - name: Package
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          scripts/package-linux.sh target/release/nasdisk "$version" ${{ matrix.arch }} dist
+          scripts/package-linux.sh target/release/cachedisk "$version" ${{ matrix.arch }} dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: packages-${{ matrix.arch }}

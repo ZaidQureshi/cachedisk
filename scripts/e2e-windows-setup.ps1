@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-    nasdisk setup and remove end to end on Windows: a drive set up in one
+    cachedisk setup and remove end to end on Windows: a drive set up in one
     go, used, unmounted and mounted, removed, and set up again on the same
-    volume, with `nasdisk ram-target` standing in for the NAS.
+    volume, with `cachedisk ram-target` standing in for the NAS.
 
 .DESCRIPTION
     The NAS is a RAM disk iSCSI target on the loopback address that needs
     CHAP, with a vendor of its own so that Windows takes it for a NAS disk
-    and not for a nasdisk drive. The script checks what the nasdisk app
+    and not for a cachedisk drive. The script checks what the cachedisk app
     relies on: nas-find sees the volume, setup refuses requests it should
     refuse without changing anything, undoes what it did when a step fails,
     makes a drive with an NTFS volume at the letter asked for, drives lists
@@ -15,27 +15,27 @@
     the account that set it up mounts and unmounts it without administrator
     rights (and allow-mount lets an account do that), remove writes
     everything back and deletes what setup made, and setup on the same
-    volume again keeps its files. app-install puts nasdisk and the app in
-    Program Files (over a nasdisk.exe that a drive runs) with a Start menu
+    volume again keeps its files. app-install puts cachedisk and the app in
+    Program Files (over a cachedisk.exe that a drive runs) with a Start menu
     entry and an entry under Installed apps, and app-uninstall takes them
     away once no drives are left.
 
     Needs administrator rights and the Microsoft iSCSI Initiator. It changes
-    the computer: it installs and removes the services nasdisk-e2e and
-    nasdisk-e2e-again, installs and uninstalls nasdisk in Program
-    Files\nasdisk (leaving a file there for Windows to delete when it
-    restarts), and writes to ProgramData\nasdisk. For CI runners and test
+    the computer: it installs and removes the services cachedisk-e2e and
+    cachedisk-e2e-again, installs and uninstalls cachedisk in Program
+    Files\cachedisk (leaving a file there for Windows to delete when it
+    restarts), and writes to ProgramData\cachedisk. For CI runners and test
     machines, not a PC in use.
 
 .PARAMETER Exe
-    nasdisk.exe to test.
+    cachedisk.exe to test.
 
 .PARAMETER Out
     Folder for the logs and summary.md.
 
 .PARAMETER App
-    nasdisk-app.exe, to check what its icon by the clock shows of the drive
-    mounted and unmounted (nasdisk-app --tray-model, without administrator
+    cachedisk-app.exe, to check what its icon by the clock shows of the drive
+    mounted and unmounted (cachedisk-app --tray-model, without administrator
     rights). Optional.
 #>
 param(
@@ -51,7 +51,7 @@ New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Exe = (Resolve-Path $Exe).Path
 if ($App) { $App = (Resolve-Path $App).Path }
 $Summary = Join-Path $Out 'summary.md'
-"## nasdisk setup and remove (Windows)`n`n| result | check | detail |`n|---|---|---|" | Set-Content $Summary
+"## cachedisk setup and remove (Windows)`n`n| result | check | detail |`n|---|---|---|" | Set-Content $Summary
 $script:Failed = 0
 $script:Runs = 0
 
@@ -64,8 +64,8 @@ function Result([bool] $Ok, [string] $Check, [string] $Detail = '') {
     Write-Host "$r  $Check  $d"
 }
 
-# Runs nasdisk with a request on standard input; keeps its output in $Out.
-function Invoke-Nasdisk([string] $Name, [string[]] $Arguments, [string] $InputText = '', [string] $Program = $Exe) {
+# Runs cachedisk with a request on standard input; keeps its output in $Out.
+function Invoke-Cachedisk([string] $Name, [string[]] $Arguments, [string] $InputText = '', [string] $Program = $Exe) {
     $psi = [System.Diagnostics.ProcessStartInfo]::new($Program)
     foreach ($a in $Arguments) { $psi.ArgumentList.Add($a) }
     $psi.UseShellExecute = $false
@@ -81,7 +81,7 @@ function Invoke-Nasdisk([string] $Name, [string[]] $Arguments, [string] $InputTe
     $script:Runs++
     $r = [pscustomobject]@{ Code = $p.ExitCode; Out = $stdout; Err = $stderr.Result }
     $log = Join-Path $Out ('{0:d2}-{1}.txt' -f $script:Runs, $Name)
-    "> nasdisk $($Arguments -join ' ') (exit $($r.Code))`n$($r.Out)`n--- stderr`n$($r.Err)" | Set-Content $log
+    "> cachedisk $($Arguments -join ' ') (exit $($r.Code))`n$($r.Out)`n--- stderr`n$($r.Err)" | Set-Content $log
     $r
 }
 
@@ -105,7 +105,7 @@ function Wait-Until([scriptblock] $Test, [int] $Seconds) {
 }
 
 function Get-Drives {
-    ((Invoke-Nasdisk 'drives' @('drives', '--json')).Out | ConvertFrom-Json).drives
+    ((Invoke-Cachedisk 'drives' @('drives', '--json')).Out | ConvertFrom-Json).drives
 }
 
 # Runs a program as this account without its administrator rights, as UAC's
@@ -242,14 +242,14 @@ public static class StandardUser {
 }
 '@
 
-# Runs the installed nasdisk (or another program) as this account without
+# Runs the installed cachedisk (or another program) as this account without
 # administrator rights, with a request on standard input; keeps its output
 # in $Out.
 function Invoke-AsStandardUser([string] $Name, [string[]] $Arguments, [string] $InputText = '', [string] $Program = '') {
     $script:Runs++
     $base = Join-Path $StdDir ('{0:d2}-{1}' -f $script:Runs, $Name)
     Set-Content -Path "$base.in" -Value $InputText -NoNewline
-    if (-not $Program) { $Program = Join-Path $env:ProgramFiles 'nasdisk\nasdisk.exe' }
+    if (-not $Program) { $Program = Join-Path $env:ProgramFiles 'cachedisk\cachedisk.exe' }
     $code = [StandardUser]::Run($Sid, $Program, ($Arguments -join ' '), "$base.in", "$base.out", 300000)
     $text = [string](Get-Content "$base.out" -Raw -ErrorAction SilentlyContinue)
     "> $(Split-Path $Program -Leaf) $($Arguments -join ' '), without administrator rights (exit $code)`n$text" |
@@ -258,7 +258,7 @@ function Invoke-AsStandardUser([string] $Name, [string[]] $Arguments, [string] $
 }
 
 # What the app's icon by the clock shows of the e2e drive, as this account
-# without administrator rights sees it (nasdisk-app --tray-model): passes
+# without administrator rights sees it (cachedisk-app --tray-model): passes
 # once the icon's state and the drive's line match, within 30 s.
 function Test-TrayModel([string] $Name, [string] $Icon, [string] $DriveLine, [string] $Check) {
     if (-not $App) { return }
@@ -273,18 +273,18 @@ function Test-TrayModel([string] $Name, [string] $Icon, [string] $DriveLine, [st
     Result $ok $Check (($lines | Where-Object { $_ }) -join ' / ')
 }
 
-# Runs nasdisk with --pipe, as the app does (without the prompt: this
+# Runs cachedisk with --pipe, as the app does (without the prompt: this
 # script has administrator rights already): the request goes in through a
-# pipe this script makes, and everything nasdisk prints comes back through
+# pipe this script makes, and everything cachedisk prints comes back through
 # it.
 function Invoke-Through-Pipe([string] $Name, [string[]] $Arguments, [string] $InputText) {
-    $pipeName = 'nasdisk-' + [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLower()
+    $pipeName = 'cachedisk-' + [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLower()
     $server = [IO.Pipes.NamedPipeServerStream]::new($pipeName, [IO.Pipes.PipeDirection]::InOut, 1)
     try {
         $p = Start-Process -FilePath $Exe -ArgumentList ($Arguments + @('--pipe', $pipeName)) -PassThru -NoNewWindow
         $null = $p.Handle  # keeps the exit code readable once it has exited
         $connected = $server.WaitForConnectionAsync()
-        if (-not $connected.Wait(30000)) { throw "nasdisk did not open the pipe" }
+        if (-not $connected.Wait(30000)) { throw "cachedisk did not open the pipe" }
         $bytes = [Text.Encoding]::UTF8.GetBytes($InputText)
         $server.Write($bytes, 0, $bytes.Length)
         $server.Flush()
@@ -294,7 +294,7 @@ function Invoke-Through-Pipe([string] $Name, [string[]] $Arguments, [string] $In
         $server.Dispose()
     }
     $script:Runs++
-    "> nasdisk $($Arguments -join ' ') --pipe (exit $($p.ExitCode))`n$text" |
+    "> cachedisk $($Arguments -join ' ') --pipe (exit $($p.ExitCode))`n$text" |
         Set-Content (Join-Path $Out ('{0:d2}-{1}.txt' -f $script:Runs, $Name))
     [pscustomobject]@{ Code = $p.ExitCode; Out = $text; Err = '' }
 }
@@ -305,7 +305,7 @@ function Get-DrivesAsStandardUser([string] $Name) {
     ($r.Out | ConvertFrom-Json).drives
 }
 
-$ProgramData = Join-Path $env:ProgramData 'nasdisk'
+$ProgramData = Join-Path $env:ProgramData 'cachedisk'
 $Conf = Join-Path $ProgramData 'e2e.conf'
 $NasPort = 3270
 $NasTarget = 'iqn.2026-12.test.e2e:nas-volume'
@@ -329,13 +329,13 @@ $MountAce = "(A;;CCLCSWRPLOCRRC;;;$Written)"
 Write-Host "This account: $Sid, written as $Written"
 $StdDir = Join-Path $Out 'standard-user'
 New-Item -ItemType Directory -Force -Path $StdDir | Out-Null
-$Installed = Join-Path $env:ProgramFiles 'nasdisk'
-$Link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'nasdisk.lnk'
-$UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\nasdisk'
-# A download of another build: nasdisk.exe with a byte after its end, and a
+$Installed = Join-Path $env:ProgramFiles 'cachedisk'
+$Link = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'cachedisk.lnk'
+$UninstallKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\cachedisk'
+# A download of another build: cachedisk.exe with a byte after its end, and a
 # stand-in for the app.
 $Download = Join-Path $Out 'download'
-$NewExe = Join-Path $Download 'nasdisk.exe'
+$NewExe = Join-Path $Download 'cachedisk.exe'
 
 # The files of $Dir that Windows deletes when it restarts.
 function Get-DeletedAtRestart([string] $Dir) {
@@ -348,7 +348,7 @@ try {
     Write-Host (Get-CimInstance Win32_OperatingSystem).Caption
 
     # Where the cache goes: the suitable local disk with the most room.
-    $disks = ((Invoke-Nasdisk 'local-disks' @('local-disks', '--json')).Out | ConvertFrom-Json).disks
+    $disks = ((Invoke-Cachedisk 'local-disks' @('local-disks', '--json')).Out | ConvertFrom-Json).disks
     $disks | Format-Table root, file_system, free_bytes, bus, kind, model, unsuitable -AutoSize | Out-String | Write-Host
     $cacheDisk = $disks | Where-Object { -not $_.unsuitable -and $_.free_bytes -gt 8GB } |
         Sort-Object free_bytes -Descending | Select-Object -First 1
@@ -373,7 +373,7 @@ try {
     if (-not $up) { throw 'ram-target did not start' }
 
     # nas-find, as the app runs it (no administrator rights needed).
-    $r = Invoke-Nasdisk 'nas-find' @('nas-find', '--portal', "127.0.0.1:$NasPort", '--chap-user', $NasUser, '--json') "$NasSecret`n"
+    $r = Invoke-Cachedisk 'nas-find' @('nas-find', '--portal', "127.0.0.1:$NasPort", '--chap-user', $NasUser, '--json') "$NasSecret`n"
     $vol = if ($r.Code -eq 0) { ($r.Out | ConvertFrom-Json).volumes | Where-Object { $_.target -eq $NasTarget } } else { $null }
     Result ($vol -and $vol.serial -eq $NasSerial -and $vol.contents.kind -eq 'blank') 'nas-find shows the blank volume' $(if ($vol) { "$($vol.serial) $($vol.contents.kind) $($vol.size_bytes)" } else { "$($r.Out) $($r.Err)" })
 
@@ -399,7 +399,7 @@ try {
     }
 
     # A settings folder that is there already, holding the status file of a
-    # drive that an older nasdisk serves: it gets the folder's permissions,
+    # drive that an older cachedisk serves: it gets the folder's permissions,
     # which let everyone read it. Setting up another drive must keep it so.
     $older = Join-Path $ProgramData 'e2e-older.status'
     $olderFolder = -not (Test-Path $ProgramData)
@@ -409,20 +409,20 @@ try {
     }
 
     # A step that fails is undone: a wrong CHAP secret fails at the login.
-    $r = Invoke-Nasdisk 'setup-wrong-secret' @('setup') (Request (With @{ nas_chap_secret = 'WrongSecret123' }))
+    $r = Invoke-Cachedisk 'setup-wrong-secret' @('setup') (Request (With @{ nas_chap_secret = 'WrongSecret123' }))
     $left = @($Conf, (Join-Path $ProgramData 'e2e-nas-chap.txt')) | Where-Object { Test-Path $_ }
     $session = Get-IscsiSession -ErrorAction SilentlyContinue | Where-Object { $_.TargetNodeAddress -eq $NasTarget }
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'log in' -and -not $left -and -not $session) 'a setup that fails is undone' "$(Outcome $r); left: $($left -join ', ')"
 
     # Refused before anything changes.
-    $r = Invoke-Nasdisk 'setup-bad-name' @('setup') (Request (With @{ name = 'my drive' }))
+    $r = Invoke-Cachedisk 'setup-bad-name' @('setup') (Request (With @{ name = 'my drive' }))
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'drive name') 'a bad name is refused' (Outcome $r)
-    $r = Invoke-Nasdisk 'setup-blank-no-format' @('setup') (Request (With @{ format = 'no' }))
+    $r = Invoke-Cachedisk 'setup-blank-no-format' @('setup') (Request (With @{ format = 'no' }))
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'needs format = yes' -and -not (Test-Path $Conf)) 'a blank volume needs format = yes' (Outcome $r)
 
     # The drive.
     $t = [Diagnostics.Stopwatch]::StartNew()
-    $r = Invoke-Nasdisk 'setup' @('setup') (Request $req)
+    $r = Invoke-Cachedisk 'setup' @('setup') (Request $req)
     Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ') 'setup makes a new drive' ("{0} ({1:n0} s)" -f (Outcome $r), $t.Elapsed.TotalSeconds)
     $steps = [regex]::Matches($r.Out, '(?m)^step: (.*)$') | ForEach-Object { $_.Groups[1].Value.Trim() }
     Write-Host ("steps: " + ($steps -join ' / '))
@@ -447,15 +447,15 @@ try {
     $file = "$L1\e2e.bin"
     [IO.File]::WriteAllBytes($file, $data)
     $hash = (Get-FileHash $file).Hash
-    $r = Invoke-Nasdisk 'stop' @('stop', '-c', $Conf)
+    $r = Invoke-Cachedisk 'stop' @('stop', '-c', $Conf)
     Result ($r.Code -eq 0 -and -not (Test-Path "$L1\")) 'stop unmounts it' "exit $($r.Code)"
-    $r = Invoke-Nasdisk 'start' @('service', 'start', '-c', $Conf)
+    $r = Invoke-Cachedisk 'start' @('service', 'start', '-c', $Conf)
     $back = Wait-Until { Test-Path $file } 60
     Result ($r.Code -eq 0 -and $back -and (Get-FileHash $file).Hash -eq $hash) 'service start mounts it again, with the file' "exit $($r.Code)"
 
     # The account that set it up mounts and unmounts it without
     # administrator rights, as the app does.
-    $sd = (& sc.exe sdshow nasdisk-e2e) -join ''
+    $sd = (& sc.exe sdshow cachedisk-e2e) -join ''
     Result ($sd.Contains($MountAce) -and $steps -contains 'Letting this account mount and unmount the drive') 'setup lets its account start and stop the service' $sd
     $d = Get-DrivesAsStandardUser 'drives-standard' | Where-Object { $_.name -eq 'e2e' }
     Result ($d -and $d.mount_without_admin -eq $true -and $d.settings) 'without administrator rights, drives reads its settings and says it mounts without them' "$(if ($d) { "mount_without_admin=$($d.mount_without_admin) settings=$([bool]$d.settings)" } else { 'not listed' })"
@@ -470,16 +470,16 @@ try {
     # Without that permission (a drive set up by hand), mounting needs
     # administrator rights, and allow-mount gives the account it.
     $plain = ($sd.Replace($MountAce, '')) -replace 'S:.*$', ''
-    & sc.exe sdset nasdisk-e2e $plain | Out-Null
+    & sc.exe sdset cachedisk-e2e $plain | Out-Null
     $d = Get-DrivesAsStandardUser 'drives-standard-denied' | Where-Object { $_.name -eq 'e2e' }
     Result ($d -and $d.mount_without_admin -eq $false) 'without the permission, drives says mounting needs administrator rights' "$(if ($d) { "mount_without_admin=$($d.mount_without_admin)" } else { 'not listed' })"
-    $r = Invoke-Nasdisk 'unmount-admin' @('unmount') "name = e2e`nend`n"
+    $r = Invoke-Cachedisk 'unmount-admin' @('unmount') "name = e2e`nend`n"
     $r = Invoke-AsStandardUser 'mount-standard-denied' @('mount') "name = e2e`nend`n"
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'denied' -and -not (Test-Path "$L1\")) 'without the permission, mount is refused' (Outcome $r)
     # Through a pipe, as the app asks: the account is the one that runs the
     # pipe's other end.
     $r = Invoke-Through-Pipe 'allow-mount' @('allow-mount') "name = e2e`nend`n"
-    $sd = (& sc.exe sdshow nasdisk-e2e) -join ''
+    $sd = (& sc.exe sdshow cachedisk-e2e) -join ''
     Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ' -and $sd.Contains($MountAce) -and $r.Out -notmatch 'Cannot (open|tell)') 'allow-mount, through a pipe, gives the account the permission' (Outcome $r)
     $r = Invoke-AsStandardUser 'mount-standard-allowed' @('mount') "name = e2e`nend`n"
     $back = Wait-Until { Test-Path $file } 60
@@ -496,18 +496,18 @@ try {
     $oldSetting = Get-Setting 'cache_size'
     $open = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite')
     try {
-        $r = Invoke-Nasdisk 'resize-cache-busy' @('resize-cache') "name = e2e`ncache_size = 3G`nlog_size = 512M`nend`n"
+        $r = Invoke-Cachedisk 'resize-cache-busy' @('resize-cache') "name = e2e`ncache_size = 3G`nlog_size = 512M`nend`n"
     } finally {
         $open.Dispose()
     }
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'refused' -and (Test-Path $file) -and (Get-Item $oldCache).Length -eq $oldSize -and (Get-Setting 'cache_size') -eq $oldSetting) 'resize-cache is refused while a file on the drive is open' (Outcome $r)
-    $r = Invoke-Nasdisk 'resize-cache' @('resize-cache') "name = e2e`ncache_size = 3G`nlog_size = 512M`nend`n"
+    $r = Invoke-Cachedisk 'resize-cache' @('resize-cache') "name = e2e`ncache_size = 3G`nlog_size = 512M`nend`n"
     $back = Wait-Until { Test-Path $file } 60
     Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ' -and $back -and (Get-FileHash $file).Hash -eq $hash -and (Get-Item $oldCache).Length -eq 3GB -and (Get-Setting 'log_size') -eq [string]512MB) 'resize-cache makes a 3G cache with a 512M write log and mounts the drive again, with the file' (Outcome $r)
     # On another disk, where the runner has one with room.
     $other = $disks | Where-Object { -not $_.unsuitable -and $_.free_bytes -gt 6GB -and $_.root -ne $cacheDisk.root } | Select-Object -First 1
     if ($other) {
-        $r = Invoke-Nasdisk 'resize-cache-move' @('resize-cache') "name = e2e`ncache_size = 2G`ncache_dir = $($other.root)`nend`n"
+        $r = Invoke-Cachedisk 'resize-cache-move' @('resize-cache') "name = e2e`ncache_size = 2G`ncache_dir = $($other.root)`nend`n"
         $newCache = Get-Setting 'cache_path'
         $back = Wait-Until { Test-Path $file } 60
         Result ($r.Code -eq 0 -and $newCache.StartsWith($other.root.TrimEnd('\')) -and (Test-Path $newCache) -and -not (Test-Path $oldCache) -and $back -and (Get-FileHash $file).Hash -eq $hash -and (Get-Setting 'log_size') -eq [string]512MB) 'resize-cache moves the cache to another disk' "$(Outcome $r) ($newCache)"
@@ -517,68 +517,68 @@ try {
 
     # Grow: once the volume is bigger on the NAS, the drive and its file
     # system fill it, and what it holds stays.
-    $r = Invoke-Nasdisk 'grow-no-bigger' @('grow') "name = e2e`nend`n"
+    $r = Invoke-Cachedisk 'grow-no-bigger' @('grow') "name = e2e`nend`n"
     $back = Wait-Until { Test-Path $file } 60
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'bigger on the NAS first' -and $back) 'grow says the volume is no bigger yet, and the drive comes back' (Outcome $r)
     $before = (Get-Volume -DriveLetter $L1[0]).Size
     '8G' | Set-Content -Path $NasSizeFile -NoNewline
     Start-Sleep -Seconds 2
-    $r = Invoke-Nasdisk 'grow' @('grow') "name = e2e`nend`n"
+    $r = Invoke-Cachedisk 'grow' @('grow') "name = e2e`nend`n"
     $back = Wait-Until { Test-Path $file } 60
     $after = (Get-Volume -DriveLetter $L1[0]).Size
     Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ' -and $back -and (Get-FileHash $file).Hash -eq $hash -and $after -gt $before + 1.5GB) 'grow makes the drive and its file system fill the bigger volume, with the file' "$(Outcome $r) (file system $before to $after bytes)"
 
     # Install, as the app's Install does it: the drive's service runs the
-    # nasdisk.exe in Program Files, so the new one takes its place and the
+    # cachedisk.exe in Program Files, so the new one takes its place and the
     # old one moves aside until Windows restarts.
     New-Item -ItemType Directory -Force -Path $Download | Out-Null
     [IO.File]::WriteAllBytes($NewExe, [IO.File]::ReadAllBytes($Exe) + [byte[]](0))
-    Copy-Item $Exe (Join-Path $Download 'nasdisk-app.exe')
-    $r = Invoke-Nasdisk 'app-install' @('app-install') -Program $NewExe
-    $ok = $r.Code -eq 0 -and (Outcome $r) -match '^done: nasdisk \S+ is installed' -and
-        (Get-FileHash (Join-Path $Installed 'nasdisk.exe')).Hash -eq (Get-FileHash $NewExe).Hash -and
-        (Test-Path (Join-Path $Installed 'nasdisk-app.exe'))
-    Result $ok 'app-install puts nasdisk and the app in Program Files, over the nasdisk.exe a drive runs' (Outcome $r)
+    Copy-Item $Exe (Join-Path $Download 'cachedisk-app.exe')
+    $r = Invoke-Cachedisk 'app-install' @('app-install') -Program $NewExe
+    $ok = $r.Code -eq 0 -and (Outcome $r) -match '^done: cachedisk \S+ is installed' -and
+        (Get-FileHash (Join-Path $Installed 'cachedisk.exe')).Hash -eq (Get-FileHash $NewExe).Hash -and
+        (Test-Path (Join-Path $Installed 'cachedisk-app.exe'))
+    Result $ok 'app-install puts cachedisk and the app in Program Files, over the cachedisk.exe a drive runs' (Outcome $r)
     $later = @(Get-DeletedAtRestart $Installed)
-    Result ($later.Count -eq 1 -and $later[0] -like 'nasdisk.exe.*.old') 'the nasdisk.exe in use moved aside, for Windows to delete when it restarts' ($later -join ', ')
+    Result ($later.Count -eq 1 -and $later[0] -like 'cachedisk.exe.*.old') 'the cachedisk.exe in use moved aside, for Windows to delete when it restarts' ($later -join ', ')
     $target = if (Test-Path $Link) { (New-Object -ComObject WScript.Shell).CreateShortcut($Link).TargetPath } else { '(no entry)' }
-    Result ($target -eq (Join-Path $Installed 'nasdisk-app.exe')) 'the Start menu entry opens the installed app' $target
+    Result ($target -eq (Join-Path $Installed 'cachedisk-app.exe')) 'the Start menu entry opens the installed app' $target
     $entry = Get-ItemProperty $UninstallKey -ErrorAction SilentlyContinue
-    $ok = $entry -and $entry.DisplayName -eq 'nasdisk' -and $entry.DisplayVersion -match '^\d+\.\d+\.\d+' -and
-        $entry.UninstallString -eq "`"$(Join-Path $Installed 'nasdisk-app.exe')`" --uninstall"
-    Result $ok 'Installed apps lists nasdisk, and its Uninstall opens the app' $(if ($entry) { "$($entry.DisplayName) $($entry.DisplayVersion): $($entry.UninstallString)" })
-    $svc = Get-Service 'nasdisk-e2e'
-    Result ($svc.Status -eq 'Running' -and (Get-FileHash $file).Hash -eq $hash) 'the drive keeps running the old nasdisk.exe, with the file' "$($svc.Status)"
-    $r = Invoke-Nasdisk 'app-uninstall-drives-left' @('app-uninstall')
+    $ok = $entry -and $entry.DisplayName -eq 'cachedisk' -and $entry.DisplayVersion -match '^\d+\.\d+\.\d+' -and
+        $entry.UninstallString -eq "`"$(Join-Path $Installed 'cachedisk-app.exe')`" --uninstall"
+    Result $ok 'Installed apps lists cachedisk, and its Uninstall opens the app' $(if ($entry) { "$($entry.DisplayName) $($entry.DisplayVersion): $($entry.UninstallString)" })
+    $svc = Get-Service 'cachedisk-e2e'
+    Result ($svc.Status -eq 'Running' -and (Get-FileHash $file).Hash -eq $hash) 'the drive keeps running the old cachedisk.exe, with the file' "$($svc.Status)"
+    $r = Invoke-Cachedisk 'app-uninstall-drives-left' @('app-uninstall')
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'remove the drives first: e2e' -and (Test-Path $Link)) 'app-uninstall is refused while a drive is left' (Outcome $r)
 
     # Refused while the drive exists, and nothing changes.
-    $r = Invoke-Nasdisk 'setup-same-name' @('setup') (Request $req)
+    $r = Invoke-Cachedisk 'setup-same-name' @('setup') (Request $req)
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'already') 'a second drive of the same name is refused' (Outcome $r)
-    $r = Invoke-Nasdisk 'setup-same-volume' @('setup') (Request (With @{ name = 'e2e-other'; mount_at = $L2 }))
+    $r = Invoke-Cachedisk 'setup-same-volume' @('setup') (Request (With @{ name = 'e2e-other'; mount_at = $L2 }))
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'uses this volume' -and -not (Test-Path (Join-Path $ProgramData 'e2e-other.conf'))) 'a second drive on the same volume is refused' (Outcome $r)
-    $r = Invoke-Nasdisk 'setup-letter-in-use' @('setup') (Request (With @{ name = 'e2e-other'; nas_serial = 'NOSUCHDISK'; mount_at = $L1 }))
+    $r = Invoke-Cachedisk 'setup-letter-in-use' @('setup') (Request (With @{ name = 'e2e-other'; nas_serial = 'NOSUCHDISK'; mount_at = $L1 }))
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'in use') 'a letter in use is refused' (Outcome $r)
 
     # Remove: everything is written back, and what setup made is gone.
     $cachePath = ((Get-Content $Conf | Where-Object { $_ -like 'cache_path = *' } | Select-Object -First 1) -replace '^cache_path = ', '').Trim()
     Copy-Item (Join-Path $ProgramData 'e2e.log') $Out -ErrorAction SilentlyContinue
-    $r = Invoke-Nasdisk 'remove' @('remove') "name = e2e`nend`n"
+    $r = Invoke-Cachedisk 'remove' @('remove') "name = e2e`nend`n"
     Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ') 'remove takes the drive away' (Outcome $r)
-    $svc = Get-Service 'nasdisk-e2e' -ErrorAction SilentlyContinue
+    $svc = Get-Service 'cachedisk-e2e' -ErrorAction SilentlyContinue
     $left = @($Conf, $cachePath, (Join-Path $ProgramData 'e2e-chap.txt'), (Join-Path $ProgramData 'e2e-nas-chap.txt'), (Join-Path $ProgramData 'e2e.status')) | Where-Object { Test-Path $_ }
     Result (-not $svc -and -not $left -and -not (Test-Path "$L1\")) 'its service, cache, settings and letter are gone' "left: $($left -join ', ')"
     $session = Get-IscsiSession -ErrorAction SilentlyContinue | Where-Object { $_.TargetNodeAddress -eq $NasTarget }
     Result (-not $session) 'it is logged out of the NAS' ''
-    $r = Invoke-Nasdisk 'remove-again' @('remove') "name = e2e`nend`n"
+    $r = Invoke-Cachedisk 'remove-again' @('remove') "name = e2e`nend`n"
     Result ($r.Code -ne 0 -and (Outcome $r) -match 'no drive called') 'removing it twice is refused' (Outcome $r)
 
     # The same volume again, kept as it is: the file is still there.
-    $r = Invoke-Nasdisk 'nas-find-again' @('nas-find', '--portal', "127.0.0.1:$NasPort", '--chap-user', $NasUser, '--json') "$NasSecret`n"
+    $r = Invoke-Cachedisk 'nas-find-again' @('nas-find', '--portal', "127.0.0.1:$NasPort", '--chap-user', $NasUser, '--json') "$NasSecret`n"
     $vol = if ($r.Code -eq 0) { ($r.Out | ConvertFrom-Json).volumes | Where-Object { $_.target -eq $NasTarget } } else { $null }
-    Result ($vol -and $vol.contents.kind -eq 'nasdisk' -and -not $vol.contents.dirty) 'nas-find shows a clean nasdisk volume' $(if ($vol) { $vol.contents | ConvertTo-Json -Compress } else { $r.Err })
+    Result ($vol -and $vol.contents.kind -eq 'cachedisk' -and -not $vol.contents.dirty) 'nas-find shows a clean cachedisk volume' $(if ($vol) { $vol.contents | ConvertTo-Json -Compress } else { $r.Err })
     $again = With @{ name = 'e2e-again'; format = 'no'; mount_at = $L2; log_size = $null; label = $null; at_startup = 'no' }
-    $r = Invoke-Nasdisk 'setup-again' @('setup') (Request $again)
+    $r = Invoke-Cachedisk 'setup-again' @('setup') (Request $again)
     Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ') 'setup on the same volume keeps it' (Outcome $r)
     $file2 = "$L2\e2e.bin"
     $found = Wait-Until { Test-Path $file2 } 30
@@ -586,34 +586,34 @@ try {
     $d = Get-Drives | Where-Object { $_.name -eq 'e2e-again' }
     Result ($d -and $d.start_at_boot -eq $false) 'at_startup = no: it mounts only when asked' "at_boot=$(if ($d) { $d.start_at_boot })"
     Copy-Item (Join-Path $ProgramData 'e2e-again.log') $Out -ErrorAction SilentlyContinue
-    $r = Invoke-Nasdisk 'remove-keep-cache' @('remove') "name = e2e-again`ndelete_cache = no`nend`n"
-    $cache2 = Join-Path $(if ($cacheDisk.root.TrimEnd('\') -eq $env:SystemDrive) { $ProgramData } else { Join-Path $cacheDisk.root 'nasdisk' }) 'e2e-again-cache.bin'
+    $r = Invoke-Cachedisk 'remove-keep-cache' @('remove') "name = e2e-again`ndelete_cache = no`nend`n"
+    $cache2 = Join-Path $(if ($cacheDisk.root.TrimEnd('\') -eq $env:SystemDrive) { $ProgramData } else { Join-Path $cacheDisk.root 'cachedisk' }) 'e2e-again-cache.bin'
     Result ($r.Code -eq 0 -and (Test-Path $cache2) -and -not (Test-Path (Join-Path $ProgramData 'e2e-again.conf'))) 'delete_cache = no keeps the cache' (Outcome $r)
     Remove-Item $cache2 -ErrorAction SilentlyContinue
 
     # Uninstall, once no drives are left: run from the download, nothing
     # runs the files in Program Files.
-    $r = Invoke-Nasdisk 'app-uninstall' @('app-uninstall') -Program $NewExe
+    $r = Invoke-Cachedisk 'app-uninstall' @('app-uninstall') -Program $NewExe
     $left = @(Get-ChildItem $Installed -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike '*.old' } | ForEach-Object Name)
-    $ok = $r.Code -eq 0 -and (Outcome $r) -match '^done: nasdisk is uninstalled' -and -not (Test-Path $Link) -and
+    $ok = $r.Code -eq 0 -and (Outcome $r) -match '^done: cachedisk is uninstalled' -and -not (Test-Path $Link) -and
         -not (Test-Path $UninstallKey) -and $left.Count -eq 0
-    Result $ok 'app-uninstall takes nasdisk, the app and their entries away' "$(Outcome $r); left: $($left -join ', ')"
-    # As Installed apps does it: the installed nasdisk runs the uninstall,
+    Result $ok 'app-uninstall takes cachedisk, the app and their entries away' "$(Outcome $r); left: $($left -join ', ')"
+    # As Installed apps does it: the installed cachedisk runs the uninstall,
     # so its own file moves aside until Windows restarts.
-    $r = Invoke-Nasdisk 'app-install-again' @('app-install') -Program $NewExe
+    $r = Invoke-Cachedisk 'app-install-again' @('app-install') -Program $NewExe
     Result ($r.Code -eq 0) 'app-install again' (Outcome $r)
-    $r = Invoke-Nasdisk 'app-uninstall-installed' @('app-uninstall') -Program (Join-Path $Installed 'nasdisk.exe')
+    $r = Invoke-Cachedisk 'app-uninstall-installed' @('app-uninstall') -Program (Join-Path $Installed 'cachedisk.exe')
     $names = @(Get-ChildItem $Installed -ErrorAction SilentlyContinue | ForEach-Object Name)
     $later = @(Get-DeletedAtRestart $Installed)
     $ok = $r.Code -eq 0 -and (Outcome $r) -match 'deletes its last files when it restarts' -and
-        $names -notcontains 'nasdisk.exe' -and $names -notcontains 'nasdisk-app.exe' -and $later.Count -ge 1
+        $names -notcontains 'cachedisk.exe' -and $names -notcontains 'cachedisk-app.exe' -and $later.Count -ge 1
     Result $ok 'run from Program Files, app-uninstall moves its own file aside until Windows restarts' "$(Outcome $r); left: $($names -join ', ')"
 } catch {
     Result $false 'the script ran to the end' "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
 } finally {
     foreach ($n in 'e2e', 'e2e-again', 'e2e-other') {
-        if (Get-Service "nasdisk-$n" -ErrorAction SilentlyContinue) {
-            Write-Host "cleaning up nasdisk-$n"
+        if (Get-Service "cachedisk-$n" -ErrorAction SilentlyContinue) {
+            Write-Host "cleaning up cachedisk-$n"
             $c = Join-Path $ProgramData "$n.conf"
             & $Exe stop -c $c 2>&1 | Write-Host
             & $Exe service uninstall -c $c 2>&1 | Write-Host

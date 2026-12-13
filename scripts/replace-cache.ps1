@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-    Gives a nasdisk drive a new cache of another size: the drive is
+    Gives a cachedisk drive a new cache of another size: the drive is
     detached (everything written back to the NAS and the volume released),
     the cache file is made again, and the service starts with it, cold.
 
 .DESCRIPTION
     Must run elevated. Written for Windows PowerShell 5.1.
 
-    Checks first, changing nothing: the service nasdisk-<Name> is installed
+    Checks first, changing nothing: the service cachedisk-<Name> is installed
     and running, and the new cache fits on its drive with
     -MinFreeAfterCache to spare (the old cache file counts as free).
 
@@ -36,15 +36,15 @@
 [CmdletBinding()]
 param(
     [string]$Name = 'games',
-    # The new cache's size, such as 500G or 1T (binary units, as nasdisk
+    # The new cache's size, such as 500G or 1T (binary units, as cachedisk
     # reads them).
     [Parameter(Mandatory = $true)][string]$CacheSize,
     # The new write log's size; by default the one in the configuration.
     [string]$LogSize,
     [long]$MinFreeAfterCache = 15GB,
-    # The nasdisk.exe the service runs.
-    [string]$Exe = "$env:ProgramFiles\nasdisk\nasdisk.exe",
-    [string]$ConfigDir = "$env:ProgramData\nasdisk",
+    # The cachedisk.exe the service runs.
+    [string]$Exe = "$env:ProgramFiles\cachedisk\cachedisk.exe",
+    [string]$ConfigDir = "$env:ProgramData\cachedisk",
     [string]$OutDir
 )
 
@@ -60,7 +60,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $notes = New-Object System.Collections.Generic.List[string]
 $failures = New-Object System.Collections.Generic.List[string]
 $ConfPath = Join-Path $ConfigDir "$Name.conf"
-$ServiceName = "nasdisk-$Name"
+$ServiceName = "cachedisk-$Name"
 $script:Detached = $false
 $script:CacheGone = $false
 
@@ -81,15 +81,15 @@ function Format-GiB([long]$Bytes) { return '{0:N1} GiB' -f ($Bytes / 1GB) }
 # the script at its next output until the selection ends; turn it off.
 function Disable-QuickEdit {
     try {
-        Add-Type -Namespace NasdiskReplace -Name ConsoleMode -MemberDefinition @'
+        Add-Type -Namespace CachediskReplace -Name ConsoleMode -MemberDefinition @'
 [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GetStdHandle(int nStdHandle);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetConsoleMode(IntPtr h, out uint mode);
 [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetConsoleMode(IntPtr h, uint mode);
 '@
-        $h = [NasdiskReplace.ConsoleMode]::GetStdHandle(-10)
+        $h = [CachediskReplace.ConsoleMode]::GetStdHandle(-10)
         [uint32]$mode = 0
-        if ([NasdiskReplace.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
-            $null = [NasdiskReplace.ConsoleMode]::SetConsoleMode($h, [uint32](($mode -band 0xFFBF) -bor 0x80))
+        if ([CachediskReplace.ConsoleMode]::GetConsoleMode($h, [ref]$mode)) {
+            $null = [CachediskReplace.ConsoleMode]::SetConsoleMode($h, [uint32](($mode -band 0xFFBF) -bor 0x80))
         }
     } catch {
         Write-Log "Could not turn QuickEdit off: $($_.Exception.Message)"
@@ -112,7 +112,7 @@ function Wait-TaskManagerClosed([int]$TimeoutSec = 600) {
     if ($told) { Add-Note 'Waited for Task Manager to be closed' }
 }
 
-# A size as nasdisk reads it: a number and an optional unit K, M, G or T
+# A size as cachedisk reads it: a number and an optional unit K, M, G or T
 # (binary).
 function ConvertFrom-Size([string]$Text) {
     $m = [regex]::Match($Text.Trim(), '^(\d+)\s*([kmgt]?)(i?b)?$', 'IgnoreCase')
@@ -123,7 +123,7 @@ function ConvertFrom-Size([string]$Text) {
 
 # Runs a program; returns its output lines and exit code, and logs both.
 function Invoke-Exe([string[]]$ArgList) {
-    Write-Log ('nasdisk ' + ($ArgList -join ' '))
+    Write-Log ('cachedisk ' + ($ArgList -join ' '))
     $eap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $global:LASTEXITCODE = -1
@@ -146,7 +146,7 @@ function Get-ConfValue([string[]]$Lines, [string]$Key) {
     return $null
 }
 
-# The drive's volume (nasdisk's disk, by its vendor), or $null.
+# The drive's volume (cachedisk's disk, by its vendor), or $null.
 function Get-DriveVolume {
     foreach ($d in @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { ([string]$_.FriendlyName) -like 'NASDISK*' })) {
         foreach ($p in @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue)) {
@@ -167,21 +167,21 @@ function Get-DriveShape($Volume) {
 }
 
 function Write-Summary {
-    $lines = @("nasdisk cache replacement for '$Name' $(Get-Date -Format s)", '') + @($notes)
+    $lines = @("cachedisk cache replacement for '$Name' $(Get-Date -Format s)", '') + @($notes)
     if ($failures.Count -gt 0) { $lines += @('', 'FAILED:') + @($failures) }
     Set-Content -LiteralPath (Join-Path $OutDir 'summary.txt') -Value $lines -Encoding UTF8
 }
 
 try {
-    Write-Log "nasdisk cache replacement for '$Name', results in $OutDir"
+    Write-Log "cachedisk cache replacement for '$Name', results in $OutDir"
     Disable-QuickEdit
-    Add-Note ('nasdisk: ' + ((Invoke-Exe @('--version')).Output -join ' ') + " ($Exe)")
+    Add-Note ('cachedisk: ' + ((Invoke-Exe @('--version')).Output -join ' ') + " ($Exe)")
 
     # 0. Checks before anything is changed.
     if (-not (Test-Path -LiteralPath $ConfPath)) { throw "Not found: $ConfPath" }
     $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if (-not $svc) { throw "The service $ServiceName is not installed" }
-    if ($svc.Status -ne 'Running') { throw "The service $ServiceName is $($svc.Status), not running; start it first (nasdisk service start -c $ConfPath)" }
+    if ($svc.Status -ne 'Running') { throw "The service $ServiceName is $($svc.Status), not running; start it first (cachedisk service start -c $ConfPath)" }
     $conf = @(Get-Content -LiteralPath $ConfPath)
     $cachePath = Get-ConfValue $conf 'cache_path'
     if (-not $cachePath) { throw "$ConfPath has no cache_path" }
@@ -292,9 +292,9 @@ try {
     Write-Log "FAILED: $($_.Exception.Message)"
     Write-Log ($_.ScriptStackTrace)
     if ($script:CacheGone) {
-        Write-Log "The drive is detached (everything is on the NAS) but has no usable cache: run nasdisk cache-create -c $ConfPath --replace, then nasdisk service start -c $ConfPath."
+        Write-Log "The drive is detached (everything is on the NAS) but has no usable cache: run cachedisk cache-create -c $ConfPath --replace, then cachedisk service start -c $ConfPath."
     } elseif ($script:Detached) {
-        Write-Log "The drive is detached (everything is on the NAS); nasdisk service start -c $ConfPath serves it again."
+        Write-Log "The drive is detached (everything is on the NAS); cachedisk service start -c $ConfPath serves it again."
     }
 } finally {
     Write-Summary
