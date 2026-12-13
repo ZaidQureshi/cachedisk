@@ -230,6 +230,11 @@ if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force
             .map(|e| e.path())
             .collect();
         files.sort();
+        // Only files moved aside: Windows deletes them, and the folder, when
+        // it restarts (as an earlier migrate asked).
+        if files.iter().all(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("old"))) {
+            files.clear();
+        }
         let shown = powershell(OLD_ENTRIES, &[]).unwrap_or_default();
         let entries = shown.split_whitespace().any(|w| w == "1");
         let app =
