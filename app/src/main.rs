@@ -6,16 +6,17 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use cachedisk_app::app::Screen;
-use cachedisk_app::backend::{Backend, Demo, System};
+use cachedisk_app::backend::{Backend, Demo, Platform, System};
 use cachedisk_app::{icon, theme, tray, App, Window};
 use eframe::egui;
 use std::sync::Arc;
 
-const USAGE: &str = "Usage: cachedisk-app [--demo] [--uninstall | --tray | --tray-model]
+const USAGE: &str = "Usage: cachedisk-app [--demo[=SYSTEM]] [--uninstall | --tray | --tray-model]
 
 The $disk app: set up, mount and unmount $disk drives.
 
   --demo        Show made-up drives; nothing on this computer changes
+  --demo=SYSTEM The same, as windows, linux or macos shows them
   --uninstall   Open at Uninstall $disk (as Installed apps does)
   --tray        Show $disk by the clock (Windows): how each drive is doing,
                 a menu to mount and unmount, notifications about problems
@@ -30,6 +31,7 @@ Run from where it was unzipped, it offers to install itself and cachedisk.
 
 fn main() {
     let mut demo = false;
+    let mut demo_as = Platform::this();
     let mut uninstall = false;
     let mut tray = false;
     let mut tray_model = false;
@@ -43,6 +45,13 @@ fn main() {
     for a in std::env::args().skip(1) {
         match a.as_str() {
             "--demo" => demo = true,
+            other if other.starts_with("--demo=") => match Platform::named(&other["--demo=".len()..]) {
+                Some(p) => (demo, demo_as) = (true, p),
+                None => {
+                    fail(&format!("--demo takes windows, linux or macos, not {:?}", &other["--demo=".len()..]));
+                    std::process::exit(2);
+                }
+            },
             "--uninstall" => uninstall = true,
             "--tray" => tray = true,
             "--tray-model" => tray_model = true,
@@ -71,7 +80,7 @@ fn main() {
             std::process::exit(3);
         });
     }
-    let backend: Arc<dyn Backend> = if demo { Arc::new(Demo::new()) } else { Arc::new(System::new()) };
+    let backend: Arc<dyn Backend> = if demo { Arc::new(Demo::showing(demo_as)) } else { Arc::new(System::new()) };
     if tray_model {
         let now = backend.now();
         match backend.drives() {

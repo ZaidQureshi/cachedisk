@@ -4,25 +4,30 @@
 
 use std::path::{Path, PathBuf};
 
-/// Runs `program args` as an administrator and waits for it. An error says
-/// what went wrong, or that the person said no.
-pub fn run(program: &Path, args: &[&str]) -> Result<(), String> {
+/// Runs `program args` as an administrator and waits for it: returns what
+/// it printed (on Linux and macOS; Windows does not pass it on). An error
+/// says what went wrong, or that the person said no.
+pub fn run(program: &Path, args: &[&str]) -> Result<String, String> {
     let program = absolute(program)?;
     imp::run(&program, args)
 }
 
-/// Runs `program command --pipe NAME` as an administrator, as `cachedisk
-/// setup` and `cachedisk remove` take a request: sends it the request, passes
+/// Runs `program command named...` as an administrator, as `cachedisk
+/// setup` and `cachedisk remove` take a request: sends it the request (over
+/// a pipe of the app's on Windows, on standard input elsewhere), passes
 /// each step it starts on to `progress`, and returns what its `done:` line
-/// says, or its `error:` line as the error.
+/// says, or its `error:` line as the error. `named` (the drive, and for a
+/// setup the NAS volume; for migrate elsewhere than Windows, `--yes`) goes
+/// on the command line, which the password prompt shows on Linux.
 pub fn run_with_request(
     program: &Path,
     command: &str,
+    named: &[&str],
     request: &str,
     progress: &dyn Fn(&str),
 ) -> Result<String, String> {
     let program = absolute(program)?;
-    imp::run_with_request(&program, command, request, progress)
+    imp::run_with_request(&program, command, named, request, progress)
 }
 
 /// Reads the lines a `setup` or `remove` run sends back: `step: ...` as
@@ -37,6 +42,11 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// Whether a `done:` or `error:` line has arrived.
+    pub fn said(&self) -> bool {
+        self.result.is_some()
+    }
+
     /// Takes what arrived, which may end in the middle of a line.
     pub fn take(&mut self, bytes: &[u8], progress: &dyn Fn(&str)) {
         self.partial.extend_from_slice(bytes);
@@ -102,10 +112,11 @@ fn absolute(program: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| format!("cannot find {}: install cachedisk, or put it beside the app", program.display()))
 }
 
-/// Setting drives up and removing them from the app: Windows first.
-#[cfg_attr(windows, allow(dead_code))]
-pub const LATER: &str = "setting drives up and removing them from the app comes to Linux and macOS later: for now, \
-                         docs/linux.md and docs/macos.md show the commands";
+/// Setting drives up and removing them from the app: Windows and Linux
+/// first.
+#[cfg_attr(any(windows, target_os = "linux"), allow(dead_code))]
+pub const LATER: &str =
+    "setting drives up and removing them from the app comes to macOS later: for now, docs/macos.md shows the commands";
 
 /// One argument for a Windows command line, quoted as CommandLineToArgvW
 /// reads it back.
@@ -325,10 +336,10 @@ mod imp {
         code
     }
 
-    pub fn run(program: &Path, args: &[&str]) -> Result<(), String> {
+    pub fn run(program: &Path, args: &[&str]) -> Result<String, String> {
         let process = launch(program, &args.iter().map(|a| quote_windows(a)).collect::<Vec<_>>().join(" "))?;
         match exit_code(&process) {
-            0 => Ok(()),
+            0 => Ok(String::new()),
             code => Err(format!("cachedisk {} failed (exit code {code})", args.first().copied().unwrap_or(""))),
         }
     }
@@ -476,13 +487,19 @@ mod imp {
     pub fn run_with_request(
         program: &Path,
         command: &str,
+        named: &[&str],
         request: &str,
         progress: &dyn Fn(&str),
     ) -> Result<String, String> {
         let name = pipe_name()?;
         let pipe = create_pipe(&name)?;
         let ev = event()?;
-        let process = launch(program, &format!("{command} --pipe {name}"))?;
+        let mut line = command.to_string();
+        for n in named {
+            line.push(' ');
+            line.push_str(&quote_windows(n));
+        }
+        let process = launch(program, &format!("{line} --pipe {name}"))?;
         connect(&pipe, &process, &ev)?;
         // Only the cachedisk just started may be at the other end.
         let mut client = 0u32;
@@ -511,27 +528,130 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 mod imp {
+    use super::Outcome;
+    use std::io::{Read, Write};
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
-    pub fn run_with_request(_: &Path, _: &str, _: &str, _: &dyn Fn(&str)) -> Result<String, String> {
-        Err(super::LATER.into())
+    /// The program that asks for the password.
+    const PKEXEC: &str = "pkexec";
+
+    /// pkexec PROGRAM ARGS: the desktop's password prompt asks first, then
+    /// PROGRAM runs as root with this process's input and output.
+    fn command(pkexec: &Path, program: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(pkexec);
+        // The desktop's prompt only: pkexec's own asks in the terminal the
+        // app was started from, if any, where nobody sees it.
+        c.arg("--disable-internal-agent").arg(program).args(args);
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c
     }
 
-    pub fn run(program: &Path, args: &[&str]) -> Result<(), String> {
-        let out = Command::new("pkexec")
-            .arg(program)
-            .args(args)
-            .output()
-            .map_err(|e| format!("cannot run pkexec, which asks for administrator rights: {e}"))?;
-        match out.status.code() {
-            Some(0) => Ok(()),
-            Some(126) => Err("the system did not give permission (the prompt was cancelled)".into()),
-            _ => {
-                let err = String::from_utf8_lossy(&out.stderr);
-                Err(err.trim().trim_start_matches("cachedisk: ").to_string())
+    /// What pkexec's own exit codes mean, when the program it was to run
+    /// said nothing: 126, the prompt was dismissed; 127, no prompt could be
+    /// shown or the password did not give the right.
+    pub(super) fn refusal(code: Option<i32>, err: &str) -> Option<String> {
+        match code {
+            Some(126) => Some("the password prompt was cancelled: nothing changed".into()),
+            Some(127) if err.contains("authentication agent") => Some(
+                "no program here shows the password prompt (a polkit authentication agent, which desktops start): \
+                 run the command in a terminal with sudo instead"
+                    .into(),
+            ),
+            Some(127) if err.contains("Not authorized") => Some(
+                "polkit did not give the right (a wrong password, or an account that may not): nothing changed".into(),
+            ),
+            Some(127) if err.contains("pkexec") || err.contains("polkit") || err.contains("as another user") => {
+                Some(format!("pkexec could not run cachedisk: {}", err.trim()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads standard error on a thread of its own, so that neither pipe
+    /// fills while the other is read.
+    fn collect(child: &mut std::process::Child) -> Option<std::thread::JoinHandle<String>> {
+        child.stderr.take().map(|mut e| {
+            std::thread::spawn(move || {
+                let mut t = String::new();
+                let _ = e.read_to_string(&mut t);
+                t
+            })
+        })
+    }
+
+    pub fn run_with_request(
+        program: &Path,
+        command: &str,
+        named: &[&str],
+        request: &str,
+        progress: &dyn Fn(&str),
+    ) -> Result<String, String> {
+        run_with_request_via(Path::new(PKEXEC), program, command, named, request, progress)
+    }
+
+    /// The same, with `pkexec` as the program that asks (a stand-in, in
+    /// tests).
+    pub(super) fn run_with_request_via(
+        pkexec: &Path,
+        program: &Path,
+        command: &str,
+        named: &[&str],
+        request: &str,
+        progress: &dyn Fn(&str),
+    ) -> Result<String, String> {
+        let mut args = vec![command];
+        args.extend_from_slice(named);
+        let mut child = self::command(pkexec, program, &args)
+            .spawn()
+            .map_err(|e| format!("cannot run pkexec, which asks for the password: {e}"))?;
+        // The request waits in the pipe while the prompt is up: cachedisk
+        // reads it once it runs. It is small enough for the pipe to hold.
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(format!("{}\nend\n", request.trim_end()).as_bytes());
+        }
+        let err = collect(&mut child);
+        let mut out = Outcome::default();
+        if let Some(mut stdout) = child.stdout.take() {
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => out.take(&buf[..n], progress),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
             }
         }
+        let status = child.wait().map_err(|e| format!("cannot wait for pkexec: {e}"))?;
+        let err = err.and_then(|t| t.join().ok()).unwrap_or_default();
+        if !out.said() {
+            if let Some(why) = refusal(status.code(), &err) {
+                return Err(why);
+            }
+            // What cachedisk said on its error output, for an error it gave
+            // no line for.
+            out.take(err.as_bytes(), &|_| {});
+        }
+        out.finish(status.code().map_or(1, |c| c as u32), progress)
+    }
+
+    pub fn run(program: &Path, args: &[&str]) -> Result<String, String> {
+        run_via(Path::new(PKEXEC), program, args)
+    }
+
+    pub(super) fn run_via(pkexec: &Path, program: &Path, args: &[&str]) -> Result<String, String> {
+        let mut c = command(pkexec, program, args);
+        c.stdin(Stdio::null());
+        let out = c.output().map_err(|e| format!("cannot run pkexec, which asks for the password: {e}"))?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+        }
+        if let Some(why) = refusal(out.status.code(), &err) {
+            return Err(why);
+        }
+        Err(err.trim().trim_start_matches("cachedisk: ").to_string())
     }
 }
 
@@ -541,11 +661,11 @@ mod imp {
     use std::path::Path;
     use std::process::Command;
 
-    pub fn run_with_request(_: &Path, _: &str, _: &str, _: &dyn Fn(&str)) -> Result<String, String> {
+    pub fn run_with_request(_: &Path, _: &str, _: &[&str], _: &str, _: &dyn Fn(&str)) -> Result<String, String> {
         Err(super::LATER.into())
     }
 
-    pub fn run(program: &Path, args: &[&str]) -> Result<(), String> {
+    pub fn run(program: &Path, args: &[&str]) -> Result<String, String> {
         let mut line = quote_applescript_shell(&program.to_string_lossy());
         for a in args {
             line.push(' ');
@@ -557,7 +677,7 @@ mod imp {
             .output()
             .map_err(|e| format!("cannot run osascript, which asks for administrator rights: {e}"))?;
         if out.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
         }
         let err = String::from_utf8_lossy(&out.stderr);
         if err.contains("(-128)") {
@@ -571,11 +691,11 @@ mod imp {
 mod imp {
     use std::path::Path;
 
-    pub fn run_with_request(_: &Path, _: &str, _: &str, _: &dyn Fn(&str)) -> Result<String, String> {
+    pub fn run_with_request(_: &Path, _: &str, _: &[&str], _: &str, _: &dyn Fn(&str)) -> Result<String, String> {
         Err(super::LATER.into())
     }
 
-    pub fn run(_program: &Path, _args: &[&str]) -> Result<(), String> {
+    pub fn run(_program: &Path, _args: &[&str]) -> Result<String, String> {
         Err("cachedisk runs on Windows, Linux and macOS only".into())
     }
 }
@@ -627,6 +747,92 @@ mod tests {
         assert_eq!(quote_applescript_shell("/usr/local/bin/cachedisk"), "'/usr/local/bin/cachedisk'");
         assert_eq!(quote_applescript_shell("it's"), r"'it'\\''s'");
         assert_eq!(quote_applescript_shell(r#"a "b""#), r#"'a \"b\"'"#);
+    }
+
+    /// Writes an executable shell script.
+    #[cfg(target_os = "linux")]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[cfg(target_os = "linux")]
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cachedisk-app-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// pkexec gets its flag, the program, the command and the names; the
+    /// program gets the request on its input; the steps come back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pkexec_runs_cachedisk_with_the_request_on_its_input() {
+        let dir = scratch("pkexec");
+        // A stand-in for pkexec that checks its flag and runs the program
+        // as this account.
+        let pkexec = script(&dir, "pkexec", "[ \"$1\" = --disable-internal-agent ] || exit 99\nshift\nexec \"$@\"\n");
+        let program = script(
+            &dir,
+            "cachedisk",
+            "echo \"step: Checking $1 for $2 on $3\"\nread -r a\nread -r b\nread -r c\n\
+             [ \"$a\" = 'name = media' ] && [ \"$b\" = 'cache_size = 8G' ] && [ \"$c\" = end ] || \
+             { echo \"error: the request was $a/$b/$c\"; exit 1; }\necho 'Wrote the settings.'\n\
+             echo 'step: Creating the cache'\necho 'done: the drive media is set up'\n",
+        );
+        let steps = std::cell::RefCell::new(Vec::new());
+        let say = |s: &str| steps.borrow_mut().push(s.to_string());
+        let done = imp::run_with_request_via(
+            &pkexec,
+            &program,
+            "setup",
+            &["media", "iqn.2005-10.org.freenas.ctl:media"],
+            "name = media\ncache_size = 8G\n",
+            &say,
+        );
+        assert_eq!(done.unwrap(), "the drive media is set up");
+        assert_eq!(
+            steps.borrow().as_slice(),
+            ["Checking setup for media on iqn.2005-10.org.freenas.ctl:media", "Creating the cache"]
+        );
+        // A command without a request: what it printed comes back.
+        let prefetcher = script(&dir, "prefetcher", "echo \"job 3 queued: $3\"\n");
+        assert_eq!(
+            imp::run_via(&pkexec, &prefetcher, &["prefetch", "--drive", "media"]).unwrap(),
+            "job 3 queued: media"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// pkexec's own answers: the prompt dismissed (126), no prompt to show
+    /// or no right given (127). An error cachedisk printed wins over them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancelled_or_missing_prompt_says_so() {
+        let dir = scratch("refused");
+        let program = script(&dir, "cachedisk", "echo 'done: nothing'\n");
+        let run = |body: &str| {
+            let pkexec = script(&dir, "pkexec", body);
+            imp::run_with_request_via(&pkexec, &program, "grow", &["media"], "name = media\n", &|_| {})
+        };
+        let e = run("echo 'Error executing command as another user: Request dismissed' >&2\nexit 126\n").unwrap_err();
+        assert!(e.contains("cancelled"), "{e}");
+        let e = run("echo 'Error executing command as another user: No authentication agent found.' >&2\nexit 127\n")
+            .unwrap_err();
+        assert!(e.contains("no program here shows the password prompt"), "{e}");
+        let e = run("echo 'Error executing command as another user: Not authorized' >&2\nexit 127\n").unwrap_err();
+        assert!(e.contains("did not give the right"), "{e}");
+        // cachedisk ran and said why it failed, with an exit code of 127
+        // of its own: its line is the answer.
+        let e = run("echo 'error: there is no drive called media'\nexit 127\n").unwrap_err();
+        assert_eq!(e, "there is no drive called media");
+        // A cachedisk older than the app.
+        let e = run("echo 'cachedisk: unknown command \"grow\"' >&2\nexit 2\n").unwrap_err();
+        assert!(e.contains("older than the app"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
