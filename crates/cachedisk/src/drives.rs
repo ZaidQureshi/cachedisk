@@ -10,6 +10,8 @@ use crate::config::{Config, NasSource};
 use crate::json::{self, obj, Json};
 use crate::status::{age, read_status};
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::path::PathBuf;
 
 /// A drive installed as a service, as the service manager reports it.
@@ -153,7 +155,26 @@ fn mount_without_admin(inst: &Installed, config: &Result<Config, String>) -> boo
     config.is_ok() && crate::service::may_start_and_stop(&inst.service)
 }
 
-#[cfg(not(windows))]
+/// Linux: a hint, not a promise. Root may; another account may when the
+/// drive's `mount_users` names it and its stop request is installed (the
+/// permission rule may not be readable to check, and polkit decides).
+#[cfg(target_os = "linux")]
+fn mount_without_admin(_: &Installed, config: &Result<Config, String>) -> bool {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: no arguments, no failure.
+    let uid = unsafe { geteuid() };
+    let Ok(cfg) = config else { return false };
+    if uid == 0 {
+        return true;
+    }
+    let me = crate::accounts::by_uid(uid).ok().flatten();
+    me.is_some_and(|a| cfg.mount_users.contains(&a.name))
+        && Path::new("/etc/systemd/system").join(crate::systemd::stop_unit_name(cfg)).exists()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn mount_without_admin(_: &Installed, _: &Result<Config, String>) -> bool {
     false
 }

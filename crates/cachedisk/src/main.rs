@@ -9,6 +9,8 @@
 //! `bench-read` measures reads from the cache file alone, and `read-tree`
 //! times parallel reads of a folder's files.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod accounts;
 mod admin;
 mod bench;
 mod config;
@@ -93,27 +95,34 @@ Commands:
                  volume or holds other data (only reads; needs no admin
                  rights)
   setup          Set a drive up in one go, from a request on standard input
-                 (the cachedisk app's way in; Windows only for now): log in to
+                 (the cachedisk app's way in; Windows and Linux): log in to
                  the NAS volume, format it if asked, create the cache,
-                 install and start the service, and mount the drive
+                 install and start the service, make a file system on a
+                 new drive and mount it. On Linux through pkexec it erases
+                 no volume that holds data: setup-erase may
+  setup-erase    setup that may erase a volume holding data (Linux; on
+                 Windows the same as setup)
   remove         Take a drive away in one go, from a request on standard
                  input: write everything back, release the volume, remove
                  the service and delete the cache and settings
   resize-cache   Give a drive a new, empty cache of another size or on
                  another disk, from a request on standard input: write
                  everything back, release the volume, make the new cache
-                 and mount the drive again (Windows for now)
+                 and mount the drive again
   grow           Make a drive as big as its NAS volume, once the volume is
                  bigger on the NAS, from a request naming it on standard
                  input: unmount it, grow it and its file system, and mount
-                 it again; what it holds stays (Windows for now)
+                 it again; what it holds stays
   mount          Mount a drive set up as a service, from a request naming
-                 it on standard input: start its service (Windows for now)
+                 it on standard input: start its service (and on Linux its
+                 mount); needs no admin rights for the account that set
+                 the drive up
   unmount        Unmount it: stop its service, refused while a program has
-                 the drive open (Windows for now)
+                 the drive open
   allow-mount    Let the account that asks mount and unmount a drive
                  without administrator rights (setup does this for the
-                 account that sets the drive up; Windows)
+                 account that sets the drive up; on Linux it adds the
+                 account to mount_users)
   app-install    Install cachedisk and the app beside it in Program Files,
                  with an entry in the Start menu and one under Installed
                  apps (Windows; the app's Install button runs it)
@@ -153,8 +162,13 @@ Commands:
                  how much of each is on the SSD cache (see cachedisk games
                  --help)
 
-All commands but drives, local-disks, nas-find, setup, remove,
-resize-cache, grow, mount, unmount, allow-mount, app-install,
+The commands that take a request may name the drive after the command
+(setup: the drive and the NAS volume's target), as the password prompt
+then shows them; from a terminal, remove, grow, mount, unmount and
+allow-mount need nothing more: cachedisk mount media.
+
+All commands but drives, local-disks, nas-find, setup, setup-erase,
+remove, resize-cache, grow, mount, unmount, allow-mount, app-install,
 app-uninstall, migrate, list-disks, ram-target, probe-flush, bench-read,
 read-tree, prefetch and games need --config FILE (or -c FILE), the
 configuration file. Example:
@@ -189,7 +203,10 @@ NAS), nas_wait (15: seconds a request that needs the NAS waits for it
 before Windows is told to retry, at most 20), nas_fail_fast (120:
 seconds without the NAS after which such requests fail at once),
 status_path and log_path (default NAME.status and NAME.log beside the
-configuration file: the status file, and the service's log), and
+configuration file: the status file, and the service's log),
+mount_users (Linux and macOS: accounts, separated by commas, that may
+mount and unmount the drive and prefetch into it without a password;
+on Linux service install writes the polkit rule for them), and
 nas_target, nas_portal (address[:port]), nas_chap_user and
 nas_chap_secret_file: the NAS login the service makes when Windows has
 no session to the NAS. On Linux and macOS cachedisk logs in to the NAS
@@ -386,6 +403,7 @@ fn main() -> ExitCode {
         Some("local-disks") => localdisks::local_disks(&args[1..]),
         Some("nas-find") => nasfind::nas_find(&args[1..]),
         Some("setup") => setup::setup(&args[1..]),
+        Some("setup-erase") => setup::setup_erase(&args[1..]),
         Some("remove") => setup::remove(&args[1..]),
         Some("mount") => setup::mount(&args[1..]),
         Some("unmount") => setup::unmount(&args[1..]),

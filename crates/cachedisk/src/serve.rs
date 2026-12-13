@@ -1001,7 +1001,7 @@ pub(crate) fn stop_and_wait(cfg: &Config) -> Result<bool, String> {
 /// Why a stop or detach asked for at `asked` (unix ms) was refused, if the
 /// status file says it was.
 #[cfg(unix)]
-fn refusal(cfg: &Config, asked: u64) -> Option<String> {
+pub(crate) fn refusal(cfg: &Config, asked: u64) -> Option<String> {
     let st = status::read_status(&cfg.status_path).ok()?;
     let at: u64 = st.get("stop_refused_unix_ms")?.parse().ok()?;
     (at >= asked).then(|| st.get("stop_refused").cloned().unwrap_or_default())

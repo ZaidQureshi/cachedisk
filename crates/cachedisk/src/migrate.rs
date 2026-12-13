@@ -56,7 +56,7 @@ pub fn migrate(args: &[String]) -> Result<(), String> {
     let rest: Vec<String> = args.iter().filter(|a| *a != "--yes").cloned().collect();
     // With --pipe the app sends an empty request, once the user has said yes.
     let piped = !rest.is_empty();
-    let text = if piped { read_request(&rest)? } else { String::new() };
+    let text = if piped { read_request(&rest, false)?.no_names()? } else { String::new() };
     finish(no_keys(&text).and_then(|()| run(yes || piped)))
 }
 

@@ -16,8 +16,8 @@ client) is needed, and nothing listens on any network port.
 
 `cachedisk serve` runs the drive in a terminal until you stop it;
 `cachedisk service install` makes it a systemd service that serves the drive
-from boot and mounts it (step 6). The NAS volume format and the cache are
-the same as on Windows.
+from boot and mounts it (step 6). `cachedisk setup` does all of it in one
+go. The NAS volume format and the cache are the same as on Windows.
 
 ## What you need
 
@@ -73,6 +73,95 @@ sudo install -m 755 cachedisk-vX.Y.Z-linux-arm64/cachedisk /usr/local/bin/
 The release program needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12,
 Fedora 35, RHEL 9 or later). Or build it yourself: `cargo build --release`,
 then copy `target/release/cachedisk`.
+
+## Set a drive up with one command
+
+`cachedisk setup` does steps 3 to 6 below in one go, as the app does on
+Windows. It takes a request on standard input. The request holds the
+NAS's CHAP secret, so write it to a file only you can read:
+
+```
+name = data
+nas_portal = 192.0.2.10
+nas_target = iqn.2005-10.org.freenas.ctl:cachedisk-data
+nas_serial = 0123456789abcdef
+nas_chap_user = cachedisk
+nas_chap_secret = the CHAP secret
+cache_dir = /
+cache_size = 200G
+log_size = 8G
+format = yes
+mount_at = /mnt/data
+```
+
+Then run `sudo cachedisk setup data < data-setup.txt` and delete the file.
+It prints each step as it starts, then `done:` or `error:`. It:
+
+- writes the drive's settings to `/etc/cachedisk/data.conf`, readable by
+  everyone, and the CHAP secret alone to `data-nas-chap.txt` beside it,
+  readable by root only;
+- logs in to the NAS volume and checks its serial number. With
+  `format = yes` it makes a new drive of a blank volume; with
+  `format = no` it keeps what a \$disk volume holds (a drive set up
+  before, here or on another computer);
+- creates the cache on the file system `cache_dir` names, which must be on
+  an SSD: `/` puts it in `/var/lib/cachedisk`, another mount point in a
+  `cachedisk` folder at its top;
+- installs and starts the service (step 6);
+- on a new drive, makes an ext4 file system (`file_system = xfs` makes XFS)
+  that the account that ran sudo owns, with no space kept for root,
+  labelled with the drive's name (`label = ...` gives another);
+- mounts it at `mount_at` with `nosuid,nodev`, and at every boot
+  (`at_startup = no` mounts it only when asked). The folder must be new or
+  empty, under folders only root can change, and outside the system's
+  folders and home folders: `/mnt/data` or `/srv/data`, say;
+- lets the account that ran sudo mount and unmount the drive without a
+  password (see below).
+
+If a step fails, setup undoes the steps before it. An erased volume stays
+erased, and setting up again with `format = no` uses it.
+
+To erase a volume that holds data, run `sudo cachedisk setup-erase` with
+`format = yes` (and `erase_other_data = yes` for data that is not a \$disk
+volume). Plain `setup` run with sudo in a terminal may erase too; run
+through pkexec, as the app runs it, it refuses, because its password prompt
+does not say that it erases.
+
+Then:
+
+| Command | What it does |
+| --- | --- |
+| `cachedisk unmount data` | Unmounts the drive and stops its service. It is refused while a program has a file open on the drive, and says which. |
+| `cachedisk mount data` | Starts the service and mounts the drive. |
+| `sudo cachedisk allow-mount data` | Lets the account that runs sudo mount and unmount the drive without a password. |
+| `sudo cachedisk resize-cache data` | Writes everything back to the NAS, then gives the drive a new, empty cache. The request on standard input has `name`, `cache_size`, and maybe `log_size` and `cache_dir`. |
+| `sudo cachedisk grow data` | After the volume was made bigger on the NAS, grows the drive to fill it, and its ext4 or XFS file system with it. |
+| `sudo cachedisk remove data` | Writes everything back to the NAS, removes the service, and deletes the settings and the cache (`delete_cache = no` on standard input keeps the cache). The volume keeps everything. |
+
+For a command that needs only the drive's name, the name on the command
+line is the whole request.
+
+### Mounting without a password
+
+The drive's `mount_users` setting names the accounts that may mount,
+unmount and prefetch it without a password: `mount_users = alice, bob`.
+`cachedisk service install` turns it into a polkit rule,
+`/etc/polkit-1/rules.d/49-cachedisk-data.rules`, that lets those accounts
+start and stop this drive's units and nothing else, then asks polkit to
+make sure that it works. After changing the line by hand, run `sudo
+cachedisk service install -c FILE` again. For those accounts, `cachedisk
+unmount` stops the drive through `cachedisk-data.stop.service`, which runs
+`cachedisk stop`. The rule needs polkit 0.106 or newer: Ubuntu 22.04 has
+0.105, so there mounting needs sudo.
+
+### Password prompts
+
+Each command has its own polkit action (`io.github.zaidqureshi.cachedisk.setup`
+and so on), which the packages install. So `pkexec cachedisk setup data
+TARGET` asks for an administrator's password with a message that says
+what the command does and shows its command line. Run through pkexec, a
+command must name the drive after it (and setup the volume's target too),
+and refuses a request for any other.
 
 ## 3. Configure
 
@@ -147,6 +236,10 @@ removes it all again (the cache and the NAS volume stay as they are):
   that lets this mount wait for the drive for as long as the NAS takes.
 - A udev rule that names the drive `/dev/cachedisk/data`, whatever its
   `/dev/nbdN` number. Use that name in your own scripts.
+- `cachedisk-data.stop.service`, which runs `cachedisk stop` when an
+  account that `mount_users` names unmounts the drive, and with
+  `mount_users` the polkit rule that lets those accounts do it (see
+  Mounting without a password).
 
 The service runs as root and does what its configuration says, so the
 configuration file and its folders must be writable by root only.
@@ -286,7 +379,8 @@ sudo cachedisk service uninstall -c /etc/cachedisk/data.conf
 
 Then delete the cache file and `/usr/local/bin/cachedisk`. The data stays
 on the NAS volume; to use it again, set \$disk up with the same volume
-and skip `image-format`.
+and skip `image-format`. `sudo cachedisk remove data` does all of this but
+the last step.
 
 ## Testing on a Linux machine
 
@@ -317,6 +411,16 @@ machine where \$disk is installed already. It takes `NAS_SETTINGS` and
 `WIPE_NAS_VOLUME=yes` as the first test does; its low-memory step (swap
 off, nearly all memory held) runs only with the stand-in NAS, or with
 `STRESS_TEST=yes`.
+
+`scripts/e2e-linux-setup.sh` tests the commands the app runs, through
+pkexec and polkit as the app runs them: setup on a blank volume, mounting
+and unmounting without a password (and the refusals: another account, a
+busy drive), prefetch through the control channel, allow-mount, grow,
+resize-cache, remove, setup that keeps a volume, a setup that fails and
+undoes itself, and setup-erase. It adds two accounts and a polkit rule that
+stands in for the password prompts, installs into `/usr/bin` and `/etc`,
+removes everything at the end, and refuses a machine where \$disk is
+installed already.
 
 `scripts/e2e-linux-reboot.sh` restarts the machine with the drive mounted
 and in use: `prepare` installs the service, writes data (some of it left

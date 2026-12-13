@@ -16,12 +16,20 @@
 //! other lines are details from the steps. A setup that fails undoes what
 //! it did, except erasing the volume.
 //!
-//! Windows only for now: on Linux and macOS, docs/linux.md and docs/macos.md
-//! set drives up.
+//! The command line may name the drive (and for `setup`, the NAS volume's
+//! target) after the command, so that a password prompt that shows the
+//! command line says what the run does; the request must then name the
+//! same. Through pkexec it must. From a terminal, a command that needs only
+//! the drive's name takes it from the command line alone.
+//!
+//! On Linux the app runs them through pkexec, with the request on standard
+//! input; `setup-erase` is `setup` that may erase a volume holding data,
+//! which plain `setup` through pkexec may not (its password prompt says
+//! less). macOS: later; docs/macos.md sets drives up.
 
 use crate::parse_size;
 use std::collections::BTreeMap;
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
 
 /// The smallest cache setup makes.
@@ -55,7 +63,38 @@ pub(crate) struct SetupRequest {
     pub mount_at: String,
     /// The new file system's label.
     pub label: String,
+    /// The file system made on a new drive.
+    pub file_system: FileSystem,
     pub at_startup: bool,
+}
+
+/// The file system setup makes on a new drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileSystem {
+    /// Windows.
+    Ntfs,
+    /// Linux, unless asked otherwise.
+    Ext4,
+    Xfs,
+}
+
+impl FileSystem {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            FileSystem::Ntfs => "NTFS",
+            FileSystem::Ext4 => "ext4",
+            FileSystem::Xfs => "XFS",
+        }
+    }
+
+    /// The longest label it takes, in bytes.
+    fn max_label(self) -> usize {
+        match self {
+            FileSystem::Ntfs => 32 * 4,
+            FileSystem::Ext4 => 16,
+            FileSystem::Xfs => 12,
+        }
+    }
 }
 
 /// What `remove` is asked to take away.
@@ -95,7 +134,7 @@ fn check_log(log_size: u64, cache_size: u64) -> Result<(), String> {
 /// A settings file's text with `changes` made: each key's first line
 /// becomes `key = value` and its later lines go; a key it lacks is added at
 /// the end. Every other line stays as it is.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) fn set_settings(text: &str, changes: &[(&str, String)]) -> String {
     let mut out = String::new();
     let mut done = vec![false; changes.len()];
@@ -247,6 +286,17 @@ impl SetupRequest {
         let erase_other_data = flag(&mut m, "erase_other_data", false)?;
         let at_startup = flag(&mut m, "at_startup", true)?;
         let label = m.remove("label").unwrap_or_else(|| name.clone());
+        let file_system = match m.remove("file_system").map(|v| v.to_ascii_lowercase()).as_deref() {
+            None if cfg!(windows) => FileSystem::Ntfs,
+            None => FileSystem::Ext4,
+            Some("ntfs") if cfg!(windows) => FileSystem::Ntfs,
+            Some("ext4") if !cfg!(windows) => FileSystem::Ext4,
+            Some("xfs") if !cfg!(windows) => FileSystem::Xfs,
+            Some(v) => {
+                let takes = if cfg!(windows) { "ntfs" } else { "ext4 or xfs" };
+                return Err(format!("file_system must be {takes}, not {v:?}"));
+            }
+        };
         if let Some(k) = m.keys().next() {
             return Err(format!("the request has an unknown key {k:?}"));
         }
@@ -260,6 +310,14 @@ impl SetupRequest {
         check_log(log_size, cache_size)?;
         if label.chars().count() > 32 || label.chars().any(|c| c.is_control() || "\"\\/*?<>|".contains(c)) {
             return Err("label must be at most 32 characters, without \" \\ / * ? < > |".into());
+        }
+        if label.len() > file_system.max_label() {
+            return Err(format!(
+                "an {} label takes at most {} bytes; {label:?} has {}",
+                file_system.name(),
+                file_system.max_label(),
+                label.len()
+            ));
         }
         let mount_at = if cfg!(windows) {
             let l = mount_at.trim_end_matches('\\').to_ascii_uppercase();
@@ -287,6 +345,7 @@ impl SetupRequest {
             erase_other_data,
             mount_at,
             label,
+            file_system,
             at_startup,
         })
     }
@@ -339,23 +398,83 @@ impl ResizeRequest {
 }
 
 /// Says that a step starts.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) fn step(text: &str) {
     println!("step: {text}");
 }
 
-/// Where the request comes from: `--pipe NAME` (the app), else standard
-/// input. With a pipe, everything this run prints goes into it.
-pub(crate) fn read_request(args: &[String]) -> Result<String, String> {
+/// A request, and what its command line names after the command.
+pub(crate) struct Request {
+    pub text: String,
+    /// The drive's name, and for setup the NAS volume's target.
+    pub named: Vec<String>,
+}
+
+impl Request {
+    /// Checks that the command line names what the request does: the
+    /// drive `name`, and for setup the volume `target`. Through pkexec it
+    /// must name them: its password prompt shows the command line.
+    pub(crate) fn names(&self, name: &str, target: Option<&str>) -> Result<(), String> {
+        let want = 1 + usize::from(target.is_some());
+        if let Some(extra) = self.named.get(want) {
+            return Err(format!("unexpected argument {extra:?}"));
+        }
+        if self.named.len() < want && through_pkexec() {
+            return Err(format!(
+                "through pkexec, name the drive{} after the command, as the password prompt shows them",
+                if target.is_some() { " and the NAS volume's target" } else { "" }
+            ));
+        }
+        if let Some(n) = self.named.first().filter(|n| !n.eq_ignore_ascii_case(name)) {
+            return Err(format!("the command line names the drive {n:?}, but the request {name:?}"));
+        }
+        match (target, self.named.get(1)) {
+            (Some(t), Some(n)) if !n.eq_ignore_ascii_case(t) => {
+                Err(format!("the command line names the NAS volume {n:?}, but the request {t:?}"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Request {
+    /// For a command that names nothing on its command line.
+    pub(crate) fn no_names(self) -> Result<String, String> {
+        match self.named.first() {
+            Some(a) => Err(format!("unexpected argument {a:?}")),
+            None => Ok(self.text),
+        }
+    }
+}
+
+/// Whether this run came through pkexec.
+fn through_pkexec() -> bool {
+    #[cfg(target_os = "linux")]
+    return crate::accounts::through_pkexec();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+/// Where the request comes from: `--pipe NAME` (the app on Windows), else
+/// standard input. For a command whose request needs only the drive's
+/// name (`name_only`), the name on the command line will do: standard
+/// input is not read from a terminal, and a request without a name gets
+/// it. With a pipe, everything this run prints goes into it.
+pub(crate) fn read_request(args: &[String], name_only: bool) -> Result<Request, String> {
     let mut it = args.iter();
     let mut pipe = None;
+    let mut named = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--pipe" => pipe = Some(crate::value(&mut it, a)?.to_string()),
-            _ => return Err(format!("unknown option {a:?}")),
+            _ if a.starts_with('-') => return Err(format!("unknown option {a:?}")),
+            _ => named.push(a.clone()),
         }
     }
     let mut text = String::new();
+    if name_only && !named.is_empty() && pipe.is_none() && std::io::stdin().is_terminal() {
+        return Ok(Request { text: format!("name = {}\n", named[0]), named });
+    }
     let mut read = |r: &mut dyn BufRead| -> Result<(), String> {
         let mut line = String::new();
         loop {
@@ -379,7 +498,10 @@ pub(crate) fn read_request(args: &[String]) -> Result<String, String> {
         Some(_) => return Err("--pipe is for Windows".into()),
         None => read(&mut std::io::stdin().lock())?,
     }
-    Ok(text)
+    if name_only && !named.is_empty() && !pairs(&text)?.contains_key("name") {
+        text = format!("name = {}\n{text}", named[0]);
+    }
+    Ok(Request { text, named })
 }
 
 /// Runs a request and reports how it ended.
@@ -397,57 +519,85 @@ pub(crate) fn finish(r: Result<String, String>) -> Result<(), String> {
 }
 
 pub fn setup(args: &[String]) -> Result<(), String> {
-    let text = read_request(args)?;
-    finish(SetupRequest::parse(&text).and_then(|r| imp::setup(&r)))
+    setup_as(args, false)
+}
+
+/// `cachedisk setup-erase`: `setup` that may erase a volume holding data
+/// (with `format = yes` and, for data other than a cachedisk volume,
+/// `erase_other_data = yes`).
+pub fn setup_erase(args: &[String]) -> Result<(), String> {
+    setup_as(args, true)
+}
+
+fn setup_as(args: &[String], erase: bool) -> Result<(), String> {
+    let req = read_request(args, false)?;
+    finish(SetupRequest::parse(&req.text).and_then(|r| {
+        req.names(&r.name, Some(&r.target))?;
+        imp::setup(&r, erase)
+    }))
 }
 
 pub fn remove(args: &[String]) -> Result<(), String> {
-    let text = read_request(args)?;
-    finish(RemoveRequest::parse(&text).and_then(|r| imp::remove(&r)))
+    let req = read_request(args, true)?;
+    finish(RemoveRequest::parse(&req.text).and_then(|r| {
+        req.names(&r.name, None)?;
+        imp::remove(&r)
+    }))
 }
 
 /// `cachedisk resize-cache`: writes everything back, then gives the drive a
 /// new, empty cache of the size asked, where asked.
 pub fn resize_cache(args: &[String]) -> Result<(), String> {
-    let text = read_request(args)?;
-    finish(ResizeRequest::parse(&text).and_then(|r| imp::resize_cache(&r)))
+    let req = read_request(args, false)?;
+    finish(ResizeRequest::parse(&req.text).and_then(|r| {
+        req.names(&r.name, None)?;
+        imp::resize_cache(&r)
+    }))
+}
+
+/// A command whose request names only the drive.
+fn name_command(args: &[String], run: fn(&NameRequest) -> Result<String, String>) -> Result<(), String> {
+    let req = read_request(args, true)?;
+    finish(NameRequest::parse(&req.text).and_then(|r| {
+        req.names(&r.name, None)?;
+        run(&r)
+    }))
 }
 
 /// `cachedisk mount`: starts the drive's service, which mounts it.
 pub fn mount(args: &[String]) -> Result<(), String> {
-    let text = read_request(args)?;
-    finish(NameRequest::parse(&text).and_then(|r| imp::mount(&r)))
+    name_command(args, imp::mount)
 }
 
 /// `cachedisk unmount`: stops the drive's service, which unmounts it first
 /// (refused while a program uses the drive).
 pub fn unmount(args: &[String]) -> Result<(), String> {
-    let text = read_request(args)?;
-    finish(NameRequest::parse(&text).and_then(|r| imp::unmount(&r)))
+    name_command(args, imp::unmount)
 }
 
 /// `cachedisk allow-mount`: lets the account that asks mount and unmount the
 /// drive without administrator rights.
 pub fn allow_mount(args: &[String]) -> Result<(), String> {
-    let text = read_request(args)?;
-    finish(NameRequest::parse(&text).and_then(|r| imp::allow_mount(&r)))
+    name_command(args, imp::allow_mount)
 }
 
 /// `cachedisk grow`: once the drive's volume is bigger on the NAS, makes the
 /// drive and its file system fill it.
 pub fn grow(args: &[String]) -> Result<(), String> {
-    let text = read_request(args)?;
-    finish(NameRequest::parse(&text).and_then(|r| imp::grow(&r)))
+    name_command(args, imp::grow)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "setup/linux.rs"]
+mod imp;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use super::*;
 
-    const LATER: &str = "setting drives up and removing them this way comes to Linux and macOS later; see \
-                         docs/linux.md or docs/macos.md";
+    const LATER: &str = "setting drives up and removing them this way comes to macOS later; see docs/macos.md";
 
-    pub(super) fn setup(_: &SetupRequest) -> Result<String, String> {
+    pub(super) fn setup(_: &SetupRequest, _erase: bool) -> Result<String, String> {
         Err(LATER.into())
     }
 
@@ -456,11 +606,11 @@ mod imp {
     }
 
     pub(super) fn mount(_: &NameRequest) -> Result<String, String> {
-        Err("cachedisk mount is for Windows for now; use cachedisk service start".into())
+        Err("cachedisk mount comes to macOS later; use cachedisk service start".into())
     }
 
     pub(super) fn unmount(_: &NameRequest) -> Result<String, String> {
-        Err("cachedisk unmount is for Windows for now; use cachedisk stop".into())
+        Err("cachedisk unmount comes to macOS later; use cachedisk stop".into())
     }
 
     pub(super) fn allow_mount(_: &NameRequest) -> Result<String, String> {
@@ -472,8 +622,8 @@ mod imp {
     }
 
     pub(super) fn grow(_: &NameRequest) -> Result<String, String> {
-        Err("growing a drive this way comes to Linux and macOS later; cachedisk image-grow grows the drive, then \
-             grow its file system by hand"
+        Err("growing a drive this way comes to macOS later; cachedisk image-grow grows the drive, then grow its \
+             file system by hand"
             .into())
     }
 }
@@ -505,6 +655,10 @@ pub(crate) mod imp {
         fn GetCurrentProcess() -> *mut c_void;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(window: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
     }
     #[link(name = "advapi32")]
     extern "system" {
@@ -557,6 +711,35 @@ pub(crate) mod imp {
             SetStdHandle(STD_ERROR_HANDLE, out);
         }
         Ok(pipe)
+    }
+
+    /// MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND |
+    /// MB_TOPMOST: No unless Yes is chosen, in front of the app.
+    const BOX_KIND: u32 = 0x4 | 0x30 | 0x100 | 0x1_0000 | 0x4_0000;
+    /// IDYES.
+    const BOX_YES: i32 = 6;
+
+    /// Before a step that cannot be undone, for a request that came
+    /// through the app's pipe: asks in a box of this run's own, which
+    /// names what goes. User Account Control's prompt says only that
+    /// cachedisk makes changes, and the program that sent the request
+    /// cannot answer this box. A request on standard input (from a console
+    /// where someone typed it) is not asked again.
+    fn confirm(asking: &str, text: &str) -> Result<(), String> {
+        if APP_PROCESS.get().is_none() {
+            return Ok(());
+        }
+        step(asking);
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (text, caption) = (wide(text), wide("$disk"));
+        // SAFETY: NUL-terminated strings that outlive the call; no owner
+        // window.
+        let answer = unsafe { MessageBoxW(null_mut(), text.as_ptr(), caption.as_ptr(), BOX_KIND) };
+        if answer == BOX_YES {
+            Ok(())
+        } else {
+            Err("you said no in cachedisk's box, so nothing was changed".into())
+        }
     }
 
     /// The account a process runs as, as a SID string.
@@ -758,7 +941,9 @@ pub(crate) mod imp {
         }
     }
 
-    pub(super) fn setup(r: &SetupRequest) -> Result<String, String> {
+    /// `erase` (setup-erase) changes nothing here: the box this run shows
+    /// before it erases a volume holding data asks.
+    pub(super) fn setup(r: &SetupRequest, _erase: bool) -> Result<String, String> {
         let mut done = Vec::new();
         let result = setup_steps(r, &mut done);
         if result.is_err() && !done.is_empty() {
@@ -876,6 +1061,11 @@ pub(crate) mod imp {
         let (nas, _) = crate::admin::open_nas(&cfg, false)?;
         let state = format::read_image(&*nas);
         drop(nas);
+        let holds = match &state {
+            Ok(ImageState::Formatted { header, .. }) => Some(format!("the cachedisk volume {:?}", header.label)),
+            Ok(ImageState::Blank) => None,
+            Err(_) => Some("data that is not a cachedisk volume".to_string()),
+        };
         let new_volume = match state {
             Ok(ImageState::Formatted { header, .. }) if !r.format => {
                 if header.flags & format::IMAGE_DIRTY != 0 {
@@ -899,6 +1089,16 @@ pub(crate) mod imp {
             }
         };
         if new_volume {
+            if let Some(what) = &holds {
+                confirm(
+                    "Asking you before the volume is erased",
+                    &format!(
+                        "Erase the NAS volume {} and set up the drive {} on it?\n\nThe volume holds {what}. \
+                         Everything on it will be lost, and this cannot be undone.",
+                        r.target, r.name
+                    ),
+                )?;
+            }
             step("Erasing the volume and making a new cachedisk volume");
             crate::admin::image_format(&c(&["--yes-destroy-data", "--label", &r.label]))?;
         }
@@ -1032,6 +1232,19 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
             .ok_or_else(|| format!("there is no drive called {}", r.name))?;
         let conf = i.config.clone().ok_or_else(|| format!("the service {} names no settings file", i.service))?;
         let cfg = Config::load(&conf)?;
+        confirm(
+            "Asking you before the drive is removed",
+            &format!(
+                "Remove the drive {}?\n\nWhat it has not yet written to the NAS is written first, and its volume on \
+                 the NAS keeps everything it holds. {}",
+                r.name,
+                if r.delete_cache {
+                    "Its cache on this computer is deleted."
+                } else {
+                    "Its cache on this computer is kept."
+                }
+            ),
+        )?;
         // Files that another drive's settings name too are kept.
         let shared: Vec<PathBuf> = configs_of(&installed)
             .iter()
@@ -1394,6 +1607,85 @@ name = ignored after end
             assert!(with("mount_at = /mnt/media", "mount_at = media").contains("full path"));
         }
         assert!(SetupRequest::parse("no equals sign").unwrap_err().contains("key = value"));
+    }
+
+    #[test]
+    fn file_systems() {
+        let base = windows_mount(FULL);
+        let with =
+            |line: &str| SetupRequest::parse(&base.replace("label = Media\n", &format!("label = Media\n{line}\n")));
+        if cfg!(windows) {
+            assert_eq!(with("file_system = NTFS").unwrap().file_system, FileSystem::Ntfs);
+            assert!(with("file_system = ext4").unwrap_err().contains("must be ntfs"));
+        } else {
+            assert_eq!(SetupRequest::parse(&base).unwrap().file_system, FileSystem::Ext4);
+            assert_eq!(with("file_system = XFS").unwrap().file_system, FileSystem::Xfs);
+            assert!(with("file_system = btrfs").unwrap_err().contains("ext4 or xfs"));
+            // Each takes labels of its own length.
+            let long = base.replace("label = Media", "label = Sixteen-bytes-ab");
+            assert!(SetupRequest::parse(&long).is_ok());
+            let e = SetupRequest::parse(
+                &long.replace("label = Sixteen-bytes-ab\n", "label = Sixteen-bytes-ab\nfile_system = xfs\n"),
+            )
+            .unwrap_err();
+            assert!(e.contains("at most 12 bytes"), "{e}");
+            let e = SetupRequest::parse(&long.replace("Sixteen-bytes-ab", "Seventeen-bytes-x")).unwrap_err();
+            assert!(e.contains("at most 16 bytes"), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_command_line_names_what_the_request_does() {
+        let req =
+            |named: &[&str]| Request { text: String::new(), named: named.iter().map(|s| s.to_string()).collect() };
+        req(&[]).names("media", None).unwrap();
+        req(&["Media"]).names("media", None).unwrap();
+        req(&["media", "IQN.2005-10.org.freenas.ctl:Media"])
+            .names("media", Some("iqn.2005-10.org.freenas.ctl:media"))
+            .unwrap();
+        assert!(req(&["games"]).names("media", None).unwrap_err().contains("names the drive \"games\""));
+        assert!(req(&["media", "x"]).names("media", None).unwrap_err().contains("unexpected argument"));
+        let e = req(&["media", "iqn.x:other"]).names("media", Some("iqn.x:media")).unwrap_err();
+        assert!(e.contains("NAS volume"), "{e}");
+        assert_eq!(req(&[]).no_names(), Ok(String::new()));
+        assert!(req(&["x"]).no_names().is_err());
+    }
+
+    /// The polkit policy the Linux packages install: one action for each
+    /// command the app runs through pkexec, each showing the command line.
+    #[test]
+    fn each_command_has_its_own_password_prompt() {
+        let policy = include_str!("../linux/io.github.zaidqureshi.cachedisk.policy");
+        let commands = [
+            "setup",
+            "setup-erase",
+            "remove",
+            "resize-cache",
+            "grow",
+            "mount",
+            "unmount",
+            "allow-mount",
+            "prefetch",
+            "migrate",
+        ];
+        let actions: Vec<&str> = policy.split("<action id=\"").skip(1).collect();
+        assert_eq!(actions.len(), commands.len());
+        for (a, cmd) in actions.iter().zip(commands) {
+            let a = &a[..a.find("</action>").unwrap()];
+            assert!(a.starts_with(&format!("io.github.zaidqureshi.cachedisk.{cmd}\"")), "{a}");
+            for part in [
+                "<annotate key=\"org.freedesktop.policykit.exec.path\">/usr/bin/cachedisk</annotate>".to_string(),
+                format!("<annotate key=\"org.freedesktop.policykit.exec.argv1\">{cmd}</annotate>"),
+                ": $(command_line)</message>".to_string(),
+                "<allow_active>auth_admin</allow_active>".to_string(),
+                "<allow_inactive>auth_admin</allow_inactive>".to_string(),
+                "<allow_any>auth_admin</allow_any>".to_string(),
+            ] {
+                assert!(a.contains(&part), "{cmd}: {part}");
+            }
+        }
+        // Only what the policy's parser takes as text.
+        assert!(!policy.contains('&') && policy.matches('<').count() == policy.matches('>').count());
     }
 
     #[test]
