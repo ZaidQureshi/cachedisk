@@ -651,6 +651,77 @@ fn the_volume_step_shows_this_computers_iscsi_name() {
     assert!(h.query_by_label("Copy").is_some());
 }
 
+/// The Linux demo, run from the release archive: setup may not erase a
+/// volume that holds data (polkit's generic password prompt would not say
+/// so).
+struct FromTheArchive(Demo);
+
+impl Backend for FromTheArchive {
+    fn drives(&self) -> Result<Vec<DriveInfo>, String> {
+        self.0.drives()
+    }
+    fn status(&self, path: &str) -> Result<Status, String> {
+        self.0.status(path)
+    }
+    fn local_disks(&self) -> Result<Vec<LocalDisk>, String> {
+        self.0.local_disks()
+    }
+    fn mount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.0.mount(d)
+    }
+    fn unmount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.0.unmount(d)
+    }
+    fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.0.allow_mount(d)
+    }
+    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
+        self.0.find_volumes(nas)
+    }
+    fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.0.set_up(plan, progress)
+    }
+    fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.0.remove(d, delete_cache, progress)
+    }
+    fn resize_cache(&self, d: &DriveInfo, c: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.0.resize_cache(d, c, progress)
+    }
+    fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.0.grow(d, progress)
+    }
+    fn platform(&self) -> Platform {
+        Platform::Linux
+    }
+    fn may_erase(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn linux_from_the_archive_leaves_erasing_to_a_terminal() {
+    let mut h = harness_with(Arc::new(FromTheArchive(Demo::at(NOW, Platform::Linux))), Theme::Light);
+    h.run();
+    h.get_by_label("Add a drive").click();
+    h.run();
+    let address = "NAS address (name or IP address)";
+    h.get_by_role_and_label(Role::TextInput, address).focus();
+    h.run();
+    h.get_by_role_and_label(Role::TextInput, address).type_text("nas.local");
+    h.run();
+    h.get_by_label("Find volumes").click();
+    h.run();
+    h.get_by_label_contains("backup: 2 TiB").click();
+    h.run();
+    assert!(has(&h, "erase it in a terminal with sudo cachedisk setup-erase"));
+    assert_eq!(h.query_all_by_label("Erase everything on this volume").count(), 0);
+    assert!(h.get_by_label("Next").accesskit_node().is_disabled());
+    // A blank volume needs no erasing.
+    h.get_by_label_contains("media: 4 TiB, blank").click();
+    h.run();
+    assert!(!h.get_by_label("Next").accesskit_node().is_disabled());
+}
+
 #[test]
 fn linux_and_macos_mount_at_a_folder() {
     let mut h = harness_with(Arc::new(Demo::at(NOW, Platform::Linux)), Theme::Light);

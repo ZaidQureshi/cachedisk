@@ -374,6 +374,9 @@ pub struct App {
     /// The file systems a new drive can get, the usual one first (looked
     /// at again as Add a drive opens).
     file_systems: Vec<FileSystem>,
+    /// Whether setup may erase a volume that holds data from here (looked
+    /// at again as Add a drive opens).
+    may_erase: bool,
     /// Refresh by itself (off in tests, where time stands still).
     live: bool,
     drives: Vec<DriveInfo>,
@@ -449,6 +452,7 @@ impl App {
             platform,
             windows: platform.letters(),
             file_systems: Vec::new(),
+            may_erase: true,
             live,
             drives: Vec::new(),
             nasdisk_drives: Vec::new(),
@@ -874,6 +878,7 @@ impl App {
 
     fn open_add(&mut self) {
         self.file_systems = self.worker.backend.file_systems();
+        self.may_erase = self.worker.backend.may_erase();
         self.wizard = Wizard { file_system: self.file_systems.first().copied(), ..Wizard::default() };
         self.screen = Screen::Add;
         self.local_disks = None;
@@ -2067,6 +2072,7 @@ impl App {
             "The volume becomes the drive. A volume that is already a $disk drive keeps what it holds.",
             theme,
         );
+        let may_erase = self.may_erase;
         let w = &mut self.wizard;
         let volumes = match &w.volumes {
             Some(Ok(v)) => v.clone(),
@@ -2112,11 +2118,23 @@ impl App {
         }
         let chosen = w.volume.and_then(|i| volumes.get(i)).filter(|v| v.usable());
         let erases = chosen.is_some_and(|v| matches!(v.contents, Contents::Other(_)));
-        if erases {
+        if erases && may_erase {
             ui.add_space(4.0);
             ui.checkbox(&mut w.erase_ok, RichText::new("Erase everything on this volume").color(theme::danger(theme)));
+        } else if erases {
+            // Linux, run from the release archive: polkit's generic
+            // password prompt would not say that setup erases.
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "This $disk was not installed from its packages, so the password prompt could not say that \
+                     setting up erases this volume. Install the cachedisk and cachedisk-app packages, or erase it \
+                     in a terminal with sudo cachedisk setup-erase (see INSTALL.md).",
+                )
+                .color(theme::danger(theme)),
+            );
         }
-        let ok = chosen.is_some() && (!erases || w.erase_ok);
+        let ok = chosen.is_some() && (!erases || (may_erase && w.erase_ok));
         match next_back(ui, theme, ok, true) {
             Some(true) => {
                 if let Some(v) = chosen {

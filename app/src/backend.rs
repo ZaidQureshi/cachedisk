@@ -394,6 +394,14 @@ pub trait Backend: Send + Sync {
             Platform::MacOs => Vec::new(),
         }
     }
+    /// Whether setup may erase a volume that holds data from here. On Linux
+    /// only the packaged /usr/bin/cachedisk with its polkit actions may
+    /// (`packaged_prompt`): any other copy gets polkit's generic password
+    /// prompt, which does not say that it erases, so erasing is left to a
+    /// terminal.
+    fn may_erase(&self) -> bool {
+        true
+    }
     /// Whether a new drive may be mounted at this folder (Linux, macOS):
     /// what is wrong with it, if anything. cachedisk setup checks it again.
     fn check_mount_folder(&self, at: &str) -> Result<(), String> {
@@ -553,6 +561,18 @@ pub fn find_cachedisk() -> PathBuf {
     } else {
         PathBuf::from(exe)
     }
+}
+
+/// Where the Linux packages put cachedisk, and its polkit actions.
+pub const PACKAGED_CACHEDISK: &str = "/usr/bin/cachedisk";
+pub const POLKIT_ACTIONS: &str = "/usr/share/polkit-1/actions/io.github.zaidqureshi.cachedisk.policy";
+
+/// Whether pkexec asks with cachedisk's own password prompts for `program`,
+/// which say what each change does: only for the packaged program with its
+/// polkit actions in place. Any other copy (from the release archive, say)
+/// gets polkit's generic prompt, which names the program instead.
+pub fn packaged_prompt(program: &Path) -> bool {
+    program == Path::new(PACKAGED_CACHEDISK) && Path::new(POLKIT_ACTIONS).is_file()
 }
 
 /// Where cachedisk installs itself on Windows.
@@ -823,6 +843,10 @@ impl Backend for System {
     fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
         let request = format!("name = {}\n", d.name);
         crate::elevate::run_with_request(&self.cachedisk, "grow", &[&d.name], &request, progress)
+    }
+
+    fn may_erase(&self) -> bool {
+        self.platform() != Platform::Linux || packaged_prompt(&self.cachedisk)
     }
 
     fn file_systems(&self) -> Vec<FileSystem> {
@@ -2059,6 +2083,13 @@ mod tests {
             ..linux
         };
         assert_eq!(setup_command(&kept, Platform::Linux), "setup");
+    }
+
+    #[test]
+    fn only_the_packaged_cachedisk_gets_its_own_password_prompts() {
+        assert!(!packaged_prompt(Path::new("/home/me/cachedisk-v1.0.0-linux-x86_64/cachedisk")));
+        assert!(!packaged_prompt(Path::new("/usr/local/bin/cachedisk")));
+        assert_eq!(packaged_prompt(Path::new(PACKAGED_CACHEDISK)), Path::new(POLKIT_ACTIONS).is_file());
     }
 
     #[test]

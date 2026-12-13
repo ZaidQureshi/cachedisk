@@ -481,6 +481,23 @@ pub(super) fn setup(r: &SetupRequest, erase_command: bool) -> Result<String, Str
     result
 }
 
+/// Whether setup may erase a volume that holds data, and if not, what
+/// would. Through pkexec, only setup-erase erases it, as its password
+/// prompt says so, and only the packaged /usr/bin/cachedisk gets that
+/// prompt (`own_prompt`): from any other copy erasing is left to sudo in a
+/// terminal. From a terminal, the request's erase lines decide.
+fn erase_rule(through_pkexec: bool, erase_command: bool, own_prompt: bool) -> (bool, &'static str) {
+    match (through_pkexec, erase_command, own_prompt) {
+        (false, _, _) | (true, true, true) => (true, ""),
+        (true, false, _) => (false, "erasing it needs cachedisk setup-erase"),
+        (true, true, false) => (
+            false,
+            "only the packaged /usr/bin/cachedisk erases it through pkexec, as only its password prompt says so: \
+             erase it with sudo cachedisk setup-erase in a terminal",
+        ),
+    }
+}
+
 fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> Result<String, String> {
     step("Checking the request");
     must_be_root()?;
@@ -585,10 +602,7 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
     // What the volume holds, looked at here (not as the request says).
     let state = format::read_image(&*nas);
     drop(nas);
-    // Plain setup through pkexec erases nothing that holds data: its
-    // password prompt does not say that it would.
-    let may_erase = erase_command || !accounts::through_pkexec();
-    let erase_needs = "erasing it needs cachedisk setup-erase";
+    let (may_erase, erase_needs) = erase_rule(accounts::through_pkexec(), erase_command, accounts::own_prompt());
     let new_volume = match state {
         Ok(ImageState::Formatted { header, .. }) if !r.format => {
             if header.flags & format::IMAGE_DIRTY != 0 {
@@ -986,6 +1000,20 @@ pub(super) fn grow(r: &NameRequest) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn through_pkexec_only_the_packaged_setup_erase_erases() {
+        // From a terminal (sudo), the request decides.
+        assert!(erase_rule(false, false, false).0);
+        assert!(erase_rule(false, true, false).0);
+        // Plain setup's prompt never says that it erases.
+        assert_eq!(erase_rule(true, false, true), (false, "erasing it needs cachedisk setup-erase"));
+        // setup-erase's own prompt does; polkit's generic one may not.
+        assert!(erase_rule(true, true, true).0);
+        let (may, needs) = erase_rule(true, true, false);
+        assert!(!may);
+        assert!(needs.contains("sudo cachedisk setup-erase in a terminal"), "{needs}");
+    }
 
     #[test]
     fn mount_points_stay_out_of_the_systems_folders() {
