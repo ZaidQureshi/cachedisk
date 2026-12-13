@@ -1,16 +1,152 @@
-<img src="docs/icon.svg" alt="" width="96" height="96" align="right">
+<p align="center">
+  <img src="docs/icon.svg" alt="" width="112" height="112">
+</p>
 
-# nasdisk
+<h1 align="center">$disk</h1>
 
-nasdisk gives a computer one ordinary local disk that is really stored on a
-NAS, with a local SSD acting as a transparent read and write cache in front
-of it. The NAS keeps the capacity; the SSD gives you local speed for
-whatever you use most. It runs on Windows, Linux and macOS.
+<p align="center">
+  <strong>The capacity of your NAS, at the speed of your SSD.</strong><br>
+  Said “cache disk”. The program is called <code>nasdisk</code>.
+</p>
 
-All of it runs in user mode, with no third-party kernel driver or kernel
-extension. On Windows, Secure Boot, Memory Integrity (HVCI) and
-anti-cheat software are unaffected. Each system gets the disk through a
-driver it already has:
+<p align="center">
+  <a href="https://github.com/ZaidQureshi/nasdisk/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/ZaidQureshi/nasdisk?include_prereleases&label=release"></a>
+  <a href="https://github.com/ZaidQureshi/nasdisk/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/ZaidQureshi/nasdisk/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="#license"><img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue"></a>
+  <img alt="Windows, Linux, macOS" src="https://img.shields.io/badge/runs%20on-Windows%20%7C%20Linux%20%7C%20macOS-555">
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="docs/install.md">Windows guide</a> ·
+  <a href="docs/linux.md">Linux guide</a> ·
+  <a href="docs/macos.md">macOS guide</a>
+</p>
+
+$disk gives your computer one ordinary local disk that is really stored on
+your NAS. A local SSD sits in front of it as a transparent read and write
+cache, so whatever you use most runs at local speed while the NAS keeps the
+capacity. Put a 10 TB game library on the NAS and play from an SSD a tenth
+the size.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/perf/game-read-dark.svg">
+  <img alt="Reading a whole 154.7 GiB game: from the NAS 273 MiB/s; from the $disk SSD cache 4,274 MiB/s; from a local NTFS SSD 8,882 MiB/s" src="docs/perf/game-read-light.svg" width="760">
+</picture>
+
+- **No kernel driver.** All of it runs in user mode, on drivers your system
+  already has. On Windows, Secure Boot, Memory Integrity (HVCI) and
+  anti-cheat software are unaffected.
+- **Reads at SSD speed** for whatever the cache holds, and **prefetch** loads
+  a game or folder into the cache before you need it.
+- **Writes at SSD speed** with write-back on: a write is done once the SSD's
+  write log has it, and goes to the NAS in the background in an order that
+  keeps the NAS volume a valid crash state at every moment.
+- **Rides out NAS reboots and network drops**: cached reads and writes keep
+  working, and the drive picks the NAS up again when it returns.
+- **TRIM all the way to the NAS**, so deleted files free pool space.
+- **An app** to set drives up, mount, resize and remove them (Windows; on
+  Linux and macOS it lists, mounts and unmounts), and a command line for
+  everything.
+- **Free and open source**, MIT or Apache-2.0.
+
+<p align="center">
+  <img src="app/tests/snapshots/drives.png" alt="The nasdisk app showing its demo drives: Games (G:), mounted, 1.1 TiB used of 8 TiB, a 1 TiB cache on C: 88% filled, 96% of reads from the SSD in the last minute" width="640">
+</p>
+
+## Performance
+
+The question that matters for a cache: once your data is on the SSD, how
+close is reading it through $disk to reading it from a file on that same
+SSD? Every test below compares the two on the same machine and the same
+SSD: the same data, read from $disk's cache, and from the SSD's own file
+system.
+
+### A whole game, from the NAS and from the SSD cache
+
+Call of Duty, 154.7 GiB in 7,525 files, on a $disk drive (Windows, NTFS)
+whose NAS sits behind a 2.5 GbE link:
+
+| | Time | Speed |
+| --- | --- | --- |
+| `nasdisk prefetch` the game into the SSD cache (from the NAS) | 9 min 41 s | 273 MiB/s, the NAS link's speed |
+| Read every file, 8 threads, from the $disk SSD cache | **37 s** | **4,274 MiB/s**, 100% from the SSD |
+| The same files from the same SSD's own NTFS, for comparison | 18 s | 8,882 MiB/s |
+
+After the prefetch every byte came from the SSD, about 15 times as fast as
+the NAS could give it, and half as fast as the SSD's own file system. (The
+first read right after the prefetch took 41 s, at 3,865 MiB/s; the table
+shows two later runs, averaged.) Without prefetch, the first play reads from the NAS
+and fills the cache as it goes; prefetch moves that wait to a time you
+choose.
+
+### Microbenchmarks on Windows
+
+DiskSpd against a 19.9 GiB game file on the $disk drive, all of it in the
+SSD cache, and against a 12.9 GiB file on the same SSD's NTFS, with
+Windows' file cache off (`-Sh`), alternating, 3 rounds of 20 s each after
+5 s of warm-up, medians.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/perf/windows-small-dark.svg">
+  <img alt="Windows, 4 KiB random reads. QD 1: $disk 6.1k IOPS, local SSD 11.8k. QD 4: 22.1k, 47.3k. QD 32: 67.7k, 151k. QD 32 with 4 threads: 99.2k, 505k." src="docs/perf/windows-small-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/perf/windows-large-dark.svg">
+  <img alt="Windows, large reads. 64 KiB random, QD 16, 2 threads: $disk 1,105 MiB/s, local SSD 6,074. 1 MiB sequential, QD 8: 4,057, 10,243. 1 MiB sequential, QD 8, 4 threads: 4,225, 10,775." src="docs/perf/windows-large-light.svg" width="760">
+</picture>
+
+One program reading gets 40 to 52% of the SSD's own speed from the cache,
+and 4 GiB/s for large reads; many threads at once get 18 to 20%. Windows
+reaches the drive through its own iSCSI initiator over one loopback TCP
+connection, and that path, not the SSD, sets the ceiling. Median read
+latency is 0.14 ms at queue depth 1 to 4 (0.07 ms local). This release
+roughly doubled small reads at low queue depths and quadrupled large ones
+over the first version; see the [changelog](CHANGELOG.md).
+
+### Microbenchmarks on Linux
+
+fio against `/dev/nbd0` (a $disk drive whose data is all in the SSD cache)
+and against a file of the same size on the SSD's ext4 file system,
+alternating, 3 rounds of 20 s each after 5 s of warm-up, averages.
+“$disk 0.1.0” is the same test before this release's Linux read path
+(shared work queue, batched replies, CPUs kept out of deep idle).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/perf/linux-small-dark.svg">
+  <img alt="Linux, 4 KiB random reads. Queue depth 4: $disk 0.1.0 9.3k IOPS, $disk 0.2.0 54k, local SSD 83k. Queue depth 32: 119k, 254k, 314k. Four jobs at queue depth 32: 124k, 307k, 844k." src="docs/perf/linux-small-light.svg" width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/perf/linux-large-dark.svg">
+  <img alt="Linux, 1 MiB sequential reads. Queue depth 8: $disk 0.1.0 2,484 MiB/s, $disk 0.2.0 4,831, local SSD 7,038. Four jobs: 1,922, 5,019, 6,499. Buffered: 1,005, 2,316, 2,908." src="docs/perf/linux-large-light.svg" width="760">
+</picture>
+
+One program reading gets 65 to 80% of the SSD's own speed from the cache;
+several programs reading small blocks at once are where a local file
+system still pulls ahead (every request crosses the kernel's NBD driver
+and a socket). `nbd_connections = 4` raises the four-job 1 MiB test to
+6,115 MiB/s, 94% of the local file; see [docs/linux.md](docs/linux.md#speed).
+
+### The machines
+
+| | Windows PC | Linux machine | NAS |
+| --- | --- | --- | --- |
+| CPU | AMD Ryzen 9 9950X3D2, 16 cores / 32 threads | NVIDIA GB10, 20 Arm cores (10 Cortex-X925, 10 Cortex-A725) | AMD Ryzen AI 9 HX PRO 370, 12 cores / 24 threads |
+| Memory | 96 GB DDR5-6000 | 121 GiB usable | 91 GiB usable |
+| SSD | Samsung 9100 PRO 2 TB (PCIe 5.0 NVMe): the cache and the local tests | 1 TB NVMe: the cache and the local tests | L2ARC: 2 × Micron 7450 1.92 TB NVMe |
+| Disks | none besides the SSD | none besides the SSD | ZFS pool of 2 mirrors, each 2 × 14 TB 7,200 rpm SATA HDDs |
+| File systems | Local: NTFS, 4 KiB clusters. $disk drive: NTFS, 16 KiB clusters, 8 TiB, with a 1 TiB cache file and a 32 GiB write log on the local NTFS | Local: ext4. $disk drive: tested as the raw `/dev/nbd0`, its cache file on the same ext4 | A sparse zvol, 64 KiB blocks, shared over iSCSI |
+| OS | Windows 11 Pro 26H2 | Ubuntu 24.04, Linux 6.17 | TrueNAS SCALE 25.10 (Linux 6.12) |
+| Network | 10 GbE (the NAS end is 2.5 GbE) | 2.5 GbE | 2.5 GbE |
+
+Full tables, latencies and how to run the same tests:
+[docs/performance.md](docs/performance.md).
+
+## How it works
 
 ```
  Windows: apps ── NTFS ── Microsoft iSCSI Initiator (inbox) ── 127.0.0.1 ──┐
@@ -27,11 +163,7 @@ initiator; on Linux and macOS it logs in to it with an iSCSI initiator
 built into it. On Linux and macOS nothing listens on a network port; on
 Windows the loopback target listens on 127.0.0.1 only.
 
-## Status
-
-Early software, in daily use by its author on Windows. Version 0.1 has:
-
-- **A read cache** on the SSD: misses are read from the NAS in 64 KiB units
+- **Read cache** on the SSD: misses are read from the NAS in 64 KiB units
   and kept in 256 KiB lines (S3-FIFO eviction). A clean shutdown saves the
   cache map, so the next start is warm.
 - **Write-back** (optional): writes complete once the SSD's write log has
@@ -44,8 +176,8 @@ Early software, in daily use by its author on Windows. Version 0.1 has:
   itself, survives NAS reboots and network drops, hands the drive over
   cleanly at shutdown, restarts after a crash without the drive going
   away, and reports through a status command and its log (on Windows
-  also the event log and alerts).
-- TRIM all the way to the NAS, so deleted files free pool space.
+  also the event log, alerts and an icon by the clock). More:
+  [docs/hardening.md](docs/hardening.md).
 
 | | Windows | Linux | macOS |
 | --- | --- | --- | --- |
@@ -55,24 +187,22 @@ Early software, in daily use by its author on Windows. Version 0.1 has:
 | State | in daily use | experimental: tested in CI and on a real ARM64 machine with a TrueNAS volume, restarts with the drive in use included | experimental: tested in CI on GitHub's macOS 15, 26 and 27 machines (virtual); not yet on a real Mac |
 | Guide | [docs/install.md](docs/install.md) | [docs/linux.md](docs/linux.md) | [docs/macos.md](docs/macos.md) |
 
-Only TrueNAS has been tested as the NAS. More on how the Windows service
-rides out outages, restarts and shutdowns: [docs/hardening.md](docs/hardening.md).
+Only TrueNAS has been tested as the NAS.
 
 ## Install
 
-Download the program for your system from the
-[releases](https://github.com/ZaidQureshi/nasdisk/releases) and follow its
-guide: a zvol and iSCSI share on the NAS, a configuration file, and
-`nasdisk service install`.
+Download from the [releases](https://github.com/ZaidQureshi/nasdisk/releases)
+and follow the guide for your system: a zvol and iSCSI share on the NAS,
+then the app or a configuration file and `nasdisk service install`.
 
-- Windows: `nasdisk-vX.Y.Z-windows-x64.zip`, with a signed `nasdisk.exe`;
-  [docs/install.md](docs/install.md).
-- Linux: `nasdisk-vX.Y.Z-linux-x86_64.tar.gz` or
-  `nasdisk-vX.Y.Z-linux-arm64.tar.gz` (glibc 2.34 or newer);
-  [docs/linux.md](docs/linux.md).
-- macOS: `nasdisk-vX.Y.Z-macos-universal.tar.gz`, one program for Apple
-  silicon and Intel, signed ad hoc (there is no Apple Developer ID yet);
-  [docs/macos.md](docs/macos.md).
+| System | Download | Guide |
+| --- | --- | --- |
+| Windows 10 and 11 (x64) | `nasdisk-vX.Y.Z-windows-x64.zip`: signed `nasdisk.exe` and the app, `nasdisk-app.exe`, which installs both | [docs/install.md](docs/install.md) |
+| Debian, Ubuntu | `nasdisk_X.Y.Z_amd64.deb`, `nasdisk_X.Y.Z_arm64.deb` | [docs/linux.md](docs/linux.md) |
+| Fedora, RHEL, Rocky, Alma | `nasdisk-X.Y.Z-1.x86_64.rpm`, `nasdisk-X.Y.Z-1.aarch64.rpm` | [docs/linux.md](docs/linux.md) |
+| Arch Linux | `nasdisk-X.Y.Z-1-x86_64.pkg.tar.zst`, `nasdisk-X.Y.Z-1-aarch64.pkg.tar.zst` | [docs/linux.md](docs/linux.md) |
+| Any Linux (glibc 2.34+) | `nasdisk-vX.Y.Z-linux-x86_64.tar.gz`, `nasdisk-vX.Y.Z-linux-arm64.tar.gz` | [docs/linux.md](docs/linux.md) |
+| macOS 15+ | `nasdisk-vX.Y.Z-macos-universal.tar.gz`, one program for Apple silicon and Intel, signed ad hoc | [docs/macos.md](docs/macos.md) |
 
 Every download is listed in `SHA256SUMS.txt` and carries a GitHub build
 provenance attestation ([docs/releasing.md](docs/releasing.md) shows how to
@@ -80,7 +210,10 @@ check them).
 
 ## Using it
 
-Everything is driven by one configuration file per drive. On Windows:
+On Windows, the app walks you through adding a drive: the NAS, the
+volume, where the cache goes and how big, the drive letter, and a review
+before anything changes. Everything it does is also a command, and every
+drive is one configuration file:
 
 ```
 name = games
@@ -95,9 +228,8 @@ log_size = 8G                           # 0 for a write-through cache
 chap_secret_file = games-chap.txt       # Windows only: the loopback login
 ```
 
-The Linux and macOS guides show theirs, which are the same but for
-`chap_secret_file`. The main commands (`nasdisk --help` lists them all; on
-Linux and macOS run them with `sudo`):
+The main commands (`nasdisk --help` lists them all; on Linux and macOS run
+them with `sudo`):
 
 ```
 nasdisk list-disks                                   # Windows: find the NAS disk's serial
@@ -113,8 +245,10 @@ nasdisk detach -c games.conf                         # write everything back, re
 `nasdisk serve -c games.conf` serves the disk in a console instead of as a
 service, until Ctrl+C or `nasdisk stop`.
 
-To load a game or a folder into the SSD cache before you use it, so that
-even its first start reads at SSD speed:
+### Prefetch
+
+Load a game or a folder into the SSD cache before you use it, so that even
+its first start reads at SSD speed:
 
 ```
 nasdisk prefetch "G:\SteamLibrary\steamapps\common\Some Game"
@@ -162,6 +296,13 @@ way and says when it is done.
   crash simulator.
 - `crates/nasdisk`: the command-line tool; the Windows, systemd and launchd
   services; and the Linux NBD and macOS NFS front ends.
+- `crates/work-queue`, `crates/aligned-buf`: the shared worker queue the
+  front ends hand requests to, and the sector-aligned buffers reads use.
+- `app/`: the app (egui), a workspace of its own with its own lock file,
+  so the command-line program and the service keep no third-party code.
+- `site/`: the website, built from `docs/` by `site/build.py`.
+- `docs/perf/`: the measured results (`results.json`) and the charts
+  `scripts/perf-charts.py` draws from them.
 - `scripts/`:
   - end-to-end tests of the drive and its service on Linux
     (`e2e-linux-*.sh`, including a machine restart with the drive in use)
@@ -178,14 +319,17 @@ way and says when it is done.
 
 ## Building
 
-Rust 1.81 or newer, no dependencies outside the standard library. On
+Rust 1.81 or newer for the program and the service, with no dependencies
+outside the standard library; the app (`app/`) needs Rust 1.95 and egui. On
 Windows, the MSVC toolchain and the Visual Studio Build Tools (C++ workload)
 are needed; on macOS, the Xcode command line tools.
 
 ```
 cargo build --release
 cargo test
+(cd app && cargo build --release)
 scripts/e2e-libiscsi.sh     # Linux, with the libiscsi tools installed
+scripts/package-linux.sh target/release/nasdisk 0.2.0 x86_64 dist   # .deb, .rpm, Arch
 ```
 
 The tests include end-to-end runs of `nasdisk serve` (Linux): a small

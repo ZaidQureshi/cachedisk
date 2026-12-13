@@ -1,8 +1,48 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## Unreleased
 
-First public release.
+- Steam games: `nasdisk games` lists the Steam games on the drives being
+  served, most recently played first, with each game's size and how much
+  of it is on the SSD; `nasdisk prefetch --game NAME` (a name or a Steam
+  app id) loads one with its workshop items and shader cache (and its
+  Proton prefix on Linux). Libraries are found on the drives themselves,
+  without Steam, a sign-in or the registry. `--drive NAME` picks a drive
+  by name for `games` and `prefetch`.
+- The app prefetches: a Prefetch card on a drive's Manage screen lists
+  its Steam games, each with a bar of how much is on the SSD and a
+  Prefetch button, prefetches a folder chosen from the drive, and shows
+  the job with Cancel. The icon by the clock shows a prefetch under way
+  and says when a game is on the SSD.
+
+## 0.2.0
+
+The first published release. (Version 0.1.0 was tagged but never
+published; everything in it is here.)
+
+- Faster cached reads on Windows: the cache file is read with several
+  requests in flight, answers that are ready together go out in one send
+  (`tcp_coalesce_us`), sends are cut at 256 KiB (`tcp_send_chunk`), and
+  the loopback connection gets an 8 MiB send buffer. 4 KiB reads at queue
+  depth 4 went from about 12,000 to 25,000 a second, 1 MiB reads from
+  about 1,000 to 4,400 MiB/s.
+- Faster cached reads on Linux and macOS: one shared work queue that wakes
+  the most recently idle thread, small replies batched into one send, a
+  4 MiB send buffer on each NBD connection, 32 NBD workers, and on Linux
+  the CPUs kept out of their deep idle states while requests are in
+  flight (`cpu_latency_us`). 4 KiB reads at queue depth 4 went from 9,300
+  to 54,000 a second, 1 MiB reads from 2,500 to
+  4,800 MiB/s.
+- Settings for several connections: `nbd_connections` (Linux, kernel to
+  serve) and `iscsi_connections` (MC/S, Windows' initiator to serve); both
+  default to 1.
+- Linux packages: .deb (Debian, Ubuntu), .rpm (Fedora, RHEL and its
+  rebuilds) and Arch Linux packages, installed and run on each of those
+  distributions before a release is drafted. A packaged nasdisk's service
+  runs /usr/bin/nasdisk, so package upgrades reach it.
+- `scripts/speed-linux.sh`: the cached-read speed test on Linux, against
+  a RAM disk target or a real NAS volume.
+- Performance results in the README and on the website.
 
 - User-mode iSCSI target on 127.0.0.1 for the Windows inbox initiator; no
   kernel driver.
@@ -16,10 +56,7 @@ First public release.
   cache ahead of use; the service fetches it in the background at the
   NAS's lowest priority and keeps it like data used often. Ranges come
   from NTFS on Windows and from ext4 and XFS on Linux; elsewhere the files
-  are read through. `nasdisk games` lists the Steam games on the drives
-  with how much of each is on the SSD, and `prefetch --game` loads one; the
-  app does both on a drive's Manage screen, and the icon by the clock
-  shows the job and says when a game is on the SSD.
+  are read through.
 - Linux client (experimental): an iSCSI initiator built into nasdisk, the
   drive as `/dev/nbdN` through the kernel's NBD driver, and a systemd
   service; builds for x86_64 and arm64.

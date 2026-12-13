@@ -83,6 +83,41 @@
 </div>
 </section>
 
+<section id="performance" class="wrap section">
+<div class="section-head">
+<p class="eyebrow">Performance</p>
+<h2>Many times your NAS's speed, about half your SSD's.</h2>
+<p class="body2 lede-narrow">Every test reads the same data two ways on the same machine: from $disk's SSD cache, and from a file on that SSD's own file system.</p>
+</div>
+<div class="perf-hero">
+<div class="stat"><span class="eyebrow">Call of Duty, 154.7 GiB</span><span class="stat-value">37 s</span><span class="glance-note">to read every file from the SSD cache, at 4,274 MiB/s. Fetching it from the NAS took 9 min 41 s.</span></div>
+<div class="stat"><span class="eyebrow">Prefetch</span><span class="stat-value">15&times;</span><span class="glance-note">faster than the NAS link, once <span class="inline-code">{{cmd}} prefetch</span> has loaded the game into the cache.</span></div>
+<div class="stat"><span class="eyebrow">Against the SSD itself</span><span class="stat-value">40&ndash;81%</span><span class="glance-note">of reading the same data from the SSD&rsquo;s own file system, for one program reading (Windows 40&ndash;52%, Linux 65&ndash;81%).</span></div>
+</div>
+<figure class="chart">{{chart_game_read}}</figure>
+<div class="chart-grid">
+<figure class="chart">{{chart_windows_small}}</figure>
+<figure class="chart">{{chart_windows_large}}</figure>
+<figure class="chart">{{chart_linux_small}}</figure>
+<figure class="chart">{{chart_linux_large}}</figure>
+</div>
+<div class="table-box">
+<table class="t specs">
+<thead><tr><th scope="col"><span class="skip">Part</span></th><th scope="col">Windows PC</th><th scope="col">Linux machine</th><th scope="col">NAS</th></tr></thead>
+<tbody>
+<tr><th scope="row">CPU</th><td>AMD Ryzen 9 9950X3D2, 16 cores / 32 threads</td><td>NVIDIA GB10, 20 Arm cores (10 Cortex-X925, 10 Cortex-A725)</td><td>AMD Ryzen AI 9 HX PRO 370, 12 cores / 24 threads</td></tr>
+<tr><th scope="row">Memory</th><td>96 GB DDR5-6000</td><td>121 GiB usable</td><td>91 GiB usable</td></tr>
+<tr><th scope="row">SSD</th><td>Samsung 9100 PRO 2 TB (PCIe 5.0 NVMe): the cache and the local tests</td><td>1 TB NVMe: the cache and the local tests</td><td>L2ARC: 2 × Micron 7450 1.92 TB NVMe</td></tr>
+<tr><th scope="row">Disks</th><td>none besides the SSD</td><td>none besides the SSD</td><td>ZFS pool of 2 mirrors, each 2 × 14 TB 7,200 rpm SATA HDDs</td></tr>
+<tr><th scope="row">File systems</th><td>Local: NTFS, 4 KiB clusters. $disk drive: NTFS, 16 KiB clusters, 8 TiB, with a 1 TiB cache file and a 32 GiB write log on the local NTFS</td><td>Local: ext4. $disk drive: tested as the raw <span class="inline-code">/dev/nbd0</span>, its cache file on the same ext4</td><td>A sparse zvol, 64 KiB blocks, shared over iSCSI</td></tr>
+<tr><th scope="row">OS</th><td>Windows 11 Pro 26H2</td><td>Ubuntu 24.04, Linux 6.17</td><td>TrueNAS SCALE 25.10 (Linux 6.12)</td></tr>
+<tr><th scope="row">Network</th><td>10 GbE (the NAS end is 2.5 GbE)</td><td>2.5 GbE</td><td>2.5 GbE</td></tr>
+</tbody>
+</table>
+</div>
+<p class="body2">How each test ran, with latencies and the full tables: <a class="underlined" href="{{root}}docs/performance/">Performance</a>.</p>
+</section>
+
 <section id="questions" class="wrap section">
 <div class="section-head">
 <p class="eyebrow">Before you trust it</p>
@@ -134,7 +169,7 @@
 <div class="step">
 <span class="step-n">2</span>
 <h3>Download $disk</h3>
-<p class="body2">One program per system. The Windows program is signed, and every download is listed in SHA256SUMS.txt with a GitHub build provenance attestation.</p>
+<p class="body2">One download per system, and .deb, .rpm and Arch packages for Linux. The Windows program is signed, and every download is listed in SHA256SUMS.txt with a GitHub build provenance attestation.</p>
 <div class="actions">
 <a class="btn btn-ghost" href="{{releases_url}}">Windows</a>
 <a class="btn btn-ghost" href="{{releases_url}}">Linux</a>
@@ -144,7 +179,7 @@
 <div class="step">
 <span class="step-n">3</span>
 <h3>Add the drive</h3>
-<p class="body2">Write one configuration file and run a few commands. From then on a service serves the drive from boot.</p>
+<p class="body2">On Windows, the app walks you through it and installs $disk. Or write one configuration file and run a few commands. From then on a service serves the drive from boot.</p>
 </div>
 </div>
 <div class="codes">
