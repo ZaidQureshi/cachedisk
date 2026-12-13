@@ -81,7 +81,9 @@ jobs:
             for _ in $(seq 50); do pkaction > /dev/null 2>&1 && break; sleep 0.2; done
             pkaction | grep '^io\.github\.zaidqureshi\.cachedisk\.' | sort
             test "$(pkaction | grep -c '^io\.github\.zaidqureshi\.cachedisk\.')" = 10
-            pkaction --verbose --action-id io.github.zaidqureshi.cachedisk.setup
+            # (polkit 0.105, on Ubuntu 22.04, exits 1 after printing it.)
+            pkaction --verbose --action-id io.github.zaidqureshi.cachedisk.setup | tee /dev/stderr |
+              grep -q 'org.freedesktop.policykit.exec.path -> /usr/bin/cachedisk'
             # The window opens and draws, on a display without a screen: an
             # X11 one (Xvfb), or where there is none (EL 10), a Wayland one
             # (GNOME's mutter, headless, through wlheadless-run).
@@ -118,8 +120,11 @@ jobs:
             cachedisk --help > /dev/null
             rpm -qi cachedisk cachedisk-app
             rpm -V cachedisk cachedisk-app
-            dnf install -y desktop-file-utils dbus-daemon mesa-vulkan-drivers mesa-libEGL \
+            dnf install -y desktop-file-utils dbus-daemon mesa-libEGL \
               mesa-dri-drivers libX11 libX11-xcb libXcursor libXi libxkbcommon-x11
+            # Rocky 9 has no Vulkan drivers for ARM64: the app then draws
+            # with OpenGL ES.
+            dnf install -y mesa-vulkan-drivers || echo "no Vulkan drivers here"
             # EL 10 has no Xvfb; its stand-in runs a headless Wayland desktop.
             dnf install -y xorg-x11-server-Xvfb || dnf install -y xwayland-run mutter ||
               dnf install -y --enablerepo=crb xwayland-run mutter
