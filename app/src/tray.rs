@@ -7,7 +7,7 @@ pub use crate::icon::Icon;
 use crate::model::{DriveInfo, Status};
 use crate::view::{self, drive_view, Health};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A drive in the tray's menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -453,6 +453,25 @@ impl Settings {
                 .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")))?
         };
         Some(dir.join("cachedisk").join("app.conf"))
+    }
+
+    /// Moves the settings nasdisk (as cachedisk was called up to 0.2) saved,
+    /// `nasdisk/app.conf` in the same settings folder, to [`Settings::path`],
+    /// unless settings are there already.
+    pub fn move_old() {
+        let Some(path) = Settings::path() else { return };
+        let Some(old) = path.parent().and_then(Path::parent).map(|d| d.join("nasdisk").join("app.conf")) else {
+            return;
+        };
+        if path.exists() || !old.is_file() {
+            return;
+        }
+        if path.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::rename(&old, &path).is_ok() {
+            // The folder goes too, unless it holds something else.
+            if let Some(dir) = old.parent() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
     }
 
     /// The settings saved, or the defaults.

@@ -83,6 +83,11 @@ fn main() {
         }
         return;
     }
+    // Settings this account kept while cachedisk was called nasdisk (up to
+    // 0.2) move once.
+    if !demo && !smoke_test {
+        cachedisk_app::backend::move_nasdisk_settings();
+    }
     if tray {
         run_tray(backend, demo, restart, smoke_test);
         return;

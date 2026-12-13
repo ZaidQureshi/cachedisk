@@ -139,6 +139,17 @@ pub struct TrayState {
 pub trait Backend: Send + Sync {
     /// The drives installed on this computer.
     fn drives(&self) -> Result<Vec<DriveInfo>, String>;
+    /// The same, with the names of the drives set up while cachedisk was
+    /// called nasdisk (up to 0.2), which [`Backend::migrate`] moves.
+    fn drive_list(&self) -> Result<DriveList, String> {
+        self.drives().map(|drives| DriveList { drives, nasdisk_drives: Vec::new() })
+    }
+    /// Moves the drives set up by nasdisk to cachedisk (`cachedisk
+    /// migrate`), telling `progress` each step as it starts, and this
+    /// account's settings for the app with them.
+    fn migrate(&self, _progress: &dyn Fn(&str)) -> Result<String, String> {
+        Err("nothing that nasdisk set up is left to move".into())
+    }
     /// A drive's status file, read again.
     fn status(&self, path: &str) -> Result<Status, String>;
     /// Where a cache could go.
@@ -347,6 +358,18 @@ pub fn install_folder_text() -> String {
     }
 }
 
+/// Moves this account's settings for the app from where nasdisk (up to
+/// 0.2) kept them, once: its `app.conf` and, on Windows, the entry that
+/// started its icon by the clock at sign-in, once nasdisk's program is gone
+/// (`cachedisk migrate` takes it away): the installed app's icon starts
+/// instead, if nasdisk's did. Runs as the app starts, as this account (the
+/// migrate itself may run as another administrator).
+pub fn move_nasdisk_settings() {
+    crate::tray::Settings::move_old();
+    #[cfg(windows)]
+    let _ = crate::tray_windows::move_old_start_at_sign_in(&install_folder().join("cachedisk-app.exe"));
+}
+
 /// Whether two paths name the same folder.
 fn same_folder(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -411,10 +434,32 @@ fn volume_from(v: FoundVolume) -> NasVolume {
 
 impl Backend for System {
     fn drives(&self) -> Result<Vec<DriveInfo>, String> {
+        self.drive_list().map(|l| l.drives)
+    }
+
+    fn drive_list(&self) -> Result<DriveList, String> {
         let text = self.run(&["drives", "--json"])?;
-        let list: DriveList =
-            serde_json::from_str(&text).map_err(|e| format!("cannot read what cachedisk drives printed: {e}"))?;
-        Ok(list.drives)
+        serde_json::from_str(&text).map_err(|e| format!("cannot read what cachedisk drives printed: {e}"))
+    }
+
+    fn migrate(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
+        // Read first: nasdisk's icon by the clock takes its sign-in entry
+        // away once its program is gone.
+        #[cfg(windows)]
+        let tray_was_on = crate::tray_windows::old_starts_at_sign_in();
+        let done = crate::elevate::run_with_request(&self.cachedisk, "migrate", "", progress)?;
+        move_nasdisk_settings();
+        #[cfg(windows)]
+        {
+            let app = install_folder().join("cachedisk-app.exe");
+            if tray_was_on && app.is_file() {
+                return Ok(match crate::tray_windows::show(Some(&app)) {
+                    Ok(()) => format!("{done}; its icon is by the clock"),
+                    Err(e) => format!("{done}; its icon by the clock did not start: {e}"),
+                });
+            }
+        }
+        Ok(done)
     }
 
     fn status(&self, path: &str) -> Result<Status, String> {

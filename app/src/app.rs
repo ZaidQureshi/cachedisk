@@ -7,7 +7,7 @@
 
 use crate::backend::{Backend, CacheChange, Contents, Install, NasAddress, NasVolume, Plan, TrayState};
 use crate::icon;
-use crate::model::{DriveInfo, LocalDisk, Status};
+use crate::model::{DriveInfo, DriveList, LocalDisk, Status};
 use crate::theme;
 use crate::view::{self, drive_view, Bar, DriveView, Health};
 use eframe::egui::{
@@ -42,6 +42,8 @@ enum Job {
     /// Install; and show the icon by the clock?
     Install(bool),
     Uninstall,
+    /// Move the drives set up by nasdisk to cachedisk.
+    Migrate,
     /// The icon by the clock: its settings, read again.
     Tray,
     ShowTray(bool),
@@ -50,7 +52,7 @@ enum Job {
 
 /// What comes back.
 enum Reply {
-    Drives(Result<Vec<DriveInfo>, String>),
+    Drives(Result<DriveList, String>),
     Statuses(Vec<(String, Result<Status, String>)>),
     LocalDisks(Result<Vec<LocalDisk>, String>),
     Changed {
@@ -74,6 +76,7 @@ enum Reply {
     InstallState(Option<Install>),
     Installed(Result<String, String>),
     Uninstalled(Result<String, String>),
+    Migrated(Result<String, String>),
     /// The icon by the clock's settings: read again, or after a change
     /// (and why the change failed).
     Tray {
@@ -81,14 +84,14 @@ enum Reply {
         change: bool,
         failed: Option<String>,
     },
-    /// A step of a set up, remove, resize, grow, install or uninstall has
-    /// started.
+    /// A step of a set up, remove, resize, grow, install, uninstall or
+    /// migrate has started.
     Progress(String),
 }
 
 fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str)) -> Reply {
     match job {
-        Job::Drives => Reply::Drives(b.drives()),
+        Job::Drives => Reply::Drives(b.drive_list()),
         Job::Statuses(list) => Reply::Statuses(list.into_iter().map(|(name, path)| (name, b.status(&path))).collect()),
         Job::LocalDisks => Reply::LocalDisks(b.local_disks()),
         Job::Mount(d) => Reply::Changed { result: b.mount(&d), drive: d.name },
@@ -108,6 +111,7 @@ fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str)) -> Reply {
             },
         })),
         Job::Uninstall => Reply::Uninstalled(b.uninstall(progress)),
+        Job::Migrate => Reply::Migrated(b.migrate(progress)),
         Job::Tray => Reply::Tray { state: b.tray_state(), change: false, failed: None },
         Job::ShowTray(on) => {
             let failed = b.show_tray(on).err();
@@ -283,6 +287,10 @@ pub struct App {
     /// Refresh by itself (off in tests, where time stands still).
     live: bool,
     drives: Vec<DriveInfo>,
+    /// The drives set up while cachedisk was called nasdisk, still to move.
+    nasdisk_drives: Vec<String>,
+    /// Moving them: under way, or failed.
+    migrating: AppChange,
     loaded: bool,
     error: Option<String>,
     local_disks: Option<Result<Vec<LocalDisk>, String>>,
@@ -342,6 +350,8 @@ impl App {
             windows,
             live,
             drives: Vec::new(),
+            nasdisk_drives: Vec::new(),
+            migrating: AppChange::default(),
             loaded: false,
             error: None,
             local_disks: None,
@@ -384,8 +394,9 @@ impl App {
                     self.drives_pending = false;
                     self.loaded = true;
                     match r {
-                        Ok(d) => {
-                            self.drives = d;
+                        Ok(l) => {
+                            self.drives = l.drives;
+                            self.nasdisk_drives = l.nasdisk_drives;
                             self.error = None;
                         }
                         Err(e) => self.error = Some(e),
@@ -459,6 +470,20 @@ impl App {
                             self.refresh();
                         }
                     }
+                }
+                Reply::Migrated(r) => {
+                    match r {
+                        Ok(t) => {
+                            self.message = Some(Message { text: format!("Done: {t}."), error: false });
+                            self.migrating = AppChange::default();
+                            self.progress.clear();
+                            // It may have installed the app, and shown its icon.
+                            self.install_asked = false;
+                        }
+                        Err(e) => self.migrating = AppChange { error: Some(e), ..AppChange::default() },
+                    }
+                    self.drives_pending = false;
+                    self.refresh();
                 }
                 Reply::Progress(step) => self.progress.push(step),
                 Reply::SetUp(r) => {
@@ -721,18 +746,21 @@ impl App {
             });
             return;
         }
+        self.migrate_card(ui, theme);
         if self.drives.is_empty() {
-            card(ui, theme, |ui| {
-                ui.label(RichText::new("No drives yet").family(theme::semibold()).size(17.0));
-                ui.label(
-                    "A drive is a volume on your NAS that this computer uses like a disk of its own, with a \
-                     cache on its SSD that makes it fast.",
-                );
-                ui.add_space(4.0);
-                if primary(ui, theme, "Add a drive").clicked() {
-                    self.open_add();
-                }
-            });
+            if self.nasdisk_drives.is_empty() && !self.migrating.running {
+                card(ui, theme, |ui| {
+                    ui.label(RichText::new("No drives yet").family(theme::semibold()).size(17.0));
+                    ui.label(
+                        "A drive is a volume on your NAS that this computer uses like a disk of its own, with a \
+                         cache on its SSD that makes it fast.",
+                    );
+                    ui.add_space(4.0);
+                    if primary(ui, theme, "Add a drive").clicked() {
+                        self.open_add();
+                    }
+                });
+            }
             return;
         }
         let now = self.worker.backend.now();
@@ -751,6 +779,59 @@ impl App {
             Some(Action::Unmount(name)) => self.change(&name, false),
             Some(Action::Manage(name)) => self.screen = Screen::Manage(name),
             None => {}
+        }
+    }
+
+    /// Drives set up while cachedisk was called nasdisk (up to 0.2): the app
+    /// manages them once `cachedisk migrate` has moved them.
+    fn migrate_card(&mut self, ui: &mut Ui, theme: Theme) {
+        let c = &self.migrating;
+        if self.nasdisk_drives.is_empty() && !c.running && c.error.is_none() {
+            return;
+        }
+        let names: Vec<&str> = self.nasdisk_drives.iter().map(String::as_str).collect();
+        let one = names.len() == 1;
+        let mut go = false;
+        card(ui, theme, |ui| {
+            let title = if one { "Move a drive from nasdisk" } else { "Move drives from nasdisk" };
+            ui.label(RichText::new(title).family(theme::semibold()).size(16.0));
+            if !names.is_empty() {
+                let (it, each) = if one { ("it", "it is") } else { ("them", "each is") };
+                ui.label(format!(
+                    "$disk was called nasdisk up to version 0.2, and nasdisk set up {} {}. Move {it} to $disk to \
+                     manage {it} here: {each} unmounted for a moment and comes back {}, with everything on it, and \
+                     nasdisk's program is removed. Close programs that use {} first. {}",
+                    if one { "the drive" } else { "the drives" },
+                    list_names(&names),
+                    if self.windows { "at the same letter" } else { "where it was mounted" },
+                    if one { "the drive" } else { "the drives" },
+                    if self.windows {
+                        "Windows asks for an administrator's permission once."
+                    } else {
+                        "It asks for administrator permission once."
+                    }
+                ));
+            }
+            steps(ui, theme, &self.progress, c.running, c.error.is_some());
+            if let Some(e) = &c.error {
+                ui.colored_label(theme::danger(theme), capitalized(e));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let label = if c.error.is_some() { "Try again" } else { "Move to $disk" };
+                go = ui.add_enabled(!c.running, primary_button(theme, label)).clicked();
+                if c.running && self.progress.is_empty() {
+                    ui.spinner();
+                    ui.label("Waiting for permission\u{2026}");
+                }
+            });
+        });
+        ui.add_space(10.0);
+        if go {
+            self.migrating = AppChange { running: true, ..AppChange::default() };
+            self.progress.clear();
+            self.message = None;
+            self.worker.send(Job::Migrate);
         }
     }
 
@@ -2227,7 +2308,8 @@ fn list_names(names: &[&str]) -> String {
 /// The first letter in capitals, but for cachedisk's own name (and its
 /// services' names), which stays as it is written.
 fn capitalized(s: &str) -> String {
-    if s.starts_with("cachedisk") {
+    // Names of programs and services stay as they are written.
+    if s.starts_with("cachedisk") || s.starts_with("nasdisk") {
         return s.to_string();
     }
     let mut c = s.chars();

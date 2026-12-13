@@ -7,7 +7,7 @@
 
 use cachedisk_app::app::Screen;
 use cachedisk_app::backend::{Backend, CacheChange, Demo, Install, NasAddress, NasVolume, Plan, TrayState};
-use cachedisk_app::model::{DriveInfo, LocalDisk, Status};
+use cachedisk_app::model::{DriveInfo, DriveList, LocalDisk, Status};
 use cachedisk_app::{theme, App};
 use eframe::egui::{self, accesskit::Role, Theme};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -219,6 +219,108 @@ impl Backend for LoginFails {
     fn windows(&self) -> bool {
         true
     }
+}
+
+/// A computer where nasdisk 0.2 set up the drive games: migrate moves it,
+/// or is refused while a program has it open.
+struct FromNasdisk {
+    demo: Demo,
+    moved: AtomicBool,
+    refused: bool,
+}
+
+impl FromNasdisk {
+    fn new(refused: bool) -> FromNasdisk {
+        FromNasdisk { demo: Demo::at(NOW, true), moved: AtomicBool::new(false), refused }
+    }
+}
+
+impl Backend for FromNasdisk {
+    fn drives(&self) -> Result<Vec<DriveInfo>, String> {
+        let moved = self.moved.load(Ordering::SeqCst);
+        Ok(self.demo.drives()?.into_iter().filter(|d| moved && d.name == "games").collect())
+    }
+    fn drive_list(&self) -> Result<DriveList, String> {
+        let nasdisk_drives = if self.moved.load(Ordering::SeqCst) { Vec::new() } else { vec!["games".to_string()] };
+        Ok(DriveList { drives: self.drives()?, nasdisk_drives })
+    }
+    fn migrate(&self, progress: &dyn Fn(&str)) -> Result<String, String> {
+        progress("Looking for what nasdisk set up");
+        progress("Stopping games (nasdisk-games)");
+        if self.refused {
+            return Err("nasdisk-games refused to stop: explorer.exe has G:\\ open. Close it and stop again \
+                        (everything is as it was before)"
+                .into());
+        }
+        progress("Moving C:\\ProgramData\\nasdisk to C:\\ProgramData\\cachedisk");
+        self.moved.store(true, Ordering::SeqCst);
+        Ok("the drive games runs as cachedisk-games".into())
+    }
+    fn status(&self, path: &str) -> Result<Status, String> {
+        self.demo.status(path)
+    }
+    fn local_disks(&self) -> Result<Vec<LocalDisk>, String> {
+        self.demo.local_disks()
+    }
+    fn mount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.demo.mount(d)
+    }
+    fn unmount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.demo.unmount(d)
+    }
+    fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
+        self.demo.allow_mount(d)
+    }
+    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
+        self.demo.find_volumes(nas)
+    }
+    fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.demo.set_up(plan, progress)
+    }
+    fn remove(&self, d: &DriveInfo, delete_cache: bool, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.demo.remove(d, delete_cache, progress)
+    }
+    fn resize_cache(&self, d: &DriveInfo, c: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.demo.resize_cache(d, c, progress)
+    }
+    fn grow(&self, d: &DriveInfo, progress: &dyn Fn(&str)) -> Result<String, String> {
+        self.demo.grow(d, progress)
+    }
+    fn now(&self) -> u64 {
+        self.demo.now()
+    }
+    fn windows(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_drive_nasdisk_set_up_moves_to_cachedisk() {
+    let mut h = harness_with(Arc::new(FromNasdisk::new(false)), Theme::Light);
+    h.run();
+    assert!(has(&h, "Move a drive from nasdisk"));
+    assert!(has(&h, "nasdisk set up the drive games. Move it to $disk"));
+    assert!(has(&h, "comes back at the same letter"));
+    assert!(!has(&h, "No drives yet"), "a drive to move is not no drive");
+    snapshot(&mut h, "drives-migrate");
+    h.get_by_label("Move to $disk").click();
+    h.run();
+    assert!(has(&h, "Done: the drive games runs as cachedisk-games."));
+    assert!(!has(&h, "Move a drive from nasdisk"));
+    assert!(has(&h, "Games (G:)"), "the drive is listed once moved");
+}
+
+#[test]
+fn a_move_that_is_refused_says_why() {
+    let mut h = harness_with(Arc::new(FromNasdisk::new(true)), Theme::Light);
+    h.run();
+    h.get_by_label("Move to $disk").click();
+    h.run();
+    assert!(has(&h, "nasdisk-games refused to stop: explorer.exe has G:\\ open"));
+    assert!(has(&h, "Stopping games (nasdisk-games)"));
+    assert!(has(&h, "(everything is as it was before)"));
+    assert!(has(&h, "Try again"));
+    snapshot(&mut h, "drives-migrate-refused");
 }
 
 #[test]

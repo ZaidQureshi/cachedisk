@@ -5,9 +5,14 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 
 /// `cachedisk drives --json`.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct DriveList {
     pub drives: Vec<DriveInfo>,
+    /// The drives set up while cachedisk was called nasdisk (up to 0.2),
+    /// which `cachedisk migrate` moves: their names. Older cachedisk
+    /// programs do not say.
+    #[serde(default)]
+    pub nasdisk_drives: Vec<String>,
 }
 
 /// One drive installed as a service.
@@ -276,6 +281,13 @@ mod tests {
         assert_eq!(list.drives[0].name, "x");
         assert!(list.drives[0].status.is_none());
         assert!(list.drives[0].volumes.is_empty());
+        assert!(list.nasdisk_drives.is_empty());
+    }
+
+    #[test]
+    fn lists_the_drives_nasdisk_set_up() {
+        let list: DriveList = serde_json::from_str(r#"{"drives": [], "nasdisk_drives": ["games", "media"]}"#).unwrap();
+        assert_eq!(list.nasdisk_drives, ["games", "media"]);
     }
 
     #[test]

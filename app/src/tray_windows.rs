@@ -416,6 +416,45 @@ fn run_command(exe: &Path) -> String {
     format!("\"{}\" --tray", exe.display())
 }
 
+/// The program a Run value's command runs: the first word, or what the
+/// first quotes hold.
+fn command_program(command: &str) -> &str {
+    let c = command.trim_start();
+    match c.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => c.split_whitespace().next().unwrap_or(c),
+    }
+}
+
+/// The Run value of nasdisk's tray (as cachedisk was called up to 0.2).
+const OLD_RUN_VALUE: &str = "nasdisk";
+
+/// Whether nasdisk's tray starts when this account signs in.
+pub fn old_starts_at_sign_in() -> bool {
+    starts(RUN_KEY, APPROVED_KEY, OLD_RUN_VALUE)
+}
+
+/// Takes nasdisk's Run value away once the program it runs is gone
+/// (`cachedisk migrate` removed it), and has the tray of `app` start at
+/// sign-in instead if nasdisk's did and nothing is set for it yet.
+pub fn move_old_start_at_sign_in(app: &Path) -> Result<(), String> {
+    move_run_value(RUN_KEY, APPROVED_KEY, OLD_RUN_VALUE, RUN_VALUE, app)
+}
+
+fn move_run_value(run_key: &str, approved_key: &str, old: &str, new: &str, app: &Path) -> Result<(), String> {
+    let Some(command) = reg_text(run_key, old) else { return Ok(()) };
+    if Path::new(command_program(&command)).is_file() {
+        // nasdisk is still installed: not moved yet.
+        return Ok(());
+    }
+    if starts(run_key, approved_key, old) && app.is_file() && reg_text(run_key, new).is_none() {
+        reg_set_text(run_key, new, &run_command(app))?;
+        reg_delete(approved_key, new)?;
+    }
+    reg_delete(run_key, old)?;
+    reg_delete(approved_key, old)
+}
+
 /// Has `exe --tray` start when this account signs in (`None`: stops that).
 /// Turning it on also clears a mark under Startup apps that turned it off.
 pub fn set_start_at_sign_in(exe: Option<&Path>) -> Result<(), String> {
@@ -1475,6 +1514,53 @@ mod tests {
         // Deleting what is not there is fine.
         reg_delete(&run, &value).unwrap();
         let k = wide(KEY);
+        // SAFETY: a NUL-terminated key name.
+        unsafe { windows_sys::Win32::System::Registry::RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr()) };
+    }
+
+    #[test]
+    fn nasdisk_s_sign_in_entry_moves_once_its_program_is_gone() {
+        assert_eq!(
+            command_program(r#""C:\Program Files\nasdisk\nasdisk-app.exe" --tray"#),
+            r"C:\Program Files\nasdisk\nasdisk-app.exe"
+        );
+        assert_eq!(command_program(r"C:\apps\nasdisk-app.exe --tray"), r"C:\apps\nasdisk-app.exe");
+        // A key of its own: the test above deletes its key when it ends.
+        let base = format!(r"Software\cachedisk-test-move-{}", std::process::id());
+        let (run, approved) = (format!(r"{base}\Run"), format!(r"{base}\Approved"));
+        let app = std::env::current_exe().unwrap();
+        let gone = std::env::temp_dir().join("cachedisk-test-no-such-folder").join("nasdisk-app.exe");
+        // nasdisk is still installed: nothing moves.
+        reg_set_text(&run, "old", &run_command(&app)).unwrap();
+        move_run_value(&run, &approved, "old", "new", &app).unwrap();
+        assert!(reg_text(&run, "old").is_some() && reg_text(&run, "new").is_none());
+        // Its program is gone: the app's tray starts at sign-in instead.
+        reg_set_text(&run, "old", &run_command(&gone)).unwrap();
+        move_run_value(&run, &approved, "old", "new", &app).unwrap();
+        assert_eq!(reg_text(&run, "old"), None);
+        assert_eq!(reg_text(&run, "new"), Some(run_command(&app)));
+        // Turned off under Startup apps: it goes, and nothing starts instead.
+        reg_delete(&run, "new").unwrap();
+        reg_set_text(&run, "old", &run_command(&gone)).unwrap();
+        let off = [3u8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let (k, v) = (wide(&approved), wide("old"));
+        // SAFETY: NUL-terminated strings; the data's length in bytes.
+        let e = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                k.as_ptr(),
+                v.as_ptr(),
+                windows_sys::Win32::System::Registry::REG_BINARY,
+                off.as_ptr().cast(),
+                off.len() as u32,
+            )
+        };
+        assert_eq!(e, 0);
+        move_run_value(&run, &approved, "old", "new", &app).unwrap();
+        assert_eq!(reg_text(&run, "old"), None);
+        assert_eq!(reg_text(&run, "new"), None);
+        assert_eq!(reg_binary(&approved, "old"), None);
+        let k = wide(&base);
         // SAFETY: a NUL-terminated key name.
         unsafe { windows_sys::Win32::System::Registry::RegDeleteTreeW(HKEY_CURRENT_USER, k.as_ptr()) };
     }
