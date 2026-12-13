@@ -13,12 +13,17 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`. It:
    the licences of the crates and the font the app is built from, written
    by `scripts/third-party-notices.py`), the bare `cachedisk.exe` and its
    `.pdb`, with a GitHub build provenance attestation;
-5. on GitHub Linux runners (x86_64 and arm64), in an Ubuntu 22.04
-   container, runs the tests, builds `cachedisk`, checks that it needs no
-   glibc newer than 2.34 (`scripts/check-glibc.sh`), and packages
+5. on GitHub Linux runners (x86_64 and arm64), builds the app in a Rocky
+   Linux 9 container (built on Ubuntu 22.04 it would need glibc 2.35);
+   then, in an Ubuntu 22.04 container, runs the tests, builds `cachedisk`,
+   checks that neither needs a glibc newer than 2.34
+   (`scripts/check-glibc.sh`), and packages
    `cachedisk-vX.Y.Z-linux-x86_64.tar.gz` and `cachedisk-vX.Y.Z-linux-arm64.tar.gz`
-   (the program, README, INSTALL.md from `docs/linux.md`, licences,
-   changelog), attested the same way;
+   (the program, the app, README, INSTALL.md from `docs/linux.md`,
+   licences, changelog and THIRD-PARTY-NOTICES.txt) and the .deb, .rpm and
+   Arch packages of each (`scripts/package-linux.sh`,
+   `scripts/package-linux-app.sh`), attested the same way; every package
+   is then installed, run and removed on the distributions it is for;
 6. on a GitHub macOS runner, runs the tests, builds `cachedisk` for Apple
    silicon and Intel, joins the two into one program (`lipo`, signed ad
    hoc; there is no Apple Developer ID) and packages
