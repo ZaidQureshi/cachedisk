@@ -40,10 +40,11 @@ case "$version" in
 esac
 
 summary="SSD-cached local disk stored on a NAS"
-description="cachedisk gives a computer one ordinary local disk that is really stored on
-a NAS volume (iSCSI), with a local SSD as a transparent read and write
-cache in front of it. On Linux the disk is /dev/nbdN, served through the
-kernel's NBD driver. It runs in user mode."
+description="\$disk (said \"cache disk\"; the program is cachedisk) gives a computer
+one ordinary local disk that is really stored on a NAS volume (iSCSI),
+with a local SSD as a transparent read and write cache in front of it.
+On Linux the disk is /dev/nbdN, served through the kernel's NBD driver.
+It runs in user mode."
 url="https://github.com/ZaidQureshi/cachedisk"
 maintainer="The cachedisk authors <https://github.com/ZaidQureshi/cachedisk/issues>"
 license="MIT OR Apache-2.0"
