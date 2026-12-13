@@ -514,6 +514,11 @@ fn steps(plan: &Plan, undo: &mut Vec<Undo>) -> Result<(), String> {
         undo.push(Undo::Installed(i));
         os::install_new(d)?;
     }
+    // For the end-to-end tests: a step that fails here must leave
+    // everything as it was.
+    if std::env::var_os("CACHEDISK_MIGRATE_FAIL").is_some_and(|v| v == "start") {
+        return Err("stopped before starting the new services, as CACHEDISK_MIGRATE_FAIL=start asks (a test)".into());
+    }
     for d in plan.drives.iter().filter(|d| d.old.running) {
         step(&format!("Starting {} and mounting the drive", os::new_service(&d.cfg_new)));
         os::start_new(d)?;
