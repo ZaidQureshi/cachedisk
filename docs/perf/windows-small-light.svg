@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 300" width="760" height="300" role="img" aria-labelledby="t-windows-small d-windows-small" font-family="Inter, system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title id="t-windows-small">Windows: small random reads, cached vs local SSD</title>
+<desc id="d-windows-small">4 KiB, QD 1: $disk 0.2.0 (SSD cache) 6,100, Local SSD (NTFS file) 11,800 IOPS; 4 KiB, QD 4: $disk 0.2.0 (SSD cache) 22,100, Local SSD (NTFS file) 47,300 IOPS; 4 KiB, QD 32: $disk 0.2.0 (SSD cache) 67,700, Local SSD (NTFS file) 151,000 IOPS; 4 KiB, QD 32: $disk 0.2.0 (SSD cache) 99,200, Local SSD (NTFS file) 505,000 IOPS.</desc>
+<rect fill="#FFFFFF" x="0" y="0" width="760" height="300" rx="8"/>
+<text fill="#14171C" x="16" y="28" font-size="16" font-weight="600">Windows: small random reads, cached vs local SSD</text>
+<text fill="#5B6472" x="16" y="48" font-size="12.5">DiskSpd, 4 KiB random reads, no file cache in memory; median of 3 rounds. Higher is better.</text>
+<rect fill="#15803D" x="150" y="58" width="10" height="10" rx="2"/>
+<text fill="#14171C" x="165" y="67" font-size="12">$disk 0.2.0 (SSD cache)</text>
+<rect fill="#2563EB" x="327.79999999999995" y="58" width="10" height="10" rx="2"/>
+<text fill="#14171C" x="342.79999999999995" y="67" font-size="12">Local SSD (NTFS file)</text>
+<line stroke="#E3E6EB" x1="150.0" y1="72" x2="150.0" y2="270" stroke-width="1"/>
+<text fill="#5B6472" x="150.0" y="286" font-size="11" text-anchor="middle">0</text>
+<line stroke="#E3E6EB" x1="330.0" y1="72" x2="330.0" y2="270" stroke-width="1"/>
+<text fill="#5B6472" x="330.0" y="286" font-size="11" text-anchor="middle">200k</text>
+<line stroke="#E3E6EB" x1="510.0" y1="72" x2="510.0" y2="270" stroke-width="1"/>
+<text fill="#5B6472" x="510.0" y="286" font-size="11" text-anchor="middle">400k</text>
+<line stroke="#E3E6EB" x1="690.0" y1="72" x2="690.0" y2="270" stroke-width="1"/>
+<text fill="#5B6472" x="690.0" y="286" font-size="11" text-anchor="middle">600k</text>
+<text fill="#5B6472" x="140" y="286" font-size="11" text-anchor="end">IOPS</text>
+<text fill="#14171C" x="140" y="89.5" font-size="12.5" text-anchor="end">4 KiB, QD 1</text>
+<text fill="#5B6472" x="140" y="104.5" font-size="11" text-anchor="end">1 thread</text>
+<path fill="#15803D" d="M150,78 h5.5 a0,0 0 0 1 0,0 v14 a0,0 0 0 1 -0,0 h-5.5 z"><title>4 KiB, QD 1, $disk 0.2.0 (SSD cache): 6,100 IOPS</title></path>
+<text fill="#14171C" x="161.5" y="89" font-size="11.5">6.1k</text>
+<path fill="#2563EB" d="M150,94 h6.6 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-6.6 z"><title>4 KiB, QD 1, Local SSD (NTFS file): 11,800 IOPS</title></path>
+<text fill="#14171C" x="166.6" y="105" font-size="11.5">12k</text>
+<text fill="#14171C" x="140" y="137.5" font-size="12.5" text-anchor="end">4 KiB, QD 4</text>
+<text fill="#5B6472" x="140" y="152.5" font-size="11" text-anchor="end">1 thread</text>
+<path fill="#15803D" d="M150,126 h15.9 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-15.9 z"><title>4 KiB, QD 4, $disk 0.2.0 (SSD cache): 22,100 IOPS</title></path>
+<text fill="#14171C" x="175.9" y="137" font-size="11.5">22k</text>
+<path fill="#2563EB" d="M150,142 h38.6 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-38.6 z"><title>4 KiB, QD 4, Local SSD (NTFS file): 47,300 IOPS</title></path>
+<text fill="#14171C" x="198.6" y="153" font-size="11.5">47k</text>
+<text fill="#14171C" x="140" y="185.5" font-size="12.5" text-anchor="end">4 KiB, QD 32</text>
+<text fill="#5B6472" x="140" y="200.5" font-size="11" text-anchor="end">1 thread</text>
+<path fill="#15803D" d="M150,174 h56.9 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-56.9 z"><title>4 KiB, QD 32, $disk 0.2.0 (SSD cache): 67,700 IOPS</title></path>
+<text fill="#14171C" x="216.9" y="185" font-size="11.5">68k</text>
+<path fill="#2563EB" d="M150,190 h131.9 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-131.9 z"><title>4 KiB, QD 32, Local SSD (NTFS file): 151,000 IOPS</title></path>
+<text fill="#14171C" x="291.9" y="201" font-size="11.5">151k</text>
+<text fill="#14171C" x="140" y="233.5" font-size="12.5" text-anchor="end">4 KiB, QD 32</text>
+<text fill="#5B6472" x="140" y="248.5" font-size="11" text-anchor="end">4 threads</text>
+<path fill="#15803D" d="M150,222 h85.3 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-85.3 z"><title>4 KiB, QD 32, $disk 0.2.0 (SSD cache): 99,200 IOPS</title></path>
+<text fill="#14171C" x="245.3" y="233" font-size="11.5">99k</text>
+<path fill="#2563EB" d="M150,238 h450.5 a4,4 0 0 1 4,4 v6 a4,4 0 0 1 -4,4 h-450.5 z"><title>4 KiB, QD 32, Local SSD (NTFS file): 505,000 IOPS</title></path>
+<text fill="#14171C" x="610.5" y="249" font-size="11.5">505k</text>
+</svg>

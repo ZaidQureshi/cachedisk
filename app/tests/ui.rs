@@ -660,7 +660,9 @@ fn install_from_where_it_was_unzipped() {
     assert!(has(
         &h,
         concat!(
-            r"nasdisk 0.1.0 is installed in C:\Program Files\nasdisk, with an entry in the Start menu; ",
+            "nasdisk ",
+            env!("CARGO_PKG_VERSION"),
+            r" is installed in C:\Program Files\nasdisk, with an entry in the Start menu; ",
             "its icon is by the clock."
         )
     ));
@@ -681,7 +683,14 @@ fn install_without_the_icon_by_the_clock() {
     h.run();
     h.get_by_label("Install nasdisk").click();
     h.run();
-    assert!(has(&h, r"nasdisk 0.1.0 is installed in C:\Program Files\nasdisk, with an entry in the Start menu."));
+    assert!(has(
+        &h,
+        concat!(
+            "nasdisk ",
+            env!("CARGO_PKG_VERSION"),
+            r" is installed in C:\Program Files\nasdisk, with an entry in the Start menu."
+        )
+    ));
     assert!(tray.lock().unwrap().1.is_empty());
 }
 

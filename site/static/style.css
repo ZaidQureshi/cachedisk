@@ -200,6 +200,18 @@ code, pre, kbd { font-family: var(--mono); }
 .link::before { content: ""; width: 2px; height: 100%; background: var(--ink); }
 .link span, .small-mono { font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
 
+/* Performance */
+.lede-narrow { max-width: 720px; }
+.perf-hero { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 20px; }
+.stat { background: var(--surface); border: 1px solid var(--hairline); border-radius: 10px; padding: 20px 24px; display: flex; flex-direction: column; gap: 4px; }
+.stat-value { font-size: 40px; line-height: 1.1; font-weight: 700; letter-spacing: -0.02em; color: var(--accent); font-variant-numeric: tabular-nums; }
+.chart { margin: 0; border: 1px solid var(--hairline); border-radius: 10px; overflow-x: auto; background: var(--surface); }
+.chart svg { display: block; width: 100%; min-width: 600px; height: auto; }
+.chart-grid { display: grid; grid-template-columns: 1fr; gap: 20px; }
+.chart-grid .chart, .perf-hero + .chart { max-width: 960px; }
+.specs { min-width: 760px; }
+.specs thead th:first-child { width: 14%; }
+
 /* Cards (the questions) */
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 20px; }
 .card { background: var(--surface); border: 1px solid var(--hairline); border-radius: 10px; padding: 24px; display: flex; flex-direction: column; gap: 10px; }

@@ -43,6 +43,7 @@ DOCS = [
     ("How it works", [
         ("write-back", "docs/write-back.md", None, "Write-back"),
         ("hardening", "docs/hardening.md", None, "Outages, restarts and shutdowns"),
+        ("performance", "docs/performance.md", None, "Performance"),
     ]),
     ("Project", [
         ("verify", "docs/releasing.md", "Checking a release", "Checking a download"),
@@ -72,6 +73,18 @@ def fill(template, values):
 
 def template(name):
     return (SITE / "templates" / name).read_text(encoding="utf-8")
+
+
+def charts():
+    """The performance charts, inlined: {{chart_game_read}} is
+    docs/perf/game-read.svg, which scripts/perf-charts.py draws with colours
+    for both light and dark mode."""
+    out = {}
+    for f in sorted((ROOT / "docs" / "perf").glob("*.svg")):
+        if f.stem.endswith(("-light", "-dark")):
+            continue
+        out["chart_" + f.stem.replace("-", "_")] = f.read_text(encoding="utf-8")
+    return out
 
 
 def version():
@@ -106,6 +119,7 @@ def take_section(markdown, heading):
 class Site:
     def __init__(self, out):
         self.out = out
+        self.charts = charts()
         self.repo_url = f"https://github.com/{REPO}"
         self.releases_url = f"{self.repo_url}/releases/latest"
         # Where each repo file (and section) is published: "docs/linux.md" -> "docs/linux/".
@@ -131,6 +145,7 @@ class Site:
             "download_icon": DOWNLOAD_ICON,
             "cmd": COMMAND,
             "version": html.escape(version()),
+            **self.charts,
         }
 
     def page(self, path, title, description, body, docs_current=False, root=None):

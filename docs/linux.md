@@ -45,9 +45,22 @@ Share each zvol with one computer only.
 
 ## 2. Install the program
 
-Download the release for your machine (`uname -m` prints `x86_64` or
-`aarch64`; the release calls the latter `arm64`) and put the program on
-the path:
+Each release has packages for x86-64 and ARM64 (`uname -m` prints
+`x86_64` or `aarch64`; the archives call the latter `arm64`). They put
+the program in `/usr/bin/nasdisk` and run nothing when installed:
+
+| Distribution | Package | Install with |
+| --- | --- | --- |
+| Debian 12+, Ubuntu 22.04+ and their derivatives | `nasdisk_X.Y.Z_amd64.deb`, `nasdisk_X.Y.Z_arm64.deb` | `sudo apt install ./nasdisk_X.Y.Z_amd64.deb` |
+| Fedora, RHEL 9+, Rocky, Alma | `nasdisk-X.Y.Z-1.x86_64.rpm`, `nasdisk-X.Y.Z-1.aarch64.rpm` | `sudo dnf install ./nasdisk-X.Y.Z-1.x86_64.rpm` |
+| Arch Linux and its derivatives | `nasdisk-X.Y.Z-1-x86_64.pkg.tar.zst`, `nasdisk-X.Y.Z-1-aarch64.pkg.tar.zst` | `sudo pacman -U nasdisk-X.Y.Z-1-x86_64.pkg.tar.zst` |
+
+A drive's service (step 6) then runs `/usr/bin/nasdisk`, so a package
+upgrade reaches it at the next `sudo nasdisk service restart -c FILE` or
+boot. Removing the package leaves drives, their services and caches as
+they are: uninstall those first (see Uninstalling).
+
+Or use the archive, on any distribution:
 
 ```
 curl -LO https://github.com/ZaidQureshi/nasdisk/releases/download/vX.Y.Z/nasdisk-vX.Y.Z-linux-arm64.tar.gz
@@ -123,7 +136,8 @@ sudo nasdisk service install -c /etc/nasdisk/data.conf --start --mount /mnt/data
 This writes the following, and `sudo nasdisk service uninstall -c FILE`
 removes it all again (the cache and the NAS volume stay as they are):
 
-- `/usr/local/bin/nasdisk`, the program the service runs.
+- `/usr/local/bin/nasdisk`, the program the service runs (a copy of the
+  one you ran; a packaged `/usr/bin/nasdisk` runs as it is, no copy).
 - `nasdisk-data.service`, which serves the drive from boot.
 - With `--mount DIR`: `mnt-data.mount`, which mounts the drive at DIR once
   it is served (`--mount-options OPTS` sets the options), and a drop-in
