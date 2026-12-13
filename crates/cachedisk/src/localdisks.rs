@@ -138,7 +138,7 @@ pub fn list() -> Vec<LocalDisk> {
     let mut out = Vec::new();
     for root in win::fixed_drive_roots() {
         let Ok(st) = win::drive_storage(&root) else { continue };
-        if st.bus_type == win::BUS_TYPE_ISCSI || st.vendor.eq_ignore_ascii_case(win::LOOPBACK_VENDOR) {
+        if st.bus_type == win::BUS_TYPE_ISCSI || win::is_loopback_vendor(&st.vendor) {
             continue;
         }
         let Ok(space) = win::volume_space(&root) else { continue };

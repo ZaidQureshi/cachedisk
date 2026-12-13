@@ -262,7 +262,6 @@ pub(crate) fn service_name(cfg: &Config) -> String {
     format!("{PREFIX}{}", cfg.name)
 }
 
-
 /// Opens the configuration's service; `None` if it is not installed.
 fn open_service(cfg: &Config, access: u32) -> Result<Option<Sc>, String> {
     let m = scm(SC_MANAGER_CONNECT)?;

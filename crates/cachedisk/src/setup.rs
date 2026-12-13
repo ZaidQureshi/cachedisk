@@ -811,8 +811,8 @@ pub(crate) mod imp {
         }
         let port = free_port(&configs)?;
         let mut text = format!(
-            "# Written by cachedisk setup. cachedisk --help lists every setting.\nname = {}\nnas_serial = {}\n\
-             nas_target = {}\nnas_portal = {}\n",
+            "# Written by cachedisk setup. cachedisk --help lists every setting.\nname = {}\nnames = cachedisk\n\
+             nas_serial = {}\nnas_target = {}\nnas_portal = {}\n",
             r.name, r.serial, r.target, r.portal
         );
         if let Some((user, _)) = &r.chap {
@@ -964,7 +964,7 @@ for ($i = 0; $i -lt 30 -and -not $d; $i++) {
   if (-not $d) { Start-Sleep -Seconds 1; Update-HostStorageCache }
 }
 if (-not $d) { throw \"Windows does not show disk $n\" }
-if ($d.Manufacturer -notmatch 'NASDISK') { throw \"disk $n is not a cachedisk drive ($($d.Manufacturer))\" }
+if ($d.Manufacturer -notmatch '^(CACHEDSK|NASDISK)') { throw \"disk $n is not a cachedisk drive ($($d.Manufacturer))\" }
 "
         };
     }

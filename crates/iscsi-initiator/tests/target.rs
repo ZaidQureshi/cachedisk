@@ -22,7 +22,7 @@ fn login_probe_io_and_logout() {
 
     let disk = Disk::open(s.clone()).unwrap();
     let i = disk.info();
-    assert_eq!(i.vendor, "NASDISK");
+    assert_eq!(i.vendor, "CACHEDSK");
     assert_eq!(i.serial.as_deref(), Some(SERIAL));
     assert_eq!(i.block_size, 512);
     assert_eq!(i.blocks, (1 << 30) / 512);

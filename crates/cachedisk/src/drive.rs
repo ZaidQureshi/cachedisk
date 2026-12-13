@@ -315,7 +315,11 @@ pub(crate) fn removal_veto(since: SystemTime) -> Option<String> {
 /// an event about one of our disks.
 pub(crate) fn parse_veto(text: &str) -> Option<String> {
     let events: Vec<&str> = text.split("Event[").skip(1).collect();
-    let pick = events.iter().find(|e| e.to_ascii_uppercase().contains("NASDISK")).or(events.first())?;
+    let ours = |e: &&&str| {
+        let e = e.to_ascii_uppercase();
+        cachedisk_engine::win::LOOPBACK_VENDORS.iter().any(|v| e.contains(&format!("VEN_{v}")))
+    };
+    let pick = events.iter().find(ours).or(events.first())?;
     let at = pick.find("The application ")? + "The application ".len();
     let rest = &pick[at..];
     let (path, rest) = rest.split_once(" with process id ")?;
@@ -479,5 +483,8 @@ mod tests {
         let first_only = text.split("Event[1]").next().unwrap();
         assert_eq!(parse_veto(first_only).as_deref(), Some("powershell.exe (process 4321)"));
         assert_eq!(parse_veto("No events"), None);
+        // A drive with cachedisk's names.
+        let new = text.replace("Ven_NASDISK&Prod_nasdisk", "Ven_CACHEDSK&Prod_cachedisk");
+        assert_eq!(parse_veto(&new).as_deref(), Some("Taskmgr.exe (process 5768)"));
     }
 }

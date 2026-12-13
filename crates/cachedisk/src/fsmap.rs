@@ -126,6 +126,7 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{Disk, Mapped, Volume};
+    use crate::names::Names;
     use std::ffi::c_ulong;
     use std::fs;
     use std::io;
@@ -272,11 +273,12 @@ mod imp {
     }
 
     /// The serial number of a cachedisk drive's disk, from the backend name
-    /// serve gives its NBD device (`nasdisk:NAME:VOLUME`).
+    /// serve gives its NBD device (`cachedisk:NAME:VOLUME`, or `nasdisk:` for
+    /// a drive with the names it had before the rename).
     pub(super) fn drive_serial(disk_dir: &Path) -> Option<String> {
         let b = fs::read_to_string(disk_dir.join("backend")).ok()?;
-        let (_, volume) = b.trim().strip_prefix("nasdisk:")?.rsplit_once(':')?;
-        crate::serve::disk_serial(volume)
+        let (names, volume) = Names::of_backend(&b)?;
+        names.serial(volume)
     }
 
     /// The volume of `path`, whose device number is `dev`, from mountinfo's
@@ -805,6 +807,7 @@ mod tests {
 mod linux_tests {
     use super::imp::{drive_serial, find_mount, major, minor, take, volume, Take};
     use super::*;
+    use crate::names::Names;
     use std::fs::{self, File};
     use std::io::Write;
     use std::os::unix::fs::FileExt;
@@ -886,10 +889,14 @@ mod linux_tests {
         ]);
         let dir = std::env::temp_dir().join(format!("cachedisk-backend-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("backend"), format!("{}\n", crate::nbd::backend_id("my-games:2", &uuid))).unwrap();
-        let want = crate::serve::disk_serial(&uuid.to_string());
-        assert_eq!(want.as_deref(), Some("NASDISK0123ABCDEF012345"));
-        assert_eq!(drive_serial(&dir), want);
+        for (names, serial) in
+            [(Names::Nasdisk, "NASDISK0123ABCDEF012345"), (Names::Cachedisk, "CACHEDISK0123ABCDEF012345")]
+        {
+            let backend = crate::nbd::backend_id(names, "my-games:2", &uuid);
+            fs::write(dir.join("backend"), format!("{backend}\n")).unwrap();
+            assert_eq!(names.serial(&uuid.to_string()).as_deref(), Some(serial));
+            assert_eq!(drive_serial(&dir).as_deref(), Some(serial));
+        }
         fs::write(dir.join("backend"), "some-other-server\n").unwrap();
         assert_eq!(drive_serial(&dir), None);
         fs::write(dir.join("backend"), "nasdisk:x:not-a-uuid\n").unwrap();

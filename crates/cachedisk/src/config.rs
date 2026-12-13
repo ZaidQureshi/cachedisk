@@ -15,6 +15,7 @@
 //! `nas_chap_secret_file`). On Linux and macOS cachedisk always logs in to the
 //! NAS itself, with these settings and `nas_initiator_name`.
 
+use crate::names::Names;
 use crate::parse_size;
 use cachedisk_engine::IoMode;
 use std::net::SocketAddr;
@@ -92,6 +93,9 @@ pub struct Config {
     pub listen: SocketAddr,
     /// Short name of the disk: the target alias and the end of its IQN.
     pub name: String,
+    /// The names the drive gives itself where other systems keep them
+    /// (`names`; see names.rs).
+    pub names: Names,
     pub iqn: String,
     pub chap_user: String,
     pub chap_secret_file: Option<PathBuf>,
@@ -215,9 +219,10 @@ impl Config {
         let mut cache_size = None;
         let mut log_size = 0u64;
         let mut listen: SocketAddr = "127.0.0.1:3260".parse().unwrap();
-        let mut name = "cachedisk".to_string();
+        let mut name = None;
+        let mut names = Names::default();
         let mut iqn = None;
-        let mut chap_user = "cachedisk".to_string();
+        let mut chap_user = None;
         let mut chap_secret_file = None;
         let mut allowed_pids = if cfg!(windows) { Some(vec![4]) } else { None };
         let mut allowed_services = if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { Vec::new() };
@@ -277,10 +282,11 @@ impl Config {
                     if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
                         return Err(at("name may contain letters, digits, '-' and '.'".into()));
                     }
-                    name = v.to_ascii_lowercase();
+                    name = Some(v.to_ascii_lowercase());
                 }
+                "names" => names = Names::parse(v).map_err(at)?,
                 "iqn" => iqn = Some(v.to_string()),
-                "chap_user" => chap_user = v.to_string(),
+                "chap_user" => chap_user = Some(v.to_string()),
                 "chap_secret_file" => chap_secret_file = Some(PathBuf::from(v)),
                 "allowed_pids" => {
                     allowed_pids = if v.eq_ignore_ascii_case("any") {
@@ -444,7 +450,9 @@ impl Config {
         if !(1..=64).contains(&handles) {
             return Err("handles must be between 1 and 64".into());
         }
-        let iqn = iqn.unwrap_or_else(|| format!("iqn.2026-12.local.cachedisk:{name}"));
+        let name = name.unwrap_or_else(|| names.word().to_string());
+        let iqn = iqn.unwrap_or_else(|| names.target_iqn(&name));
+        let chap_user = chap_user.unwrap_or_else(|| names.word().to_string());
         let chap = match (nas_chap_user, nas_chap_secret_file) {
             (Some(u), Some(f)) => Some((u, f)),
             (None, None) => None,
@@ -469,6 +477,7 @@ impl Config {
             log_size,
             listen,
             name,
+            names,
             iqn,
             chap_user,
             chap_secret_file,
@@ -561,6 +570,24 @@ mod tests {
     }
 
     #[test]
+    fn names_give_the_defaults_of_the_names_a_drive_shows() {
+        let base = "nas_serial = a\ncache_path = x\n";
+        let c = parse(&format!("{base}names = cachedisk\nname = games\n")).unwrap();
+        assert_eq!(
+            (c.names, c.iqn.as_str(), c.chap_user.as_str()),
+            (Names::Cachedisk, "iqn.2026-12.local.cachedisk:games", "cachedisk")
+        );
+        // `names` may come after `name`; what is set stays as it is.
+        let c = parse(&format!("{base}name = games\niqn = iqn.x:y\nchap_user = me\nnames = CacheDisk\n")).unwrap();
+        assert_eq!((c.names, c.iqn.as_str(), c.chap_user.as_str()), (Names::Cachedisk, "iqn.x:y", "me"));
+        let c = parse(base).unwrap();
+        assert_eq!((c.name.as_str(), c.iqn.as_str()), ("nasdisk", "iqn.2026-12.local.nasdisk:nasdisk"));
+        let c = parse(&format!("{base}names = cachedisk\n")).unwrap();
+        assert_eq!((c.name.as_str(), c.iqn.as_str()), ("cachedisk", "iqn.2026-12.local.cachedisk:cachedisk"));
+        assert!(parse(&format!("{base}names = other\n")).unwrap_err().contains("line 3: names must be cachedisk"));
+    }
+
+    #[test]
     fn full_config() {
         let c = parse(
             "# comment\n nas_serial = 0123456789abcdef \ncache_path = C:\\x\\cache.bin\ncache_size = 48G # test\n\
@@ -569,7 +596,10 @@ mod tests {
         .unwrap();
         assert_eq!(c.nas, NasSource::Serial("0123456789abcdef".into()));
         assert_eq!(c.cache_size, Some(48 << 30));
-        assert_eq!(c.iqn, "iqn.2026-12.local.cachedisk:steam");
+        // Without `names`, the names a drive set up before the rename had.
+        assert_eq!(c.names, Names::Nasdisk);
+        assert_eq!(c.iqn, "iqn.2026-12.local.nasdisk:steam");
+        assert_eq!(c.chap_user, "nasdisk");
         assert_eq!(c.allowed_pids, Some(vec![4, 8]));
         assert_eq!(c.allowed_services, if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { vec![] });
         assert_eq!(c.io, IoMode::Overlapped);

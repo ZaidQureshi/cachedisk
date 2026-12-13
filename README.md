@@ -217,6 +217,7 @@ drive is one configuration file:
 
 ```
 name = games
+names = cachedisk                       # how the drive names itself
 nas_serial = 0123456789abcdef           # the NAS volume's SCSI serial
 nas_target = iqn.2005-10.org.freenas.ctl:games
 nas_portal = 192.0.2.10
@@ -339,9 +340,10 @@ A misconfigured iSCSI connection can attach the wrong disk. On Windows,
 not on the iSCSI bus; on Linux and macOS, its initiator refuses a LUN
 whose serial number is not `nas_serial`. `image-format` shows what is on
 the volume and writes nothing without `--yes-destroy-data`. On Windows
-the disk \$disk serves has the vendor `NASDISK` and a serial number
-derived from the volume's UUID, and the trial scripts identify disks by
-vendor, serial number and size and refuse to touch anything else.
+the disk \$disk serves has the vendor `CACHEDSK` (`NASDISK` for drives set
+up before \$disk was renamed) and a serial number derived from the
+volume's UUID, and the trial scripts identify disks by vendor, serial
+number and size and refuse to touch anything else.
 
 Share each NAS volume with one computer only: two computers using the same
 volume destroy its contents.

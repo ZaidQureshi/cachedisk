@@ -114,6 +114,18 @@ function Get-ConnectedSession([string]$Node) {
 }
 
 # Returns the session's disk after checking what it is. Never changes it.
+# A drive's disk vendor, from its serial number: CACHEDSK for a drive with
+# cachedisk's names, NASDISK for one set up before the rename (names in the
+# configuration).
+function Get-DriveVendor([string]$Serial) {
+    if ($Serial -like 'CACHEDISK*') { 'CACHEDSK' } else { 'NASDISK' }
+}
+
+# Whether a disk's friendly name is a drive's (either vendor).
+function Test-DriveDisk($Disk) {
+    return ([string]$Disk.FriendlyName) -match '^(CACHEDSK|NASDISK)'
+}
+
 function Get-CheckedDisk($Session, [long]$SizeBytes, [string]$Serial, [string]$Vendor) {
     $disk = $null
     for ($i = 0; $i -lt 60 -and -not $disk; $i++) {
@@ -172,7 +184,7 @@ function Connect-Loop {
         -AuthenticationType ONEWAYCHAP -ChapUsername $LoopUser -ChapSecret $secret -IsPersistent $false | Out-Null
     $session = @(Get-ConnectedSession $LoopIqn)
     if ($session.Count -eq 0) { throw "No session to $LoopIqn after login" }
-    $disk = Get-CheckedDisk -Session $session[0] -SizeBytes $VirtualBytes -Serial $script:Serve.Serial -Vendor 'NASDISK'
+    $disk = Get-CheckedDisk -Session $session[0] -SizeBytes $VirtualBytes -Serial $script:Serve.Serial -Vendor (Get-DriveVendor $script:Serve.Serial)
     if ($disk.IsOffline) { Set-Disk -Number $disk.Number -IsOffline $false }
     if ($disk.IsReadOnly) { Set-Disk -Number $disk.Number -IsReadOnly $false }
     return Get-Disk -Number $disk.Number
@@ -220,7 +232,7 @@ function Disconnect-Loop {
         Wait-TaskManagerClosed
         if ($script:Drive) { try { Write-VolumeCache -DriveLetter $script:Drive } catch { } }
         $loopDisk = Get-Disk -iSCSISession $s[0] -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($loopDisk -and -not $loopDisk.IsOffline -and ([string]$loopDisk.FriendlyName) -like 'NASDISK*') {
+        if ($loopDisk -and -not $loopDisk.IsOffline -and (Test-DriveDisk $loopDisk)) {
             Set-Disk -Number $loopDisk.Number -IsOffline $true
         }
     }
@@ -270,7 +282,7 @@ function Clear-StaleLoopSession {
     foreach ($s in $stale) {
         Add-Note "Logging out a leftover session to $LoopIqn (connected: $($s.IsConnected))"
         $d = Get-Disk -iSCSISession $s -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($d -and -not $d.IsOffline -and ([string]$d.FriendlyName) -like 'NASDISK*') {
+        if ($d -and -not $d.IsOffline -and (Test-DriveDisk $d)) {
             Set-Disk -Number $d.Number -IsOffline $true
         }
         try {
@@ -305,6 +317,7 @@ function Write-Config {
         "cache_path = $CachePath",
         "cache_size = $CacheSize",
         "name = $Name",
+        'names = cachedisk',
         "chap_user = $LoopUser",
         "chap_secret_file = $LoopChapFile",
         "io = $($script:Io)",
@@ -335,7 +348,7 @@ function Start-Serve([string]$Tag) {
         while (-not $serial) {
             Start-Sleep -Milliseconds 250
             $text = Read-SharedText $log
-            $m = [regex]::Match($text, 'serving \S+ \(serial (NASDISK[0-9A-F]+)\)')
+            $m = [regex]::Match($text, 'serving \S+ \(serial ((?:CACHEDISK|NASDISK)[0-9A-F]+)\)')
             if ($m.Success) { $serial = $m.Groups[1].Value; break }
             if ($p.HasExited) { throw "serve exited with code $($p.ExitCode):`r`n$text" }
             if ((Get-Date) -gt $deadline) { throw "serve did not start within 120 s:`r`n$text" }

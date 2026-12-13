@@ -148,7 +148,7 @@ function Get-ConfValue([string[]]$Lines, [string]$Key) {
 
 # The drive's volume (cachedisk's disk, by its vendor), or $null.
 function Get-DriveVolume {
-    foreach ($d in @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { ([string]$_.FriendlyName) -like 'NASDISK*' })) {
+    foreach ($d in @(Get-Disk -ErrorAction SilentlyContinue | Where-Object { ([string]$_.FriendlyName) -match '^(CACHEDSK|NASDISK)' })) {
         foreach ($p in @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue)) {
             if ([string]$p.DriveLetter -match '^[A-Z]$') {
                 $v = Get-Volume -DriveLetter $p.DriveLetter -ErrorAction SilentlyContinue

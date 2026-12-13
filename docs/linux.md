@@ -38,7 +38,9 @@ Make a sparse zvol (64K blocks) and an iSCSI target with a **Device**
 extent, as in [install.md](install.md), with CHAP. In **Initiators**, allow
 only this computer's \$disk initiator name,
 `iqn.2026-12.local.cachedisk.client:<host name>` (the first label of
-`hostname`, lower case), or whatever you set as `nas_initiator_name`.
+`hostname`, lower case), or whatever you set as `nas_initiator_name`. (A
+drive set up before \$disk was renamed keeps `nasdisk` in it: see
+`names` in `cachedisk --help`.)
 
 Note the volume's serial number: TrueNAS shows it on the extent's page.
 Share each zvol with one computer only.
@@ -90,6 +92,7 @@ cache_size = 200G
 log_size = 8G
 
 name = data
+names = cachedisk
 ```
 
 Put the NAS's CHAP secret (12 to 16 characters) alone in

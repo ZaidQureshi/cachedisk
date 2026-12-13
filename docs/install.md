@@ -114,6 +114,9 @@ Create `C:\ProgramData\cachedisk\games.conf` (the file name is up to you;
 
 ```
 name = games
+# The names the drive gives itself (its iSCSI names and its disk's
+# identity); drives set up before the rename have nasdisk.
+names = cachedisk
 # The NAS disk, by the serial number list-disks showed.
 nas_serial = 0123456789abcdef
 # The NAS login the service makes at boot.
@@ -192,7 +195,7 @@ games):
 
 ```
 $n = <disk number from status>
-Get-Disk $n                              # check: vendor NASDISK, the size you expect
+Get-Disk $n                              # check: vendor CACHEDSK, the size you expect
 Initialize-Disk $n -PartitionStyle GPT
 New-Partition -DiskNumber $n -UseMaximumSize -DriveLetter G |
     Format-Volume -FileSystem NTFS -AllocationUnitSize 16384 -NewFileSystemLabel Games

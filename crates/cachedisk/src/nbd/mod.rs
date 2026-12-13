@@ -24,6 +24,7 @@ pub(crate) mod server;
 
 use crate::config::{Config, CpuWake};
 use crate::localdisks::unescape;
+use crate::names::Names;
 use cachedisk_engine::Engine;
 use iscsi_target::{debug, info, warn, TargetStats};
 use server::Server;
@@ -95,8 +96,8 @@ fn connections_of(index: u32) -> Option<usize> {
 }
 
 /// What the device's backend file says for this disk and volume.
-pub(crate) fn backend_id(name: &str, volume: &cachedisk_engine::Uuid) -> String {
-    format!("nasdisk:{name}:{volume}")
+pub(crate) fn backend_id(names: Names, name: &str, volume: &cachedisk_engine::Uuid) -> String {
+    names.backend_id(name, &volume.to_string())
 }
 
 fn sys(index: u32) -> String {
@@ -182,7 +183,7 @@ impl Nbd {
     /// serve of the same disk and volume left, and serves it.
     pub(crate) fn attach(engine: Arc<Engine>, cfg: &Config) -> Result<Nbd, String> {
         let size = engine.virtual_size();
-        let backend = backend_id(&cfg.name, &engine.image().image_uuid);
+        let backend = backend_id(cfg.names, &cfg.name, &engine.image().image_uuid);
         // A device left attached keeps the connections it was made with.
         let left = find_backend(&backend);
         let connections = match left.and_then(connections_of) {
@@ -650,8 +651,10 @@ mod tests {
     #[test]
     fn backend_names_name_disk_and_volume() {
         let u = cachedisk_engine::Uuid::from_random([3; 16]);
-        let b = backend_id("games", &u);
+        let b = backend_id(Names::Nasdisk, "games", &u);
         assert!(b.starts_with("nasdisk:games:") && b.ends_with(&u.to_string()), "{b}");
+        let b = backend_id(Names::Cachedisk, "games", &u);
+        assert!(b.starts_with("cachedisk:games:") && b.ends_with(&u.to_string()), "{b}");
     }
 
     #[test]

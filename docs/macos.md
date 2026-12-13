@@ -45,7 +45,9 @@ only this Mac's \$disk initiator name,
 `iqn.2026-12.local.cachedisk.client:<name>`, where `<name>` is the Mac's
 local host name in lower case (System Settings > General > Sharing >
 Local hostname, without `.local`; `scutil --get LocalHostName` prints it).
-Or choose a name yourself and set it as `nas_initiator_name`.
+Or choose a name yourself and set it as `nas_initiator_name`. (A drive set
+up before \$disk was renamed keeps `nasdisk` in it: see `names` in
+`cachedisk --help`.)
 
 Note the volume's serial number: TrueNAS shows it on the extent's page.
 Share each zvol with one computer only.
@@ -85,6 +87,7 @@ cache_size = 200G
 log_size = 8G
 
 name = data
+names = cachedisk
 ```
 
 Put the NAS's CHAP secret (12 to 16 characters) alone in

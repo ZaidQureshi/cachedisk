@@ -38,7 +38,8 @@ pub(crate) struct Found {
 }
 
 /// The iSCSI name to log in with: on Windows the Windows initiator's (or
-/// its usual form, if the initiator cannot say), else cachedisk's own.
+/// its usual form, if the initiator cannot say), else the one a new drive
+/// logs in with.
 pub(crate) fn initiator_name() -> String {
     #[cfg(windows)]
     {
@@ -52,7 +53,7 @@ pub(crate) fn initiator_name() -> String {
     }
     #[cfg(not(windows))]
     {
-        crate::nas_iscsi::default_initiator_name()
+        crate::nas_iscsi::default_initiator_name(crate::names::Names::Cachedisk)
     }
 }
 

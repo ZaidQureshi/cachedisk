@@ -25,6 +25,7 @@ mod json;
 mod launchd;
 mod localdisks;
 mod lock;
+mod names;
 mod nas;
 #[cfg_attr(windows, allow(dead_code))]
 mod nas_iscsi;
@@ -152,7 +153,16 @@ configuration file. Example:
   cache_path = C:\\ProgramData\\cachedisk\\cache.bin
   cache_size = 48G
   name = steam
+  names = cachedisk
   chap_secret_file = C:\\ProgramData\\cachedisk\\loopback-chap.txt  # Windows only
+
+names: the names the drive gives itself where other systems keep them,
+cachedisk (what setup writes) or nasdisk (the default, for drives set up
+before cachedisk was renamed, which keep their disk's identity): the
+defaults of iqn (iqn.2026-12.local.cachedisk:NAME), chap_user and
+nas_initiator_name, the disk's vendor, product and serial number
+(CACHEDSK, cachedisk, CACHEDISK...), and on Linux the NBD device's
+backend name.
 
 Other settings: nas_path and nas_sector (a file instead of a disk, for
 tests), listen (default 127.0.0.1:3260), iqn, chap_user (default
@@ -294,10 +304,10 @@ ram-target options (the connection uses serve's tcp_ defaults):
                         the connection's reading thread)
   --prefault            Allocate all RAM disk memory at start (for benchmarks)
   --block-size N        Logical block size, 512 or 4096 (default 512)
-  --serial TEXT         The disk's serial number (default NASDISKRAM0001)
+  --serial TEXT         The disk's serial number (default CACHEDISKRAM0001)
   --vendor TEXT         The disk's vendor, up to 8 characters (default
-                        NASDISK; Windows takes disks of that vendor for
-                        cachedisk's own drives)
+                        CACHEDSK; Windows takes disks of that vendor, or
+                        NASDISK, for cachedisk's own drives)
   --stats SECONDS       Log what the TCP stack reports about each connection
                         this often (Windows; default 0, never)
   --max-connections N   Connections a session may have, 1 to 16 (default 1).
@@ -461,7 +471,7 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     let mut prefault = false;
     let mut level = logging::INFO;
     let mut block: u32 = 512;
-    let mut serial = "NASDISKRAM0001".to_string();
+    let mut serial = "CACHEDISKRAM0001".to_string();
     let mut vendor = None;
     let mut chap_user = None;
     let mut chap_secret_file = None;

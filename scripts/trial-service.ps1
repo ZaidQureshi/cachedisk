@@ -250,7 +250,7 @@ function Get-LineTime([string]$Line) {
 
 # The drive's serial number, from the service's newest "serving" line.
 function Get-DriveSerial {
-    $m = [regex]::Matches((Read-SharedText $ServiceLog), 'serving \S+ \(serial (NASDISK[0-9A-F]+)\)')
+    $m = [regex]::Matches((Read-SharedText $ServiceLog), 'serving \S+ \(serial ((?:CACHEDISK|NASDISK)[0-9A-F]+)\)')
     if ($m.Count -eq 0) { throw 'The service log does not say the drive serial number' }
     return $m[$m.Count - 1].Groups[1].Value
 }
@@ -259,7 +259,8 @@ function Get-DriveSerial {
 function Get-DriveDisk {
     $s = @(Get-ConnectedSession $LoopIqn)
     if ($s.Count -eq 0) { throw "The initiator has no session to $LoopIqn" }
-    $disk = Get-CheckedDisk -Session $s[0] -SizeBytes $VirtualBytes -Serial (Get-DriveSerial) -Vendor 'NASDISK'
+    $serial = Get-DriveSerial
+    $disk = Get-CheckedDisk -Session $s[0] -SizeBytes $VirtualBytes -Serial $serial -Vendor (Get-DriveVendor $serial)
     for ($i = 0; $i -lt 40 -and ($disk.IsOffline -or $disk.IsReadOnly); $i++) {
         Start-Sleep -Milliseconds 250
         $disk = Get-Disk -Number $disk.Number

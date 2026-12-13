@@ -733,10 +733,7 @@ fn install_over_another_version_says_what_changes() {
     h.run();
     assert!(has(&h, "$disk 0.1.0 is there now: Install replaces it with $disk 0.2.0."));
     // games is mounted.
-    assert!(has(
-        &h,
-        "Drives that are mounted keep running $disk 0.1.0 until they are unmounted or Windows restarts."
-    ));
+    assert!(has(&h, "Drives that are mounted keep running $disk 0.1.0 until they are unmounted or Windows restarts."));
     h.get_by_label("Install $disk").click();
     h.run();
     assert!(has(&h, r"Copying cachedisk and the app to C:\Program Files\cachedisk: failed"));
@@ -766,10 +763,7 @@ fn the_same_version_built_differently_is_replaced() {
     let mut h = harness_with(Arc::new(backend), Theme::Light);
     h.run();
     assert!(has(&h, "$disk 0.2.0 is there now, built differently: Install replaces it with this copy's."));
-    assert!(has(
-        &h,
-        "Drives that are mounted keep running $disk 0.2.0 until they are unmounted or Windows restarts."
-    ));
+    assert!(has(&h, "Drives that are mounted keep running $disk 0.2.0 until they are unmounted or Windows restarts."));
     assert!(h.query_by_label("Install $disk").is_some());
 }
 

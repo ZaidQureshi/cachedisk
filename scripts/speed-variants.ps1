@@ -311,13 +311,17 @@ function Start-Drive([string]$From) {
     Write-Log ('The drive is back {0:N1} s after the start' -f ((Get-Date) - $t).TotalSeconds)
 }
 
-# The name of the drive's target, from <Name>.conf.
+# The name of the drive's target, from <Name>.conf: without `names`, the
+# names of a drive set up before the rename (nasdisk).
 function Get-DriveIqn {
     $iqn = Get-ConfValue $script:OrigConf 'iqn'
     if ($iqn) { return $iqn }
+    $word = Get-ConfValue $script:OrigConf 'names'
+    if (-not $word) { $word = 'nasdisk' }
+    $word = $word.ToLower()
     $n = Get-ConfValue $script:OrigConf 'name'
-    if (-not $n) { $n = 'cachedisk' }
-    return "iqn.2026-12.local.cachedisk:$($n.ToLower())"
+    if (-not $n) { $n = $word }
+    return "iqn.2026-12.local.${word}:$($n.ToLower())"
 }
 
 # How many connections the drive's session has now (0 without one).

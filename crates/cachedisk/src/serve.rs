@@ -404,7 +404,8 @@ impl Served {
         match cfg.frontend {
             Frontend::Iscsi => {
                 let mut tc = TargetConfig::new(cfg.iqn.clone(), serial.to_string());
-                tc.alias = Some(format!("cachedisk {}", cfg.name));
+                tc.alias = Some(format!("{} {}", cfg.names, cfg.name));
+                (tc.vendor, tc.product) = (cfg.names.vendor().into(), cfg.names.product().into());
                 tc.workers = cfg.workers;
                 tc.chap = chap;
                 tc.allowed_peer_pids = cfg.allowed_pids.clone();
@@ -583,15 +584,6 @@ impl Served {
     }
 }
 
-/// The serial number the drive's disk is served with, from its volume's
-/// UUID (as text, with or without dashes): what Windows shows as the disk's
-/// serial, and what prefetch matches a path's disk with.
-pub(crate) fn disk_serial(volume: &str) -> Option<String> {
-    let hex: String = volume.chars().filter(|c| *c != '-').collect();
-    (hex.len() >= 16 && hex.chars().all(|c| c.is_ascii_hexdigit()))
-        .then(|| format!("NASDISK{}", hex[..16].to_ascii_uppercase()))
-}
-
 /// Serves the disk until a stop is requested or serving ends by itself;
 /// returns the frontend's final counters, and whether the serve ended in a
 /// finished detach.
@@ -602,7 +594,7 @@ fn serve_disk(
     host: &mut dyn Host,
     status: &mut StatusFile,
 ) -> Result<(TargetStats, bool), String> {
-    let serial = disk_serial(&engine.image().image_uuid.to_string()).expect("a UUID has 32 hex digits");
+    let serial = cfg.names.serial(&engine.image().image_uuid.to_string()).expect("a UUID has 32 hex digits");
     let mut served = Served::start(cfg, engine, chap, &serial)?;
     // Prefetch and its control channel; the disk is served without them
     // if they cannot start.

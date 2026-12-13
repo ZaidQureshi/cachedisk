@@ -295,7 +295,7 @@ function Wait-Serving([int]$TimeoutSec) {
 
 # The drive's serial number, from the service's newest "serving" line.
 function Get-DriveSerial {
-    $m = [regex]::Matches((Read-SharedText $ServiceLog), 'serving \S+ \(serial (NASDISK[0-9A-F]+)\)')
+    $m = [regex]::Matches((Read-SharedText $ServiceLog), 'serving \S+ \(serial ((?:CACHEDISK|NASDISK)[0-9A-F]+)\)')
     if ($m.Count -eq 0) { throw 'The service log does not say the drive serial number' }
     return $m[$m.Count - 1].Groups[1].Value
 }
@@ -456,6 +456,7 @@ try {
     Set-Content -LiteralPath $ConfPath -Encoding ASCII -Value @(
         "# cachedisk drive '$Name', written by setup-drive.ps1 on $(Get-Date -Format s)",
         "name = $Name",
+        'names = cachedisk',
         "nas_serial = $NasSerial",
         "cache_path = $CachePath",
         "cache_size = $CacheSize",
@@ -498,7 +499,8 @@ try {
     Add-Note ('Service {0}: start {1}, account {2}, path {3}' -f $ServiceName, $svc.StartMode, $svc.StartName, $svc.PathName)
     $s = @(Get-ConnectedSession $LoopIqn)
     if ($s.Count -eq 0) { throw "The initiator has no session to $LoopIqn" }
-    $d = Get-CheckedDisk -Session $s[0] -SizeBytes $VirtualBytes -Serial (Get-DriveSerial) -Vendor 'NASDISK'
+    $serial = Get-DriveSerial
+    $d = Get-CheckedDisk -Session $s[0] -SizeBytes $VirtualBytes -Serial $serial -Vendor (Get-DriveVendor $serial)
     for ($i = 0; $i -lt 40 -and ($d.IsOffline -or $d.IsReadOnly); $i++) {
         Start-Sleep -Milliseconds 250
         $d = Get-Disk -Number $d.Number

@@ -62,7 +62,7 @@ param(
     [string[]]$LoopConfig = @('default=--prefault'),
     [switch]$SkipLoopback,
     [string]$LoopTarget = 'iqn.2026-12.local.cachedisk:ramdisk',
-    [string]$LoopSerial = 'NASDISKRAM0001',
+    [string]$LoopSerial = 'CACHEDISKRAM0001',
     [long]$LoopSizeBytes = 8GB,
 
     # Windows initiator tuning experiment (loopback only).

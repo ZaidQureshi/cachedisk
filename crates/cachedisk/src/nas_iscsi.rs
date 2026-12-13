@@ -12,6 +12,7 @@
 
 use crate::admin::fmt_size;
 use crate::config::{read_chap_secret, Config, NasLogin};
+use crate::names::Names;
 use cachedisk_engine::{NasDevice, Storage};
 use iscsi_initiator::{isid_from_seed, random_isid, Disk, DiskInfo, LoginError, LoginOptions, Session};
 use iscsi_target::{info, warn};
@@ -27,8 +28,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The iSCSI name cachedisk logs in to the NAS with when the configuration
-/// names none: one per computer, from its host name.
-pub(crate) fn default_initiator_name() -> String {
+/// names none: one per computer, from its host name, with the drive's
+/// `names`.
+pub(crate) fn default_initiator_name(names: Names) -> String {
     let host = hostname().unwrap_or_default();
     // The first label of the host name, as an iSCSI name allows it.
     let label: String = host
@@ -40,7 +42,7 @@ pub(crate) fn default_initiator_name() -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect();
     let label = if label.is_empty() { "host".to_string() } else { label };
-    format!("iqn.2026-12.local.cachedisk.client:{label}")
+    names.initiator_iqn(&label)
 }
 
 /// On macOS the local host name (System Settings, Sharing), which stays
@@ -86,7 +88,7 @@ pub(crate) fn login_options(cfg: &Config, login: &NasLogin, isid: [u8; 6]) -> Re
     } else {
         format!("{}:{}", login.address, login.port)
     };
-    let initiator = cfg.nas_initiator_name.clone().unwrap_or_else(default_initiator_name);
+    let initiator = cfg.nas_initiator_name.clone().unwrap_or_else(|| default_initiator_name(cfg.names));
     let mut o = LoginOptions::new(portal, login.target.clone(), initiator);
     o.isid = isid;
     if let Some((user, file)) = &login.chap {
@@ -365,7 +367,8 @@ mod tests {
 
     #[test]
     fn default_names_are_iscsi_names() {
-        let n = default_initiator_name();
+        assert!(default_initiator_name(Names::Nasdisk).starts_with("iqn.2026-12.local.nasdisk.client:"));
+        let n = default_initiator_name(Names::Cachedisk);
         assert!(n.starts_with("iqn.2026-12.local.cachedisk.client:"), "{n}");
         let label = n.rsplit(':').next().unwrap();
         assert!(!label.is_empty() && label.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));

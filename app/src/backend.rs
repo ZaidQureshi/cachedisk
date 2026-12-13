@@ -1178,7 +1178,7 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].target, "iqn.2026-12.local.cachedisk:ramdisk");
         assert_eq!(found[0].size, 64 << 20);
-        assert_eq!(found[0].serial, "NASDISKRAM0001");
+        assert_eq!(found[0].serial, "CACHEDISKRAM0001");
         assert_eq!(found[0].contents, Contents::Blank);
         // Nothing listens there now.
         let e = system.find_volumes(&NasAddress { host: "127.0.0.1".into(), port, ..NasAddress::default() });

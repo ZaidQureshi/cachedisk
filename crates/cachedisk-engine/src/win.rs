@@ -459,8 +459,15 @@ fn disk_path(number: u32) -> String {
     format!(r"\\.\PhysicalDrive{number}")
 }
 
-/// Vendor of the disks our own iSCSI target serves (its INQUIRY data).
-pub const LOOPBACK_VENDOR: &str = "NASDISK";
+/// Vendors of the disks our own iSCSI target serves (its INQUIRY data):
+/// a drive's, with cachedisk's names or with those drives set up before
+/// the rename keep (the cachedisk crate's names.rs).
+pub const LOOPBACK_VENDORS: [&str; 2] = ["CACHEDSK", "NASDISK"];
+
+/// Whether a disk with this vendor is one our own iSCSI target serves.
+pub fn is_loopback_vendor(vendor: &str) -> bool {
+    LOOPBACK_VENDORS.iter().any(|v| vendor.trim().eq_ignore_ascii_case(v))
+}
 
 /// What Windows read about a disk when it arrived: vendor, product, unit
 /// serial number and bus type.
@@ -550,7 +557,7 @@ pub fn find_disk_by_serial(serial: &str) -> io::Result<DiskInfo> {
     for n in 0..128 {
         let Ok(f) = open_query(n) else { continue };
         let Ok(d) = descriptor(&f) else { continue };
-        if d.vendor.eq_ignore_ascii_case(LOOPBACK_VENDOR) || !d.serial.eq_ignore_ascii_case(want) {
+        if is_loopback_vendor(&d.vendor) || !d.serial.eq_ignore_ascii_case(want) {
             continue;
         }
         found.push(details(&f, n, d)?);

@@ -15,6 +15,7 @@
 use crate::admin::parse_args;
 use crate::config::{Config, Frontend};
 use crate::drives::{config_arg, split_systemd, Installed};
+use crate::names::Names;
 use crate::rootfiles::{check_root_only, install_program, must_be_root, write_atomic};
 use crate::serve::{self, Cx, Host};
 use crate::shutdown::{self, Mode, Reason};
@@ -197,13 +198,17 @@ WantedBy=multi-user.target
     )
 }
 
-/// /dev/cachedisk/NAME for the NBD device whose backend is this drive's.
+/// /dev/cachedisk/NAME for the NBD device whose backend is this drive's;
+/// a drive with the names it had before the rename keeps /dev/nasdisk/NAME
+/// as well, for what still names the device that way.
 fn udev_rule(cfg: &Config) -> String {
+    let old = if cfg.names == Names::Nasdisk { format!(", SYMLINK+=\"nasdisk/{}\"", cfg.name) } else { String::new() };
     format!(
         "{MARK}
 SUBSYSTEM==\"block\", KERNEL==\"nbd*\", ENV{{DEVTYPE}}==\"disk\", ACTION!=\"remove\", \
-ATTR{{backend}}==\"nasdisk:{name}:*\", SYMLINK+=\"cachedisk/{name}\"
+ATTR{{backend}}==\"{backend}\", SYMLINK+=\"cachedisk/{name}\"{old}
 ",
+        backend = cfg.names.backend_id(&cfg.name, "*"),
         name = cfg.name
     )
 }
@@ -797,7 +802,12 @@ mod tests {
             assert!(m.lines().any(|l| l == line), "{line}");
         }
         let r = udev_rule(&c);
-        assert!(r.contains("ATTR{backend}==\"nasdisk:data:*\"") && r.contains("SYMLINK+=\"cachedisk/data\""), "{r}");
+        assert!(r.contains("ATTR{backend}==\"nasdisk:data:*\""), "{r}");
+        assert!(r.contains("SYMLINK+=\"cachedisk/data\", SYMLINK+=\"nasdisk/data\"\n"), "{r}");
+        let mut new = c.clone();
+        new.names = Names::Cachedisk;
+        let r = udev_rule(&new);
+        assert!(r.contains("ATTR{backend}==\"cachedisk:data:*\", SYMLINK+=\"cachedisk/data\"\n"), "{r}");
         assert_eq!(unit_name(&c), "cachedisk-data.service");
     }
 

@@ -77,7 +77,8 @@ impl Env {
             conf,
             format!(
                 "nas_path = {}\nnas_sector = 4096\ncache_path = {}\ncache_size = 64M\nlisten = {addr}\n\
-                 allowed_pids = any\nchap_secret_file = {}\nname = e2e\nstats_interval = 1\nfrontend = iscsi\n",
+                 allowed_pids = any\nchap_secret_file = {}\nname = e2e\nnames = cachedisk\nstats_interval = 1\n\
+                 frontend = iscsi\n",
                 nas.display(),
                 dir.join("cache.bin").display(),
                 dir.join("chap.txt").display()
@@ -807,7 +808,8 @@ fn serve_logs_in_to_the_nas_itself() {
     let bench = cachedisk_ok(&["bench-nas", "-c", c, "--seconds", "1", "--threads", "2", "--block", "64K"]);
     assert!(bench.contains("2 streams of sequential 64.0 KiB reads") && bench.contains(" MiB/s, "), "{bench}");
     let secret = fs::read_to_string(env_dir.join("chap.txt")).unwrap().trim().as_bytes().to_vec();
-    let login = || Initiator::login(addr, IQN, "cachedisk", &secret).expect("login failed");
+    // Without `names`, as a drive set up before the rename: its old names.
+    let login = || Initiator::login(addr, "iqn.2026-12.local.nasdisk:e2e", "nasdisk", &secret).expect("login failed");
     let start = |n: usize| Server::start(&conf, &env_dir.join(format!("serve-{n}.log")));
 
     let server = start(0);
@@ -980,7 +982,7 @@ fn prefetch_brings_nas_data_into_the_cache() {
     assert_eq!(num(&hello, "size"), DISK as u64);
     assert_eq!(num(&hello, "used"), 0);
     assert_eq!(num(&hello, "jobs"), 0);
-    assert!(field(&hello, "serial").starts_with("NASDISK"), "{hello}");
+    assert!(field(&hello, "serial").starts_with("CACHEDISK"), "{hello}");
     assert!(server.log().contains(&format!("(serial {})", field(&hello, "serial"))), "{}", server.log());
     let line = num(&hello, "line");
 

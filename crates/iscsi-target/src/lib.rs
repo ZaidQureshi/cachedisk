@@ -88,8 +88,8 @@ impl TargetConfig {
         TargetConfig {
             iqn: iqn.into(),
             alias: None,
-            vendor: "NASDISK".into(),
-            product: "nasdisk".into(),
+            vendor: "CACHEDSK".into(),
+            product: "cachedisk".into(),
             revision: "0001".into(),
             serial: serial.into(),
             prefs: params::Prefs::default(),
