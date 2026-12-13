@@ -19,6 +19,7 @@ mod drive;
 mod drives;
 mod events;
 mod fsmap;
+mod games;
 mod install;
 mod json;
 #[cfg(target_os = "macos")]
@@ -139,13 +140,16 @@ Commands:
                  serve reaches it (only reads; not while serve runs)
   read-tree      Time reading every file under a folder with several
                  threads, as a game loads its files (only reads)
-  prefetch       Load folders or files of a served drive into its SSD
-                 cache ahead of use (see nasdisk prefetch --help)
+  prefetch       Load folders, files or a Steam game of a served drive into
+                 its SSD cache ahead of use (see nasdisk prefetch --help)
+  games          List the Steam games on the drives being served, with
+                 how much of each is on the SSD cache (see nasdisk games
+                 --help)
 
 All commands but drives, local-disks, nas-find, setup, remove,
 resize-cache, grow, mount, unmount, allow-mount, app-install,
 app-uninstall, list-disks, ram-target, probe-flush, bench-read,
-read-tree and prefetch need --config FILE (or -c FILE), the
+read-tree, prefetch and games need --config FILE (or -c FILE), the
 configuration file. Example:
 
   nas_serial = 0123456789abcdef    # the NAS volume's SCSI serial number
@@ -403,6 +407,7 @@ fn main() -> ExitCode {
         Some("bench-nas") => bench::bench_nas(&args[1..]),
         Some("read-tree") => readtree::read_tree(&args[1..]),
         Some("prefetch") => prefetch::prefetch(&args[1..]),
+        Some("games") => games::games(&args[1..]),
         Some("-V") | Some("--version") => {
             println!("nasdisk {}", env!("CARGO_PKG_VERSION"));
             Ok(())
