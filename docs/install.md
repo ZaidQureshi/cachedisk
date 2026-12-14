@@ -232,12 +232,11 @@ After this, Windows mounts it as G: at every boot once the service is up.
 
 ## Upgrading
 
-Unzip the new release and run its `cachedisk-app.exe`: it offers to install
-the new version over the old one. Or, from PowerShell as administrator:
-
-```
-C:\Tools\cachedisk-new\cachedisk.exe app-install
-```
+Run the new release's installer, `cachedisk-setup-vX.Y.Z-windows-x64.exe`:
+it says which version is there now, and Install puts the new one in its
+place. (From the zip: unzip it and run its `cachedisk-app.exe`, which
+offers the same, or from PowerShell as administrator
+`C:\Tools\cachedisk-new\cachedisk.exe app-install`.)
 
 All drives share the installed program. A drive that is mounted keeps
 running the old one until it is unmounted (or Windows restarts); its next
@@ -255,13 +254,13 @@ for the drive it installs and for every other drive's next mount.)
 
 \$disk was called nasdisk up to version 0.2. A drive that nasdisk set up
 keeps running under its old service, `nasdisk-NAME`, until it is moved.
-To move it, unzip \$disk and run its `cachedisk-app.exe`: a card lists the
-drives nasdisk set up, and **Move to \$disk** moves them. Or, from
+To move it, install \$disk (the installer, step 2 above) and open it: a
+card lists the drives nasdisk set up, and **Move to \$disk** moves them. Or, from
 PowerShell as administrator:
 
 ```
-C:\Tools\cachedisk\cachedisk.exe migrate          # says what it would do
-C:\Tools\cachedisk\cachedisk.exe migrate --yes    # does it
+& 'C:\Program Files\cachedisk\cachedisk.exe' migrate          # says what it would do
+& 'C:\Program Files\cachedisk\cachedisk.exe' migrate --yes    # does it
 ```
 
 For each drive, `migrate`:
