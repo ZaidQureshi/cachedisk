@@ -31,6 +31,9 @@ Run from where it was unzipped, it offers to install itself and cachedisk.
 fn main() {
     let mut demo = false;
     let mut uninstall = false;
+    // Not in the help: the installer (cachedisk-setup.exe) opens the app
+    // this way, from the folder it unpacked it to.
+    let mut setup = false;
     let mut tray = false;
     let mut tray_model = false;
     // Not in the help: CI's check that the window opens and draws, on
@@ -44,6 +47,7 @@ fn main() {
         match a.as_str() {
             "--demo" => demo = true,
             "--uninstall" => uninstall = true,
+            "--setup" => setup = true,
             "--tray" => tray = true,
             "--tray-model" => tray_model = true,
             "--restart" => restart = true,
@@ -94,7 +98,7 @@ fn main() {
     }
     // The window opens once: a second start brings it forward.
     #[cfg(windows)]
-    let _window = if demo || uninstall || smoke_test {
+    let _window = if demo || uninstall || setup || smoke_test {
         None
     } else {
         match cachedisk_app::tray_windows::window_instance() {
@@ -111,10 +115,14 @@ fn main() {
         }
     }
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(if demo { "$disk (demo)" } else { "$disk" })
+        .with_title(match (demo, setup) {
+            (true, _) => "$disk (demo)",
+            (false, true) => "Install $disk",
+            (false, false) => "$disk",
+        })
         .with_app_id("io.github.zaidqureshi.cachedisk")
-        .with_inner_size([900.0, 720.0])
-        .with_min_inner_size([640.0, 480.0]);
+        .with_inner_size(if setup { [680.0, 360.0] } else { [900.0, 720.0] })
+        .with_min_inner_size(if setup { [520.0, 300.0] } else { [640.0, 480.0] });
     // On Windows the window's icons are set once it is there, drawn at the
     // sizes Windows asks for (an empty icon keeps eframe from setting its
     // own); elsewhere eframe scales this one.
@@ -140,6 +148,8 @@ fn main() {
             let mut app = App::new(backend);
             if uninstall {
                 app.screen = Screen::Uninstall;
+            } else if setup {
+                app.screen = Screen::Setup;
             }
             Ok(Box::new(Window { app, smoke_test: smoke_test.then_some(0) }))
         }),

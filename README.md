@@ -197,7 +197,7 @@ then the app or a configuration file and `cachedisk service install`.
 
 | System | Download | Guide |
 | --- | --- | --- |
-| Windows 10 and 11 (x64) | `cachedisk-vX.Y.Z-windows-x64.zip`: signed `cachedisk.exe` and the app, `cachedisk-app.exe`, which installs both | [docs/install.md](docs/install.md) |
+| Windows 10 and 11 (x64) | `cachedisk-setup-vX.Y.Z-windows-x64.exe`: the signed installer (run it, choose Install); or `cachedisk-vX.Y.Z-windows-x64.zip`, the same programs to unzip | [docs/install.md](docs/install.md) |
 | Debian, Ubuntu | `cachedisk_X.Y.Z_amd64.deb`, `cachedisk_X.Y.Z_arm64.deb` | [docs/linux.md](docs/linux.md) |
 | Fedora, RHEL, Rocky, Alma | `cachedisk-X.Y.Z-1.x86_64.rpm`, `cachedisk-X.Y.Z-1.aarch64.rpm` | [docs/linux.md](docs/linux.md) |
 | Arch Linux | `cachedisk-X.Y.Z-1-x86_64.pkg.tar.zst`, `cachedisk-X.Y.Z-1-aarch64.pkg.tar.zst` | [docs/linux.md](docs/linux.md) |

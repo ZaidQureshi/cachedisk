@@ -1,5 +1,7 @@
 # Builds cachedisk.exe and the app (cachedisk-app.exe), signs both with Azure
-# Artifact Signing, builds the Linux programs (x86_64, arm64) with their
+# Artifact Signing, builds the Windows installer around them
+# (cachedisk-setup.exe, signed too, and tried: install, reinstall,
+# uninstall), builds the Linux programs (x86_64, arm64) with their
 # .deb, .rpm and Arch packages (each installed on its distributions before
 # the release is drafted) and the macOS
 # one (Apple silicon and Intel in one file), and puts them all in a DRAFT
@@ -39,7 +41,7 @@ jobs:
       - name: Check the tag matches the version
         shell: pwsh
         run: |
-          foreach ($manifest in 'Cargo.toml', 'app\Cargo.toml') {
+          foreach ($manifest in 'Cargo.toml', 'app\Cargo.toml', 'setup\Cargo.toml') {
             $version = (Select-String -Path $manifest -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
             if ("v$version" -ne $env:GITHUB_REF_NAME) {
               throw "Tag $env:GITHUB_REF_NAME does not match $manifest version $version"
@@ -103,6 +105,49 @@ jobs:
             if (-not $sig.TimeStamperCertificate) { throw "The signature of $file has no timestamp" }
           }
 
+      # The installer holds the two signed programs, and is signed itself.
+      - name: Build the installer
+        shell: pwsh
+        run: scripts\build-windows-setup.ps1 -Program target\release\cachedisk.exe -App app\target\release\cachedisk-app.exe
+
+      - name: Sign the installer
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ env.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ env.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ env.SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\setup\target\release\cachedisk-setup.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: $disk setup
+          description-url: https://github.com/${{ github.repository }}
+          # Only the Azure CLI sign-in made by azure/login above.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+
+      - name: Verify the installer's signature
+        shell: pwsh
+        run: |
+          $file = 'setup\target\release\cachedisk-setup.exe'
+          $sig = Get-AuthenticodeSignature $file
+          $sig | Format-List Path, Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if ($sig.Status -ne 'Valid') { throw "The signature of $file is $($sig.Status)" }
+          if (-not $sig.TimeStamperCertificate) { throw "The signature of $file has no timestamp" }
+
+      - name: Install, reinstall and uninstall with the installer
+        shell: pwsh
+        run: scripts\e2e-windows-installer.ps1 -Setup setup\target\release\cachedisk-setup.exe
+
       - name: Package
         shell: pwsh
         run: |
@@ -115,6 +160,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'third-party-notices.py failed' }
           Compress-Archive -Path "dist\$name" -DestinationPath "dist\$name.zip"
           Copy-Item target\release\cachedisk.exe dist\cachedisk.exe
+          Copy-Item setup\target\release\cachedisk-setup.exe "dist\cachedisk-setup-$env:GITHUB_REF_NAME-windows-x64.exe"
           Copy-Item target\release\cachedisk.pdb "dist\cachedisk-$env:GITHUB_REF_NAME.pdb"
           Remove-Item -Recurse "dist\$name"
 
@@ -124,6 +170,7 @@ jobs:
           subject-path: |
             dist/*.zip
             dist/cachedisk.exe
+            dist/cachedisk-setup-*.exe
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -307,4 +354,4 @@ jobs:
             --draft \
             --verify-tag \
             --title "cachedisk $TAG" \
-            --notes "cachedisk $TAG: a signed Windows x64 build with the cachedisk app, Linux builds for x86_64 and arm64 as archives and as .deb (Debian, Ubuntu), .rpm (Fedora, RHEL and its rebuilds) and Arch packages (experimental; they need glibc 2.34 or newer), and a macOS build for Apple silicon and Intel (experimental; macOS 15 or newer, not signed by Apple). See CHANGELOG.md for what changed and INSTALL.md (in each archive) to set it up. Check a download with SHA256SUMS.txt, or with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"
+            --notes "cachedisk $TAG: a signed Windows x64 installer (cachedisk-setup-$TAG-windows-x64.exe: download, run, Install) and the same programs as a zip, with the cachedisk app, Linux builds for x86_64 and arm64 as archives and as .deb (Debian, Ubuntu), .rpm (Fedora, RHEL and its rebuilds) and Arch packages (experimental; they need glibc 2.34 or newer), and a macOS build for Apple silicon and Intel (experimental; macOS 15 or newer, not signed by Apple). See CHANGELOG.md for what changed and INSTALL.md (in each archive) to set it up. Check a download with SHA256SUMS.txt, or with: gh attestation verify FILE --repo $GITHUB_REPOSITORY"

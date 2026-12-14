@@ -199,6 +199,9 @@ pub enum Screen {
     Manage(String),
     /// Take cachedisk off this computer (Installed apps opens the app here).
     Uninstall,
+    /// Install cachedisk, and nothing else: the app as the installer
+    /// (`cachedisk-setup.exe`) runs it, from the folder it unpacked to.
+    Setup,
 }
 
 /// What a button on a card asks for.
@@ -389,6 +392,8 @@ pub struct App {
     uninstalling: AppChange,
     /// The Uninstall screen was shown: the Drives screen leads back to it.
     uninstall_seen: bool,
+    /// The installer's screen opened the installed app, once installed.
+    setup_opened: bool,
     /// The icon by the clock's settings, where the window offers them.
     tray: Option<TrayState>,
     /// A change to them is on its way.
@@ -452,6 +457,7 @@ impl App {
             install_tray: true,
             uninstalling: AppChange::default(),
             uninstall_seen: false,
+            setup_opened: false,
             tray: None,
             tray_pending: false,
             mark: None,
@@ -789,6 +795,7 @@ impl App {
                         Screen::Add => self.add_screen(ui, theme),
                         Screen::Manage(name) => self.manage_screen(ui, theme, &name),
                         Screen::Uninstall => self.uninstall_screen(ui, theme),
+                        Screen::Setup => self.setup_screen(ui, theme),
                     }
                     ui.add_space(16.0);
                 });
@@ -798,7 +805,7 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui, theme: Theme) {
         ui.horizontal(|ui| {
-            if self.screen != Screen::Drives {
+            if self.screen != Screen::Drives && self.screen != Screen::Setup {
                 if ui.button("\u{2190} Drives").clicked() {
                     self.screen = Screen::Drives;
                     self.picker = None;
@@ -814,7 +821,7 @@ impl App {
                 }
                 ui.add_space(4.0);
             }
-            if self.screen == Screen::Drives {
+            if self.screen == Screen::Drives || self.screen == Screen::Setup {
                 self.mark(ui);
             }
             let title = match &self.screen {
@@ -822,6 +829,7 @@ impl App {
                 Screen::Add => "Add a drive".to_string(),
                 Screen::Manage(name) => format!("Manage {name}"),
                 Screen::Uninstall => "Uninstall $disk".to_string(),
+                Screen::Setup => "Install $disk".to_string(),
             };
             ui.label(RichText::new(title).family(theme::semibold()).size(18.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1773,6 +1781,7 @@ impl App {
         if i.is_installed || self.install_hidden {
             return;
         }
+        let replaces = self.replaces_text(&i);
         let c = &self.installing;
         let same_installed = i.same_cachedisk && i.same_app;
         let (mut install, mut open, mut hide) = (false, false, false);
@@ -1797,26 +1806,7 @@ impl App {
                      menu and to Installed apps. Windows asks for an administrator's permission once.",
                     i.here, i.folder
                 ));
-                if let Some(old) = &i.installed_version {
-                    let mut text = match &i.version {
-                        _ if i.same_cachedisk => {
-                            format!("$disk {old} is there already: Install puts this app beside it.")
-                        }
-                        Some(new) if new != old => {
-                            format!("$disk {old} is there now: Install replaces it with $disk {new}.")
-                        }
-                        // The same version built from other code (a test
-                        // build), or one that does not say.
-                        _ => format!(
-                            "$disk {old} is there now, built differently: Install replaces it with this copy's."
-                        ),
-                    };
-                    if !i.same_cachedisk && self.drives.iter().any(|d| d.service_state != "stopped") {
-                        text += &format!(
-                            " Drives that are mounted keep running $disk {old} until they are unmounted or Windows \
-                             restarts."
-                        );
-                    }
+                if let Some(text) = &replaces {
                     ui.label(text);
                 }
                 ui.add_enabled(
@@ -1856,6 +1846,113 @@ impl App {
             }
         } else if hide {
             self.install_hidden = true;
+        }
+    }
+
+    /// What Install does to the $disk installed now, if there is one.
+    fn replaces_text(&self, i: &Install) -> Option<String> {
+        let old = i.installed_version.as_ref()?;
+        let mut text = match &i.version {
+            _ if i.same_cachedisk => {
+                format!("$disk {old} is there already: Install puts this app beside it.")
+            }
+            Some(new) if new != old => {
+                format!("$disk {old} is there now: Install replaces it with $disk {new}.")
+            }
+            // The same version built from other code (a test
+            // build), or one that does not say.
+            _ => format!("$disk {old} is there now, built differently: Install replaces it with this copy's."),
+        };
+        if !i.same_cachedisk && self.drives.iter().any(|d| d.service_state != "stopped") {
+            text += &format!(
+                " Drives that are mounted keep running $disk {old} until they are unmounted or Windows \
+                         restarts."
+            );
+        }
+        Some(text)
+    }
+
+    /// The installer's one screen: Install, and then the installed app
+    /// opens (and this copy, in the folder the installer unpacked it to,
+    /// closes).
+    fn setup_screen(&mut self, ui: &mut Ui, theme: Theme) {
+        let Some(i) = self.install.clone() else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Looking at this PC\u{2026}");
+            });
+            return;
+        };
+        let c = &self.installing;
+        let same_installed = i.same_cachedisk && i.same_app;
+        if c.done.is_some() && !self.setup_opened {
+            // Installed: on to the installed app, where Add a drive is.
+            self.setup_opened = true;
+            match self.worker.backend.open_installed() {
+                Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => self.message = Some(Message { text: capitalized(&e), error: true }),
+            }
+        }
+        let replaces = self.replaces_text(&i);
+        let c = &self.installing;
+        let (mut install, mut open, mut cancel) = (false, false, false);
+        card(ui, theme, |ui| {
+            if let Some(done) = &c.done {
+                ui.label(RichText::new("$disk is installed").family(theme::semibold()).size(16.0));
+                ui.label(format!("{}. Open $disk from the Start menu to add a drive.", capitalized(done)));
+            } else if same_installed && c.error.is_none() && !c.running {
+                let version = i.installed_version.as_deref().map_or(String::new(), |v| format!(" {v}"));
+                ui.label(RichText::new(format!("$disk{version} is installed")).family(theme::semibold()).size(16.0));
+                ui.label("This PC has this version of $disk already. Open it to add a drive or manage your drives.");
+            } else {
+                ui.label(RichText::new("Install $disk on this PC").family(theme::semibold()).size(16.0));
+                ui.label(format!(
+                    "$disk turns a volume on your NAS into a local drive, with a cache on this PC's SSD. Install \
+                     puts $disk and its app in {}, and adds $disk to the Start menu and to Installed apps. Windows \
+                     asks for an administrator's permission once. Then $disk opens, and Add a drive sets up your \
+                     first drive.",
+                    i.folder
+                ));
+                if let Some(text) = &replaces {
+                    ui.label(text);
+                }
+                ui.add_enabled(
+                    !c.running,
+                    Checkbox::new(&mut self.install_tray, "Show $disk by the clock and start it when I sign in"),
+                );
+                steps(ui, theme, &self.progress, c.running, c.error.is_some());
+                if let Some(e) = &c.error {
+                    ui.colored_label(theme::danger(theme), capitalized(e));
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if c.done.is_some() || (same_installed && c.error.is_none() && !c.running) {
+                    open = primary(ui, theme, "Open $disk").clicked();
+                    cancel = ui.button("Close").clicked();
+                } else {
+                    let label = if c.error.is_some() { "Try again" } else { "Install" };
+                    install = ui.add_enabled(!c.running, primary_button(theme, label)).clicked();
+                    cancel = ui.add_enabled(!c.running, Button::new("Cancel")).clicked();
+                }
+                if c.running && self.progress.is_empty() {
+                    ui.spinner();
+                    ui.label("Waiting for permission\u{2026}");
+                }
+            });
+        });
+        if install {
+            self.installing = AppChange { running: true, ..AppChange::default() };
+            self.progress.clear();
+            self.message = None;
+            self.worker.send(Job::Install(self.install_tray));
+        } else if open {
+            match self.worker.backend.open_installed() {
+                Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => self.message = Some(Message { text: capitalized(&e), error: true }),
+            }
+        } else if cancel {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 

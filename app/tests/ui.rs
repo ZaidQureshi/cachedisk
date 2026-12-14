@@ -1041,3 +1041,64 @@ fn linux_counts_the_games_and_asks_for_a_password_to_prefetch() {
     h.run();
     assert!(h.query_by_label("/mnt/games/SteamLibrary").is_some());
 }
+
+/// The app as the installer opens it: the Setup screen alone.
+fn setup_harness(backend: Unzipped) -> Harness<'static, App> {
+    let mut app = App::for_tests(Arc::new(backend));
+    app.screen = Screen::Setup;
+    Harness::builder()
+        .with_size(egui::vec2(720.0, 520.0))
+        .with_theme(Theme::Light)
+        .with_render_cursor(false)
+        .with_context_setup(theme::install)
+        .build_ui_state(|ui, app: &mut App| app.show(ui), app)
+}
+
+#[test]
+fn the_installer_installs_and_opens_the_installed_app() {
+    let backend = Unzipped::new(None, "0.2.0");
+    let (opened, tray) = (backend.opened.clone(), backend.tray.clone());
+    let mut h = setup_harness(backend);
+    h.run();
+    assert!(has(&h, "Install $disk on this PC"));
+    assert!(has(&h, r"Install puts $disk and its app in C:\Program Files\cachedisk"));
+    // Where the installer unpacked it is no business of the person's.
+    assert!(!has(&h, "This copy runs from"));
+    // Nothing else of the app: no drives, no Add a drive.
+    assert!(!has(&h, "NAS connected"));
+    assert!(h.query_by_label("Add a drive").is_none());
+    assert!(h.query_by_label("\u{2190} Drives").is_none());
+    snapshot(&mut h, "setup");
+    h.get_by_label("Install").click();
+    h.run();
+    assert!(has(&h, "$disk is installed"));
+    assert!(opened.load(Ordering::SeqCst), "the installed app opens by itself");
+    assert_eq!(tray.lock().unwrap().1, ["shown: true"]);
+}
+
+#[test]
+fn the_installer_over_the_same_version_offers_to_open_it() {
+    let backend = Unzipped::new(Some("0.2.0"), "0.2.0");
+    let opened = backend.opened.clone();
+    let mut h = setup_harness(backend);
+    h.run();
+    assert!(has(&h, "$disk 0.2.0 is installed"));
+    assert!(h.query_by_label("Install").is_none());
+    h.get_by_label("Open $disk").click();
+    h.run();
+    assert!(opened.load(Ordering::SeqCst));
+}
+
+#[test]
+fn the_installer_over_an_older_version_replaces_it() {
+    let mut backend = Unzipped::new(Some("0.1.0"), "0.2.0");
+    backend.install_fails = true;
+    let mut h = setup_harness(backend);
+    h.run();
+    assert!(has(&h, "$disk 0.1.0 is there now: Install replaces it with $disk 0.2.0."));
+    h.get_by_label("Install").click();
+    h.run();
+    assert!(has(&h, "being used by another process"));
+    assert!(h.query_by_label("Try again").is_some());
+    assert!(h.query_by_label("Cancel").is_some());
+}

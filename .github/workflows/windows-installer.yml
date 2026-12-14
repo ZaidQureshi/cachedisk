@@ -1,0 +1,62 @@
+# The Windows installer (setup/, cachedisk-setup.exe) as release.yml builds
+# it, unsigned: scripts/e2e-windows-installer.ps1 installs with it, installs
+# again over itself and uninstalls, on a runner where cachedisk is not
+# installed.
+name: Windows installer
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/cachedisk/**'
+      - 'Cargo.lock'
+      - 'app/src/**'
+      - 'app/build.rs'
+      - 'app/Cargo.*'
+      - 'setup/**'
+      - 'scripts/build-windows-setup.ps1'
+      - 'scripts/e2e-windows-installer.ps1'
+      - 'scripts/third-party-notices.py'
+      - '.github/workflows/windows-installer.yml'
+  pull_request:
+    paths:
+      - 'crates/cachedisk/**'
+      - 'Cargo.lock'
+      - 'app/src/**'
+      - 'app/build.rs'
+      - 'app/Cargo.*'
+      - 'setup/**'
+      - 'scripts/build-windows-setup.ps1'
+      - 'scripts/e2e-windows-installer.ps1'
+      - 'scripts/third-party-notices.py'
+      - '.github/workflows/windows-installer.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    name: Install, reinstall, uninstall (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Tests of the installer
+        working-directory: setup
+        run: cargo test --locked
+      - name: Build cachedisk
+        run: cargo build --release --locked -p cachedisk
+      - name: Build the app
+        working-directory: app
+        run: cargo build --release --locked
+      - name: Build the installer
+        shell: pwsh
+        run: scripts\build-windows-setup.ps1 -Program target\release\cachedisk.exe -App app\target\release\cachedisk-app.exe
+      - name: Install, reinstall and uninstall
+        shell: pwsh
+        run: scripts\e2e-windows-installer.ps1 -Setup setup\target\release\cachedisk-setup.exe

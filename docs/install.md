@@ -44,24 +44,31 @@ destroy its contents.
 
 ## 2. On the PC: install \$disk
 
-1. Download `cachedisk-vX.Y.Z-windows-x64.zip` from the
+1. Download `cachedisk-setup-vX.Y.Z-windows-x64.exe` from the
    [releases page](https://github.com/ZaidQureshi/cachedisk/releases) and
    check it (optional, but recommended):
 
    ```
-   Get-FileHash .\cachedisk-vX.Y.Z-windows-x64.zip   # compare with SHA256SUMS.txt
-   gh attestation verify .\cachedisk-vX.Y.Z-windows-x64.zip --repo ZaidQureshi/cachedisk
+   Get-FileHash .\cachedisk-setup-vX.Y.Z-windows-x64.exe   # compare with SHA256SUMS.txt
+   gh attestation verify .\cachedisk-setup-vX.Y.Z-windows-x64.exe --repo ZaidQureshi/cachedisk
    ```
 
-   `cachedisk.exe` is signed (Properties → Digital Signatures shows the
-   publisher). New releases can still get a SmartScreen warning until
-   enough people have downloaded them.
-2. Unzip it into a folder such as `C:\Tools\cachedisk`.
-3. Double-click `cachedisk-app.exe` and choose **Install \$disk**. After one
-   administrator prompt, \$disk and the app are in
-   `C:\Program Files\cachedisk`, with \$disk in the Start menu and under
-   Installed apps; the unzipped folder is no longer needed. (From
-   PowerShell as administrator, `cachedisk app-install` does the same.)
+   The installer and the programs in it are signed (Properties → Digital
+   Signatures shows the publisher). New releases can still get a
+   SmartScreen warning until enough people have downloaded them.
+2. Run it and choose **Install**. After one administrator prompt, \$disk
+   and its app are in `C:\Program Files\cachedisk`, with \$disk in the
+   Start menu and under Installed apps, and the app opens. Running a newer
+   installer later updates \$disk the same way; Installed apps → \$disk →
+   Uninstall takes it off again (once its drives are removed).
+
+   For scripts and package managers, `cachedisk-setup-vX.Y.Z-windows-x64.exe --quiet`
+   installs without a window and returns 0 when it worked.
+
+   Prefer no installer? `cachedisk-vX.Y.Z-windows-x64.zip` holds the same
+   programs: unzip it, double-click `cachedisk-app.exe` and choose
+   **Install \$disk** (or run `cachedisk app-install` from PowerShell as
+   administrator).
 
 The app does the rest of this guide in one go: open \$disk from the Start
 menu and choose **Add a drive**. It finds the volume on the NAS, makes the
