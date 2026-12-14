@@ -25,9 +25,14 @@ cargo run --release -- --demo
 
 ## Installing
 
-The Windows release has the app beside `cachedisk.exe`. Run from where it
-was unzipped, the app offers **Install \$disk**: one run of `cachedisk
-app-install` with administrator rights copies \$disk and the app to
+The Windows installer, `cachedisk-setup-vX.Y.Z-windows-x64.exe` (built from
+`setup/`), holds the app and `cachedisk.exe`. It unpacks them to a folder of
+its own in %TEMP% and opens the app with `--setup`: the Install card alone,
+which installs as below and then opens the installed app. `--quiet`
+installs without a window. The zip has the same two programs; run from
+where it was unzipped, the app offers **Install \$disk** on its Drives
+screen. Either way, Install is one run of `cachedisk
+app-install` with administrator rights: it copies \$disk and the app to
 `C:\Program Files\cachedisk`, adds \$disk to the Start menu and to
 Installed apps, and the app offers to switch to the installed copy. Over
 an older version, a cachedisk.exe that a mounted drive still runs moves

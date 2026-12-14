@@ -19,6 +19,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const PROGRAM: &str = "cachedisk.exe";
 #[cfg_attr(not(windows), allow(dead_code))]
 const APP: &str = "cachedisk-app.exe";
+/// The licences, installed beside them when they are beside this program
+/// (the installer and the zip have them).
+#[cfg_attr(not(windows), allow(dead_code))]
+const LICENCES: [&str; 3] = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD-PARTY-NOTICES.txt"];
 
 /// `cachedisk app-install [--pipe NAME]`.
 pub fn app_install(args: &[String]) -> Result<(), String> {
@@ -344,6 +348,13 @@ if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force
         let (program, installed_app) = (dir.join(PROGRAM), dir.join(APP));
         let program_in_use = install_program(&exe, &program, &delete_at_restart)?;
         let app_in_use = install_program(&app, &installed_app, &delete_at_restart)?;
+        for name in LICENCES {
+            let from = here.join(name);
+            if from.is_file() && !same_file(&from, &dir.join(name)) {
+                std::fs::copy(&from, dir.join(name))
+                    .map_err(|e| denied(format!("cannot copy {} to {}", from.display(), dir.display()), e))?;
+            }
+        }
 
         step("Adding $disk to the Start menu and to Installed apps");
         let size_kb =
@@ -394,7 +405,8 @@ if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key -Recurse -Force
         let mut later = 0;
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            if !(name == PROGRAM || name == APP || name.ends_with(".old")) {
+            let licence = LICENCES.iter().any(|l| l.eq_ignore_ascii_case(&name));
+            if !(name == PROGRAM || name == APP || licence || name.ends_with(".old")) {
                 continue;
             }
             let path = e.path();

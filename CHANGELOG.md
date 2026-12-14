@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A Windows installer: `cachedisk-setup-vX.Y.Z-windows-x64.exe`, one signed
+  download. It holds cachedisk, the app and their licences, opens the app's
+  Install screen (one administrator prompt), then opens the installed app.
+  `--quiet` installs without a window, for scripts and package managers.
+  Upgrades and Uninstall work as before. The zip is still there.
+- Installing (`cachedisk app-install`, the installer, the app's Install)
+  puts the licences and third-party notices beside the programs in
+  Program Files too, and uninstalling removes them.
 - Linux gets the commands the app runs to set up and look after a drive:
   `cachedisk setup` (and `setup-erase`), `mount`, `unmount`, `allow-mount`,
   `resize-cache`, `grow` and `remove`. Each takes its request on standard

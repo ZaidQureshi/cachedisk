@@ -1,0 +1,23 @@
+# cachedisk-setup.exe: the Windows installer. One signed file that holds
+# cachedisk.exe, the app and their licences; it unpacks them to a folder of
+# its own and opens the app's Install screen, which installs them as the
+# app always has (`cachedisk app-install`).
+#
+# A workspace of its own, like app/: it is built only after the programs
+# it holds are built and signed (CACHEDISK_SETUP_FILES names their folder;
+# see build.rs). It takes no crates.
+[workspace]
+
+[package]
+name = "cachedisk-setup"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.81"
+license = "MIT OR Apache-2.0"
+description = "The cachedisk installer for Windows"
+repository = "https://github.com/ZaidQureshi/cachedisk"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

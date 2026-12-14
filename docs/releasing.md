@@ -2,16 +2,21 @@
 
 Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`. It:
 
-1. checks that the tag matches `version` in `Cargo.toml` and in
-   `app/Cargo.toml` (bump both together);
+1. checks that the tag matches `version` in `Cargo.toml`,
+   `app/Cargo.toml` and `setup/Cargo.toml` (bump all three together);
 2. on a GitHub Windows runner, runs the tests and builds `cachedisk.exe` and
    the app, `cachedisk-app.exe` (from `app/`, a workspace of its own);
 3. signs both with Azure Artifact Signing, timestamped, and checks the
-   signatures;
+   signatures; then builds the installer, `cachedisk-setup.exe` (from
+   `setup/`, which holds the two signed programs and their licences:
+   `scripts/build-windows-setup.ps1`), signs and checks it too, and installs,
+   reinstalls and uninstalls with it on the runner
+   (`scripts/e2e-windows-installer.ps1`);
 4. packages `cachedisk-vX.Y.Z-windows-x64.zip` (the program, the app,
    README, INSTALL.md, licences, changelog, and THIRD-PARTY-NOTICES.txt:
    the licences of the crates and the font the app is built from, written
-   by `scripts/third-party-notices.py`), the bare `cachedisk.exe` and its
+   by `scripts/third-party-notices.py`), the installer as
+   `cachedisk-setup-vX.Y.Z-windows-x64.exe`, the bare `cachedisk.exe` and its
    `.pdb`, with a GitHub build provenance attestation;
 5. on GitHub Linux runners (x86_64 and arm64), in an Ubuntu 22.04
    container, runs the tests, builds `cachedisk`, checks that it needs no
@@ -34,7 +39,7 @@ A maintainer then reads the draft, edits its notes and publishes it.
 ## Making a release
 
 ```
-# Cargo.toml: bump version; CHANGELOG.md: add the section. Merge to main.
+# Cargo.toml, app/Cargo.toml, setup/Cargo.toml: bump version; CHANGELOG.md: add the section. Merge to main.
 git tag -s vX.Y.Z -m "cachedisk vX.Y.Z"   # or -a if you do not sign tags
 git push origin vX.Y.Z
 ```

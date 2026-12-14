@@ -108,6 +108,12 @@ jobs:
             echo "::error file=Cargo.lock::cachedisk takes no crates from crates.io (the app's go in app/Cargo.lock)"
             exit 1
           fi
+      - name: Only our own code in the installer (setup/Cargo.lock)
+        run: |
+          if grep -n '^source = ' setup/Cargo.lock; then
+            echo "::error file=setup/Cargo.lock::the installer takes no crates from crates.io"
+            exit 1
+          fi
 
   # The app (app/, a workspace of its own). Its tests click through the
   # window against the demo, draw each screen on the CPU and compare the

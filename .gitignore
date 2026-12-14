@@ -4,3 +4,4 @@ scripts/trial.local.psd1
 tools/
 /_site
 /.venv
+/setup-files
