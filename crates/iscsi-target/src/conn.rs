@@ -1703,18 +1703,13 @@ impl Writer {
             if !close {
                 close = self.gather(rx, &mut ready, start)?;
             }
-            let shared = self.target.config.send_gap_shared;
-            let last = if shared { self.seq.last_send() } else { sent };
-            if let (false, Some(gap), Some(last)) = (close, self.target.config.send_gap, last) {
-                close = self.hold(rx, &mut ready, last + gap)?;
+            if let (false, Some(gap), Some(sent)) = (close, self.target.config.send_gap, sent) {
+                close = self.hold(rx, &mut ready, sent + gap)?;
             }
             let pool = &self.pool;
             self.w.send(|b| pool.put(b))?;
             let now = Instant::now();
             sent = Some(now);
-            if shared {
-                self.seq.sent(now);
-            }
             let wire = &self.target.counters.wire;
             wire.send.record(now - start);
             if !ready.is_empty() {

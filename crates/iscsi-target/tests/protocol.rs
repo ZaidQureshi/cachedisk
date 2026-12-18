@@ -1361,38 +1361,29 @@ fn the_send_gap_spaces_the_sends_and_gathers_what_is_ready_meanwhile() {
 }
 
 /// In a session of two connections, each counts the send gap from its own
-/// sends; with `send_gap_shared`, from the last send on either.
+/// sends: a send on one does not hold the other.
 #[test]
-fn a_shared_send_gap_counts_from_the_last_send_on_any_connection() {
-    for shared in [false, true] {
-        let gap = Duration::from_millis(400);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
-        cfg.prefs.max_connections = 2;
-        cfg.send_gap = Some(gap);
-        cfg.send_gap_shared = shared;
-        let target = Target::new(cfg, Arc::new(MemDisk(Mutex::new(vec![0; 8 << 20]))));
-        let served = target.clone();
-        std::thread::spawn(move || iscsi_target::serve(listener, served));
-        let (_, mut conns) = mcs_session(addr, 2, &[]);
-        for c in &conns {
-            c.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        }
-        let before = target.wire_stats();
-        let t = Instant::now();
-        assert_eq!(conns[0].read10(0, 8), vec![0u8; 8 * BS]);
-        conns[1].cmd_sn = conns[0].cmd_sn;
-        assert_eq!(conns[1].read10(8, 8), vec![0u8; 8 * BS]);
-        let waits = target.wire_stats().since(&before).gap.count();
-        if shared {
-            assert!(t.elapsed() >= gap, "the second connection did not wait: {:?}", t.elapsed());
-            assert_eq!(waits, 1);
-        } else {
-            assert!(t.elapsed() < Duration::from_millis(250), "the second connection waited {:?}", t.elapsed());
-            assert_eq!(waits, 0);
-        }
+fn each_connection_counts_the_send_gap_from_its_own_sends() {
+    let gap = Duration::from_millis(400);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+    cfg.prefs.max_connections = 2;
+    cfg.send_gap = Some(gap);
+    let target = Target::new(cfg, Arc::new(MemDisk(Mutex::new(vec![0; 8 << 20]))));
+    let served = target.clone();
+    std::thread::spawn(move || iscsi_target::serve(listener, served));
+    let (_, mut conns) = mcs_session(addr, 2, &[]);
+    for c in &conns {
+        c.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     }
+    let before = target.wire_stats();
+    let t = Instant::now();
+    assert_eq!(conns[0].read10(0, 8), vec![0u8; 8 * BS]);
+    conns[1].cmd_sn = conns[0].cmd_sn;
+    assert_eq!(conns[1].read10(8, 8), vec![0u8; 8 * BS]);
+    assert!(t.elapsed() < Duration::from_millis(250), "the second connection waited {:?}", t.elapsed());
+    assert_eq!(target.wire_stats().since(&before).gap.count(), 0);
 }
 
 /// The send gap holds batches of a connection with direct reads too, and

@@ -75,9 +75,13 @@ pub enum NasSource {
 /// The loopback connection's send buffer on Windows unless the
 /// configuration says otherwise (`tcp_send_buffer`).
 pub(crate) const DEFAULT_SEND_BUFFER: usize = 8 << 20;
-/// How long the writer waits to send responses together on Windows unless
-/// the configuration says otherwise (`tcp_coalesce_us`).
-pub(crate) const DEFAULT_COALESCE_US: u32 = 100;
+/// The least time between two sends of responses on Windows unless the
+/// configuration says otherwise (`tcp_send_gap_us`).
+pub(crate) const DEFAULT_SEND_GAP_US: u32 = 60;
+/// How long the writer waits to send responses together on Windows when
+/// the send gap is off and the configuration says nothing
+/// (`tcp_coalesce_us`).
+pub(crate) const COALESCE_WITHOUT_GAP_US: u32 = 100;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -144,10 +148,11 @@ pub struct Config {
     /// acknowledgements, which halved the speed of 1 MiB reads.
     pub tcp_send_buffer: Option<usize>,
     /// Wait up to this many microseconds for the responses of the commands
-    /// running and send them together; 0: send what is ready at once. 100
-    /// on Windows by default: Windows' iSCSI initiator stops reading the
-    /// connection for one or two 15.6 ms timer ticks when responses arrive
-    /// microseconds apart, which made parallel reads 2 to 6 times slower.
+    /// running and send them together; 0: send what is ready at once. 0 by
+    /// default, but 100 on Windows when the send gap is off: Windows'
+    /// iSCSI initiator stops reading the connection for one or two 15.6 ms
+    /// timer ticks when responses arrive microseconds apart, which made
+    /// parallel reads 2 to 6 times slower. The send gap does better.
     pub tcp_coalesce_us: u32,
     /// The most one send call to the initiator carries, in whole PDUs.
     /// 256 KiB by default: Windows' initiator held its window shut most of
@@ -158,12 +163,10 @@ pub struct Config {
     /// responses to the start of the next, waited for while more responses
     /// join the batch; 0: none. With Windows' loopback, responses that land
     /// while the initiator sends its next commands can hold the connection
-    /// up for a timer tick. 0 by default until measured.
+    /// up for a timer tick. 60 on Windows by default (0 elsewhere): with
+    /// no coalescing, 32 workers and direct reads, it doubled 4 KiB reads
+    /// at QD8 on G:.
     pub tcp_send_gap_us: u32,
-    /// With several connections per session (iscsi_connections), count the
-    /// send gap from the last send on any of them, not only on the
-    /// connection's own. Off by default while it is measured.
-    pub tcp_send_gap_shared: bool,
     /// Replies that wait for the same connection go out together (NBD and
     /// NFS).
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -187,12 +190,15 @@ pub struct Config {
     pub iscsi_connections: u32,
     /// iSCSI: reads that are wholly in the read cache are read from the
     /// cache file by the connection's own threads, with asynchronous I/O,
-    /// instead of by a worker. Off by default while it is measured.
+    /// instead of by a worker. On by default on Windows (off elsewhere):
+    /// with the send gap, 12% more 4 KiB reads at QD1 on G:, 32% more at
+    /// QD8 and 26% more at QD32.
     pub direct_reads: bool,
     /// The most direct reads in flight on one connection; more reads go
     /// to the read workers, which read in parallel (0: no limit). One
     /// thread starts every direct read of a connection, which capped 4
-    /// threads x QD32 at about 160k reads/s on G:.
+    /// threads x QD32 at about 164k reads/s on G:; 16, the default, gave
+    /// 211k and never acts at QD16 or less.
     pub direct_reads_max: usize,
     /// Linux and macOS: the accounts that may mount and unmount the drive,
     /// and prefetch into it, without a password (`cachedisk service
@@ -271,10 +277,9 @@ impl Config {
         let mut status_path = None;
         let mut log_path = None;
         let mut tcp_send_buffer = cfg!(windows).then_some(DEFAULT_SEND_BUFFER);
-        let mut tcp_coalesce_us = if cfg!(windows) { DEFAULT_COALESCE_US } else { 0 };
+        let mut tcp_coalesce_us = None;
         let mut tcp_send_chunk = 256usize << 10;
-        let mut tcp_send_gap_us = 0u32;
-        let mut tcp_send_gap_shared = false;
+        let mut tcp_send_gap_us = if cfg!(windows) { DEFAULT_SEND_GAP_US } else { 0 };
         let mut reply_batching = true;
         let mut nbd_send_buffer = Some(DEFAULT_NBD_SEND_BUFFER);
         let mut nbd_connections = 1usize;
@@ -283,8 +288,8 @@ impl Config {
         // 2.6 times as fast, 1 MiB reads 1.9 times.
         let mut cpu_latency_us = CpuWake::Auto;
         let mut iscsi_connections = 1u32;
-        let mut direct_reads = false;
-        let mut direct_reads_max = 32usize;
+        let mut direct_reads = cfg!(windows);
+        let mut direct_reads_max = 16usize;
         let mut mount_users = Vec::new();
 
         for (n, raw) in text.lines().enumerate() {
@@ -380,8 +385,9 @@ impl Config {
                 "status_path" => status_path = Some(PathBuf::from(v)),
                 "log_path" => log_path = Some(PathBuf::from(v)),
                 "tcp_coalesce_us" => {
-                    tcp_coalesce_us = number(k, v).map_err(at)?;
-                    if tcp_coalesce_us > 10_000 {
+                    let us = number(k, v).map_err(at)?;
+                    tcp_coalesce_us = Some(us);
+                    if us > 10_000 {
                         return Err(at("tcp_coalesce_us must be 0 (off) to 10000 microseconds".into()));
                     }
                 }
@@ -392,7 +398,6 @@ impl Config {
                     }
                     tcp_send_chunk = b as usize;
                 }
-                "tcp_send_gap_shared" => tcp_send_gap_shared = yes_no(k, v).map_err(at)?,
                 "tcp_send_gap_us" => {
                     tcp_send_gap_us = number(k, v).map_err(at)?;
                     if tcp_send_gap_us > 1000 {
@@ -489,8 +494,15 @@ impl Config {
         }
         // 32 for the kernel's NBD driver: on the test machine 4 KiB reads at
         // queue depth 32 were 1.5 times as fast as with 8 (2 with batched
-        // replies). Windows' initiator was slower with 16.
-        let workers = workers.unwrap_or(if frontend == Frontend::Nbd { 32 } else { 8 });
+        // replies). 32 on Windows too, since the send gap: on G:, 4 KiB
+        // reads from 4 threads at QD32 went from about 104k/s (8 workers,
+        // responses held) to 241k (32, with the gap).
+        let workers = workers.unwrap_or(if frontend == Frontend::Nbd || cfg!(windows) { 32 } else { 8 });
+        // With the send gap on, the responses that become ready meanwhile
+        // go out together already; without it, Windows' initiator needs
+        // them held.
+        let tcp_coalesce_us =
+            tcp_coalesce_us.unwrap_or(if cfg!(windows) && tcp_send_gap_us == 0 { COALESCE_WITHOUT_GAP_US } else { 0 });
         if !(1..=256).contains(&workers) {
             return Err("workers must be between 1 and 256".into());
         }
@@ -553,7 +565,6 @@ impl Config {
             tcp_coalesce_us,
             tcp_send_chunk,
             tcp_send_gap_us,
-            tcp_send_gap_shared,
             reply_batching,
             nbd_send_buffer,
             nbd_connections,
@@ -732,10 +743,17 @@ mod tests {
     fn loopback_connection_settings() {
         let base = "nas_serial = a\ncache_path = x\n";
         let c = parse(base).unwrap();
-        // Windows' initiator needs the 8 MiB send buffer and the responses
-        // sent together; elsewhere the system's defaults stand.
-        let (buffer, coalesce) = if cfg!(windows) { (Some(8 << 20), 100) } else { (None, 0) };
-        assert_eq!((c.tcp_send_buffer, c.tcp_coalesce_us, c.tcp_send_chunk), (buffer, coalesce, 256 << 10));
+        // Windows' initiator needs the 8 MiB send buffer and a gap between
+        // sends; elsewhere the system's defaults stand.
+        let (buffer, gap) = if cfg!(windows) { (Some(8 << 20), 60) } else { (None, 0) };
+        assert_eq!((c.tcp_send_buffer, c.tcp_send_gap_us), (buffer, gap));
+        assert_eq!((c.tcp_coalesce_us, c.tcp_send_chunk), (0, 256 << 10));
+        // With the gap off, Windows gets its responses held instead, unless
+        // the configuration says otherwise.
+        let c = parse(&format!("{base}tcp_send_gap_us = 0")).unwrap();
+        assert_eq!((c.tcp_send_gap_us, c.tcp_coalesce_us), (0, if cfg!(windows) { 100 } else { 0 }));
+        let c = parse(&format!("{base}tcp_coalesce_us = 0\ntcp_send_gap_us = 0")).unwrap();
+        assert_eq!((c.tcp_send_gap_us, c.tcp_coalesce_us), (0, 0));
         let c = parse(&format!("{base}tcp_coalesce_us = 0\ntcp_send_buffer = auto")).unwrap();
         assert_eq!((c.tcp_coalesce_us, c.tcp_send_buffer), (0, None));
         let c = parse(&format!("{base}tcp_send_buffer = 8M\ntcp_coalesce_us = 200\ntcp_send_chunk = 1M")).unwrap();
@@ -744,20 +762,20 @@ mod tests {
         assert!(parse(&format!("{base}tcp_send_buffer = 0")).unwrap_err().contains("64K"));
         assert!(parse(&format!("{base}tcp_send_buffer = 1G")).is_err());
         assert!(parse(&format!("{base}tcp_coalesce_us = 10001")).unwrap_err().contains("10000"));
-        assert_eq!(c.tcp_send_gap_us, 0, "no send gap unless asked for");
-        assert_eq!(parse(&format!("{base}tcp_send_gap_us = 30")).unwrap().tcp_send_gap_us, 30);
+        let c = parse(&format!("{base}tcp_send_gap_us = 30")).unwrap();
+        assert_eq!((c.tcp_send_gap_us, c.tcp_coalesce_us), (30, 0));
         assert!(parse(&format!("{base}tcp_send_gap_us = 1001")).unwrap_err().contains("1000"));
-        assert!(!c.tcp_send_gap_shared, "each connection keeps its own gap unless asked");
-        assert!(parse(&format!("{base}tcp_send_gap_shared = yes")).unwrap().tcp_send_gap_shared);
         assert_eq!(c.iscsi_connections, 1);
         assert_eq!(parse(&format!("{base}iscsi_connections = 4")).unwrap().iscsi_connections, 4);
         for bad in ["0", "9", "two"] {
             assert!(parse(&format!("{base}iscsi_connections = {bad}")).is_err(), "{bad}");
         }
-        assert!(!c.direct_reads, "direct reads are off unless asked for");
+        assert_eq!(c.direct_reads, cfg!(windows), "direct reads are on by default on Windows");
         assert!(parse(&format!("{base}direct_reads = yes")).unwrap().direct_reads);
+        assert!(!parse(&format!("{base}direct_reads = no")).unwrap().direct_reads);
         assert!(parse(&format!("{base}direct_reads = maybe")).unwrap_err().contains("yes or no"));
-        assert_eq!(c.direct_reads_max, 32);
+        assert_eq!(c.direct_reads_max, 16);
+        assert_eq!(parse(&format!("{base}direct_reads_max = 32")).unwrap().direct_reads_max, 32);
         assert_eq!(parse(&format!("{base}direct_reads_max = 0")).unwrap().direct_reads_max, 0);
         assert_eq!(parse(&format!("{base}direct_reads_max = 16")).unwrap().direct_reads_max, 16);
         assert!(parse(&format!("{base}direct_reads_max = 4097")).unwrap_err().contains("4096"));
@@ -766,6 +784,7 @@ mod tests {
         assert!(parse(&format!("{base}priority = high")).is_err());
         assert!(parse(&format!("{base}worker_wake = oldest")).is_err());
         assert!(parse(&format!("{base}worker_spin_us = 50")).is_err());
+        assert!(parse(&format!("{base}tcp_send_gap_shared = yes")).is_err());
     }
 
     #[test]
@@ -774,9 +793,10 @@ mod tests {
         let c = parse(base).unwrap();
         assert!(c.reply_batching);
         assert_eq!((c.nbd_send_buffer, c.nbd_connections, c.cpu_latency_us), (Some(4 << 20), 1, CpuWake::Auto));
-        // More threads for the kernel's NBD driver (Linux's frontend).
-        assert_eq!(c.workers, if cfg!(target_os = "linux") { 32 } else { 8 });
-        assert_eq!(parse(&format!("{base}frontend = iscsi")).unwrap().workers, 8);
+        // More threads for the kernel's NBD driver (Linux's frontend) and
+        // for Windows' initiator.
+        assert_eq!(c.workers, if cfg!(any(target_os = "linux", windows)) { 32 } else { 8 });
+        assert_eq!(parse(&format!("{base}frontend = iscsi")).unwrap().workers, if cfg!(windows) { 32 } else { 8 });
         assert_eq!(parse(&format!("{base}workers = 12")).unwrap().workers, 12);
         let c = parse(&format!(
             "{base}reply_batching = no\nnbd_send_buffer = auto\n\

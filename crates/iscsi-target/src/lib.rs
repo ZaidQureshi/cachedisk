@@ -90,11 +90,6 @@ pub struct TargetConfig {
     /// while the initiator is sending its next commands can hold its
     /// connection up for 8 to 32 ms.
     pub send_gap: Option<std::time::Duration>,
-    /// In a session of several connections, count the send gap from the
-    /// last send on any of them, not only on the connection's own: the
-    /// initiator's next commands on one connection can follow responses
-    /// that arrived on another.
-    pub send_gap_shared: bool,
     /// Serve the reads the device lets the target serve itself
     /// ([`BlockDevice::direct`]) straight from its file: the connection's
     /// threads read it with asynchronous I/O, with no worker in between.
@@ -127,7 +122,6 @@ impl TargetConfig {
             send_chunk: 256 * 1024,
             coalesce: None,
             send_gap: None,
-            send_gap_shared: false,
             direct_reads: false,
             direct_max: 0,
         }

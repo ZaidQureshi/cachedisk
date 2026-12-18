@@ -414,7 +414,6 @@ impl Served {
                 tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
                 tc.send_chunk = cfg.tcp_send_chunk;
                 tc.send_gap = (cfg.tcp_send_gap_us > 0).then(|| Duration::from_micros(cfg.tcp_send_gap_us.into()));
-                tc.send_gap_shared = cfg.tcp_send_gap_shared;
                 tc.prefs.max_connections = cfg.iscsi_connections;
                 tc.direct_reads = cfg.direct_reads;
                 tc.direct_max = cfg.direct_reads_max;
@@ -426,11 +425,14 @@ impl Served {
                     serial,
                     cfg.listen,
                     if target.config.chap.is_some() { " with CHAP" } else { "" },
-                    if target.config.direct_reads { ", cache hits read directly" } else { "" },
-                    match (target.config.send_gap, target.config.send_gap_shared) {
-                        (Some(g), false) => format!(", {} us between sends", g.as_micros()),
-                        (Some(g), true) => format!(", {} us between the session's sends", g.as_micros()),
-                        (None, _) => String::new(),
+                    match (target.config.direct_reads, target.config.direct_max) {
+                        (false, _) => String::new(),
+                        (true, 0) => ", cache hits read directly".into(),
+                        (true, n) => format!(", cache hits read directly ({n} at most per connection)"),
+                    },
+                    match target.config.send_gap {
+                        Some(g) => format!(", {} us between sends", g.as_micros()),
+                        None => String::new(),
                     }
                 );
                 let stop = Arc::new(AtomicBool::new(false));

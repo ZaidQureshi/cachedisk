@@ -18,7 +18,7 @@ use crate::params::Params;
 use crate::{debug, info, warn, Target};
 use std::collections::{HashMap, HashSet};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -54,10 +54,6 @@ pub(crate) struct Seq {
     /// order. `None` with one connection: there a gap means the initiator
     /// skipped numbers, and ExpCmdSN moves past it rather than stall.
     gaps: Option<Mutex<Gaps>>,
-    /// When a send of responses last ended on one of the session's
-    /// connections, in nanoseconds after `epoch`; 0 before the first.
-    last_send_ns: AtomicU64,
-    epoch: Instant,
 }
 
 #[derive(Default)]
@@ -80,24 +76,7 @@ impl Seq {
             window,
             running: AtomicU32::new(0),
             gaps: gaps.then(|| Mutex::new(Gaps::default())),
-            last_send_ns: AtomicU64::new(0),
-            epoch: Instant::now(),
         }
-    }
-
-    /// When a send of responses last ended on one of the session's
-    /// connections, if one has.
-    pub fn last_send(&self) -> Option<Instant> {
-        match self.last_send_ns.load(Ordering::Acquire) {
-            0 => None,
-            ns => Some(self.epoch + Duration::from_nanos(ns)),
-        }
-    }
-
-    /// A send of responses ended at `at`.
-    pub fn sent(&self, at: Instant) {
-        let ns = at.saturating_duration_since(self.epoch).as_nanos().clamp(1, u64::MAX as u128) as u64;
-        self.last_send_ns.fetch_max(ns, Ordering::AcqRel);
     }
 
     pub fn exp(&self) -> u32 {
