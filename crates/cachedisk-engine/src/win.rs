@@ -1119,6 +1119,35 @@ mod tests {
             std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
         }
     }
+
+    /// The handle for reads planned with Engine::plan_hits: unbuffered,
+    /// overlapped, read only, and it sees what the cache's own handles
+    /// write.
+    #[test]
+    fn the_cache_file_hands_out_an_unbuffered_reader() {
+        for (tag, mode) in [("reader-overlapped", IoMode::Overlapped), ("reader-handles", IoMode::Handles(2))] {
+            let p = temp_file(tag, 1 << 20);
+            let s = open_cache_file(&p, mode).unwrap();
+            let mut a = AlignedBuf::zeroed(8192);
+            a.fill(0x5a);
+            s.write_at(65536, &a).unwrap();
+            let r = OverlappedFile::new(s.reader().expect("no reader").unwrap());
+            let mut b = AlignedBuf::zeroed(8192);
+            r.read_at(65536, &mut b).unwrap();
+            assert!(b.iter().all(|&x| x == 0x5a), "{mode}");
+            // Unbuffered: a read that is not in whole sectors fails (100
+            // bytes are not whole sectors of any disk).
+            assert!(r.read_at(100, &mut b[..100]).is_err(), "{mode}");
+            // Read only.
+            assert!(r.write_at(0, &a).is_err(), "{mode}");
+            // A second one, while the first is open.
+            let r2 = OverlappedFile::new(s.reader().expect("no reader").unwrap());
+            r2.read_at(69632, &mut b[..4096]).unwrap();
+            assert!(b[..4096].iter().all(|&x| x == 0x5a), "{mode}");
+            drop((r, r2, s));
+            std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        }
+    }
 }
 
 // ------------------------------------------------- the initiator's logins --

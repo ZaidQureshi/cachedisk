@@ -414,14 +414,16 @@ impl Served {
                 tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
                 tc.send_chunk = cfg.tcp_send_chunk;
                 tc.prefs.max_connections = cfg.iscsi_connections;
+                tc.direct_reads = cfg.direct_reads;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;
                 info!(
-                    "serving {} (serial {}) on {}{}",
+                    "serving {} (serial {}) on {}{}{}",
                     cfg.iqn,
                     serial,
                     cfg.listen,
-                    if target.config.chap.is_some() { " with CHAP" } else { "" }
+                    if target.config.chap.is_some() { " with CHAP" } else { "" },
+                    if target.config.direct_reads { ", cache hits read directly" } else { "" }
                 );
                 let stop = Arc::new(AtomicBool::new(false));
                 let server = {
@@ -825,6 +827,17 @@ fn timing(d: &Stats, t: &TargetStats, secs: f64) -> String {
             s += &format!(", reads {} waiting for a worker", ms_each(t.read_queued_ns, t.reads));
         }
     }
+    if t.direct_reads > 0 {
+        if !s.is_empty() {
+            s += "; ";
+        }
+        s += &format!(
+            "direct reads: {}, avg {}, {:.1} in flight",
+            t.direct_reads,
+            ms_each(t.direct_ns, t.direct_reads),
+            flight(t.direct_ns)
+        );
+    }
     s
 }
 
@@ -1137,6 +1150,7 @@ mod tests {
             queued_ns: 6_000_000_000,
             reads: 400,
             read_queued_ns: 20_000_000,
+            ..TargetStats::default()
         };
         let s = activity(&d, 0, &t, 0.25);
         assert!(
@@ -1154,6 +1168,12 @@ mod tests {
         );
         let t = TargetStats { reads: 0, read_queued_ns: 0, ..t };
         assert!(activity(&d, 0, &t, 0.25).ends_with("32.0 in flight"), "no reads, no read part");
+        let t = TargetStats { direct_reads: 3000, direct_ns: 450_000_000, ..t };
+        assert!(
+            activity(&d, 0, &t, 0.25).ends_with("32.0 in flight; direct reads: 3000, avg 0.150 ms, 1.8 in flight"),
+            "{}",
+            activity(&d, 0, &t, 0.25)
+        );
         assert!(!activity(&Stats::default(), 0, &TargetStats::default(), 1.0).contains("timing"));
     }
 }

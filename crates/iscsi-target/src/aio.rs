@@ -134,7 +134,13 @@ mod win {
         pub unsafe fn read(&self, token: usize, off: u64, buf: *mut u8, len: usize) -> io::Result<()> {
             let len = u32::try_from(len).map_err(|_| io::Error::other("read too large"))?;
             let op = Box::into_raw(Box::new(Op {
-                ov: Overlapped { internal: 0, internal_high: 0, offset: off as u32, offset_high: (off >> 32) as u32, event: null_mut() },
+                ov: Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: off as u32,
+                    offset_high: (off >> 32) as u32,
+                    event: null_mut(),
+                },
                 token,
                 len,
             }));

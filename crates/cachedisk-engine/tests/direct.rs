@@ -46,7 +46,12 @@ impl Rng {
 /// device of `cache_mib` MiB, with a write log of `log_mib` MiB unless 0.
 fn setup(virtual_mib: u64, cache_mib: u64, log_mib: u64) -> (Arc<MemStorage>, Arc<MemStorage>, Vec<u8>) {
     let nas = Arc::new(MemStorage::new(IMAGE_DATA_OFFSET + virtual_mib * MIB, 4096));
-    let p = ImageParams { image_uuid: Uuid::from_random([7; 16]), virtual_size: None, label: "direct".into(), discard: false };
+    let p = ImageParams {
+        image_uuid: Uuid::from_random([7; 16]),
+        virtual_size: None,
+        label: "direct".into(),
+        discard: false,
+    };
     format_image(&*nas, &p).unwrap();
     let mut data = vec![0u8; (virtual_mib * MIB) as usize];
     Rng(0x5eed).fill(&mut data);
@@ -287,7 +292,8 @@ fn a_file_cache_device_hands_out_a_reader() {
     f.write_at(8192, &block).unwrap();
     match f.reader() {
         // A buffered Windows handle has no reader.
-        None => assert!(cfg!(windows)),
+        None if cfg!(windows) => {}
+        None => panic!("a file cache device has a reader"),
         Some(r) => {
             let r = r.unwrap();
             #[cfg(unix)]

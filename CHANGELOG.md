@@ -32,6 +32,13 @@
 - Windows: when the app asks cachedisk to erase a NAS volume or to remove a
   drive, cachedisk asks once more, in a Yes/No box of its own, before it
   does.
+- New setting `direct_reads` (iSCSI; off by default while it is
+  measured): reads whose data is all in the SSD cache are read from the
+  cache file by the connection's own threads, with asynchronous I/O (an
+  I/O completion port on Windows), and answered from there, without a
+  worker thread in between; the pieces of a large read are read at once.
+  A read that fails there is served the usual way, from the NAS. The
+  statistics lines count them as `direct reads`.
 
 ## 0.3.0
 

@@ -159,6 +159,14 @@ So leave it at 1 unless your own measurements say otherwise. The
 variants `conn2` and `conn4` of `scripts/speed-variants.ps1` measure
 them against your installed build.
 
+**Direct reads (`direct_reads`).** With `direct_reads = yes`, a read
+whose data is all in the SSD cache, in whole 4 KiB blocks and none of it
+waiting in the write log, is read from the cache file by the loopback
+connection's own threads, with asynchronous I/O, and answered from
+there; it no longer waits for a worker and back. Every other read is
+served as before. It is off by default until it has been measured on
+Windows. The statistics lines count these reads as `direct reads`.
+
 ## 5. Prepare the volume and the cache
 
 ```

@@ -116,8 +116,18 @@ impl Fast {
         let base = buf.as_mut_ptr();
         let n = pieces.len();
         debug_assert!(n > 0 && pieces.iter().all(|p| p.at + p.len <= edtl as usize));
-        let job =
-            Box::new(Job { itt, lun, cdb: *cdb, edtl, ready, started, buf, ticket: Some(ticket), left: n, error: None });
+        let job = Box::new(Job {
+            itt,
+            lun,
+            cdb: *cdb,
+            edtl,
+            ready,
+            started,
+            buf,
+            ticket: Some(ticket),
+            left: n,
+            error: None,
+        });
         let token = Box::into_raw(job) as usize;
         self.jobs.fetch_add(1, Ordering::AcqRel);
         for (i, p) in pieces.iter().enumerate() {

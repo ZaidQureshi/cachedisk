@@ -391,6 +391,56 @@ fn write_back_data_survives_clean_restarts_and_kills() {
     server.stop();
 }
 
+/// The number in "direct reads: N" of the log's totals line, 0 if none.
+fn total_direct_reads(log: &str) -> u64 {
+    let line = log.lines().find(|l| l.contains("totals: ")).expect("no totals line");
+    line.split_once("direct reads: ")
+        .map_or(0, |(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap())
+}
+
+#[test]
+fn reads_straight_from_the_cache_file_return_the_right_data() {
+    // Write-through, then write-back: there reads of data still in the log
+    // must not be read from the cache's lines.
+    for log_mib in [0, 64] {
+        let env = Env::with_log(&format!("direct-{log_mib}"), log_mib);
+        let text = fs::read_to_string(&env.conf).unwrap();
+        fs::write(&env.conf, format!("{text}direct_reads = yes\n")).unwrap();
+        let mut model = Model::new();
+        let mut rng = Rng(0x5851_f42d_4c95_7f2d ^ log_mib);
+
+        let server = env.start();
+        assert!(server.log().contains(", cache hits read directly"), "{}", server.log());
+        let mut ini = env.login();
+        random_io(&mut ini, &mut model, &mut rng, 600);
+        for pass in 0..3 {
+            model.verify_all(&mut ini, &format!("pass {pass}"));
+        }
+        random_io(&mut ini, &mut model, &mut rng, 600);
+        model.verify_all(&mut ini, "after more I/O");
+        if log_mib > 0 {
+            wait_written_back(&server);
+            model.verify_all(&mut ini, "after writeback");
+        }
+        ini.logout().unwrap();
+        let log = server.stop();
+        assert!(!log.contains("ERRORS"), "{log}");
+        let direct = total_direct_reads(&log);
+        assert!(direct >= 128, "only {direct} reads were read straight from the cache file:\n{log}");
+        model.verify_nas_file(&env.nas);
+
+        // Warm start: the cache holds the whole disk, so every read of it
+        // goes straight to the file.
+        let server = env.start();
+        let mut ini = env.login();
+        model.verify_all(&mut ini, "after a clean restart");
+        ini.logout().unwrap();
+        let log = server.stop();
+        let direct = total_direct_reads(&log);
+        assert_eq!(direct, (DISK / (256 << 10)) as u64, "after a warm start:\n{log}");
+    }
+}
+
 fn status_of(env: &Env) -> std::collections::BTreeMap<String, String> {
     let text = fs::read_to_string(env.dir.join("e2e.status")).unwrap();
     text.lines().filter_map(|l| l.split_once(" = ")).map(|(k, v)| (k.to_string(), v.to_string())).collect()

@@ -175,6 +175,10 @@ pub struct Config {
     /// and on Windows how many the service opens for the drive. 1, the
     /// default, keeps the one connection Windows makes.
     pub iscsi_connections: u32,
+    /// iSCSI: reads that are wholly in the read cache are read from the
+    /// cache file by the connection's own threads, with asynchronous I/O,
+    /// instead of by a worker. Off by default while it is measured.
+    pub direct_reads: bool,
     /// Linux and macOS: the accounts that may mount and unmount the drive,
     /// and prefetch into it, without a password (`cachedisk service
     /// install` writes the permission rule for them on Linux; `cachedisk
@@ -262,6 +266,7 @@ impl Config {
         // 2.6 times as fast, 1 MiB reads 1.9 times.
         let mut cpu_latency_us = CpuWake::Auto;
         let mut iscsi_connections = 1u32;
+        let mut direct_reads = false;
         let mut mount_users = Vec::new();
 
         for (n, raw) in text.lines().enumerate() {
@@ -418,6 +423,7 @@ impl Config {
                         return Err(at("iscsi_connections must be 1 to 8".into()));
                     }
                 }
+                "direct_reads" => direct_reads = yes_no(k, v).map_err(at)?,
                 "mount_users" => {
                     mount_users = Vec::new();
                     for u in v.split(',').map(str::trim).filter(|u| !u.is_empty()) {
@@ -520,6 +526,7 @@ impl Config {
             nbd_connections,
             cpu_latency_us,
             iscsi_connections,
+            direct_reads,
             mount_users,
         })
     }
@@ -708,6 +715,9 @@ mod tests {
         for bad in ["0", "9", "two"] {
             assert!(parse(&format!("{base}iscsi_connections = {bad}")).is_err(), "{bad}");
         }
+        assert!(!c.direct_reads, "direct reads are off unless asked for");
+        assert!(parse(&format!("{base}direct_reads = yes")).unwrap().direct_reads);
+        assert!(parse(&format!("{base}direct_reads = maybe")).unwrap_err().contains("yes or no"));
         // The switches of the speed tests that did not help are gone.
         assert!(parse(&format!("{base}tcp_quick_ack = yes")).is_err());
         assert!(parse(&format!("{base}priority = high")).is_err());
