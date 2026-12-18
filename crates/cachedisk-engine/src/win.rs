@@ -957,14 +957,7 @@ pub fn create_cache_file(path: &Path, size: u64, progress: &mut dyn FnMut(u64)) 
             file.sync_all()?;
             return Ok(Allocation::ValidDataSet);
         }
-        let zeros = crate::align::AlignedBuf::zeroed(8 << 20);
-        let mut at = 0u64;
-        while at < size {
-            let n = (size - at).min(zeros.len() as u64) as usize;
-            std::os::windows::fs::FileExt::seek_write(&file, &zeros[..n], at)?;
-            at += n as u64;
-            progress(at);
-        }
+        zero_fill(&file, size, progress)?;
         file.sync_all()?;
         Ok(Allocation::ZeroFilled)
     })();
@@ -973,6 +966,46 @@ pub fn create_cache_file(path: &Path, size: u64, progress: &mut dyn FnMut(u64)) 
         let _ = std::fs::remove_file(path);
     }
     result
+}
+
+/// Creates a zero-filled cache file of `size` bytes for a benchmark: like
+/// [`create_cache_file`], except that the account that creates it can open
+/// it again even when it does not run elevated (an unelevated administrator
+/// holds the Administrators group only to deny). Being readable by its
+/// owner, it is always zero-filled, never given old disk contents.
+pub fn create_scratch_cache_file(path: &Path, size: u64) -> io::Result<()> {
+    if size % 4096 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the cache file size must be a multiple of 4 KiB"));
+    }
+    let file = create_with_sddl(
+        path,
+        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)",
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_FLAG_NO_BUFFERING,
+    )?;
+    let result = (|| {
+        file.set_len(size)?;
+        zero_fill(&file, size, &mut |_| {})?;
+        file.sync_all()
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+/// Writes zeros over the first `size` bytes of `file` (a multiple of 4 KiB),
+/// which may be open without buffering.
+fn zero_fill(file: &File, size: u64, progress: &mut dyn FnMut(u64)) -> io::Result<()> {
+    let zeros = crate::align::AlignedBuf::zeroed(8 << 20);
+    let mut at = 0u64;
+    while at < size {
+        let n = (size - at).min(zeros.len() as u64) as usize;
+        std::os::windows::fs::FileExt::seek_write(file, &zeros[..n], at)?;
+        at += n as u64;
+        progress(at);
+    }
+    Ok(())
 }
 
 /// A new handle on the file `f` is open on, for unbuffered overlapped
@@ -1147,6 +1180,26 @@ mod tests {
             drop((r, r2, s));
             std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
         }
+    }
+
+    /// A benchmark's scratch cache file: zero-filled, opened again by the
+    /// account that made it, never made over an existing file.
+    #[test]
+    fn a_scratch_cache_file_is_zeroed_and_opens_again() {
+        let dir = std::env::temp_dir().join(format!("cachedisk-win-scratch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.bin");
+        create_scratch_cache_file(&p, 4 << 20).unwrap();
+        let s = open_cache_file(&p, IoMode::Overlapped).unwrap();
+        assert_eq!(s.size(), 4 << 20);
+        let mut b = AlignedBuf::zeroed(1 << 20);
+        b.fill(0xee);
+        s.read_at(3 << 20, &mut b).unwrap();
+        assert!(b.iter().all(|&x| x == 0));
+        drop(s);
+        assert!(create_scratch_cache_file(&p, 4 << 20).is_err(), "an existing file is never replaced");
+        assert!(create_scratch_cache_file(&dir.join("odd.bin"), 4097).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

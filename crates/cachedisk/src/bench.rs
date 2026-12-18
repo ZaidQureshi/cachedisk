@@ -320,7 +320,9 @@ fn write_engine(path: &Path, o: &WriteOpts, mode: IoMode) -> Result<Arc<cachedis
     let size = o.log + (256 << 20);
     #[cfg(windows)]
     let ssd = {
-        cachedisk_engine::win::create_cache_file(path, size, &mut |_| {}).map_err(fail("cannot create", path))?;
+        // Not create_cache_file: only SYSTEM and Administrators could open
+        // that one again, so an unelevated benchmark could not.
+        cachedisk_engine::win::create_scratch_cache_file(path, size).map_err(fail("cannot create", path))?;
         cachedisk_engine::win::open_cache_file(path, mode).map_err(fail("cannot open", path))?
     };
     #[cfg(not(windows))]
