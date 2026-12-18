@@ -136,6 +136,14 @@ $AllVariants = [ordered]@{
     gap30_nc         = [ordered]@{ tcp_send_gap_us = '30'; tcp_coalesce_us = '0' }
     gap60_nc         = [ordered]@{ tcp_send_gap_us = '60'; tcp_coalesce_us = '0' }
     gap100_nc        = [ordered]@{ tcp_send_gap_us = '100'; tcp_coalesce_us = '0' }
+    # The limits lifted (no coalescing, 32 read workers), alone, with a
+    # send gap, with direct reads and with four connections.
+    nc_w32           = [ordered]@{ tcp_coalesce_us = '0'; workers = '32' }
+    gap30_nc_w32     = [ordered]@{ tcp_send_gap_us = '30'; tcp_coalesce_us = '0'; workers = '32' }
+    gap60_nc_w32     = [ordered]@{ tcp_send_gap_us = '60'; tcp_coalesce_us = '0'; workers = '32' }
+    gap100_nc_w32    = [ordered]@{ tcp_send_gap_us = '100'; tcp_coalesce_us = '0'; workers = '32' }
+    gap60_nc_w32_direct = [ordered]@{ tcp_send_gap_us = '60'; tcp_coalesce_us = '0'; workers = '32'; direct_reads = 'yes' }
+    gap60_nc_w32_conn4 = [ordered]@{ tcp_send_gap_us = '60'; tcp_coalesce_us = '0'; workers = '32'; iscsi_connections = '4' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(
