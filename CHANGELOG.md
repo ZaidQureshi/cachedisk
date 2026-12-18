@@ -38,12 +38,18 @@
   I/O completion port on Windows), and answered from there, without a
   worker thread in between; the pieces of a large read are read at once.
   A read that fails there is served the usual way, from the NAS. The
-  statistics lines count them as `direct reads`.
+  statistics lines count them as `direct reads`. Past
+  `direct_reads_max` direct reads in flight on a connection (32 by
+  default, 0 for no limit), reads go to the read workers, which read in
+  parallel: with one thread starting every direct read, 4 threads x QD32
+  stopped at about 160k reads/s on G:.
 - New setting `tcp_send_gap_us` (iSCSI; 0, off, by default while it is
   measured): the least time between two sends of responses on a
   connection, while the responses that become ready join the next one.
   On Windows' loopback, responses landing while the initiator sends its
-  next commands stall its connection for 8 to 32 ms.
+  next commands stall its connection for 8 to 32 ms. With
+  `tcp_send_gap_shared = yes`, the connections of a session count the gap
+  from the last send on any of them.
 - Write-back: a write whose record reached the SSD before an earlier one
   now waits for that one alone. Before, every record that landed woke
   every waiting write, which then went back to sleep.

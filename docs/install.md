@@ -166,6 +166,12 @@ connection's own threads, with asynchronous I/O, and answered from
 there; it no longer waits for a worker and back. Every other read is
 served as before. It is off by default until it has been measured on
 Windows. The statistics lines count these reads as `direct reads`.
+One thread of the connection starts every direct read, so with deep
+queues (several programs reading at once) the read workers, which read
+in parallel, serve more: past `direct_reads_max` direct reads in flight
+on a connection (32 by default, 0 for no limit), reads go to the
+workers, and the statistics lines count them as `more to the workers
+past the limit`.
 
 **A gap between sends (`tcp_send_gap_us`).** On Windows the loopback
 connection does the initiator's receive work inside $disk's send call.
@@ -178,6 +184,13 @@ It is 0 (off) by default until it has been measured. The statistics
 lines count the waits as `waits for the send gap`. The variants `gap30`,
 `gap60` and `gap100` of `scripts/speed-variants.ps1` try it, and
 `gap30_nc`, `gap60_nc` and `gap100_nc` try it with `tcp_coalesce_us = 0`.
+On G: (Windows 11, inline loopback), `tcp_send_gap_us = 60` with
+`tcp_coalesce_us = 0`, `workers = 32` and `direct_reads = yes` doubled
+4K reads at QD8 and beat the old settings everywhere but 4K QD4 (4%
+lower). With several connections per session, each connection counts
+the gap from its own sends; `tcp_send_gap_shared = yes` counts it from
+the last send on any of them, since the initiator's next commands on one
+connection can follow responses on another.
 
 ## 5. Prepare the volume and the cache
 

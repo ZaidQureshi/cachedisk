@@ -1283,7 +1283,12 @@ impl Ffp {
         self.seq.running.fetch_add(1, Ordering::AcqRel);
         let reads = reads_medium(cdb[0]);
         if let (true, true, Some(fast)) = (reads, is_read, &self.fast) {
-            if fast.start(&self.target, &self.pool, itt, lun, cdb, edtl, ready, &mut self.pieces) {
+            let max = self.target.config.direct_max;
+            if max > 0 && fast.jobs() >= max {
+                // This connection's threads have enough to do: the
+                // workers read in parallel.
+                self.target.counters.direct_full.fetch_add(1, Ordering::Relaxed);
+            } else if fast.start(&self.target, &self.pool, itt, lun, cdb, edtl, ready, &mut self.pieces) {
                 return;
             }
         }
@@ -1698,13 +1703,18 @@ impl Writer {
             if !close {
                 close = self.gather(rx, &mut ready, start)?;
             }
-            if let (false, Some(gap), Some(sent)) = (close, self.target.config.send_gap, sent) {
-                close = self.hold(rx, &mut ready, sent + gap)?;
+            let shared = self.target.config.send_gap_shared;
+            let last = if shared { self.seq.last_send() } else { sent };
+            if let (false, Some(gap), Some(last)) = (close, self.target.config.send_gap, last) {
+                close = self.hold(rx, &mut ready, last + gap)?;
             }
             let pool = &self.pool;
             self.w.send(|b| pool.put(b))?;
             let now = Instant::now();
             sent = Some(now);
+            if shared {
+                self.seq.sent(now);
+            }
             let wire = &self.target.counters.wire;
             wire.send.record(now - start);
             if !ready.is_empty() {

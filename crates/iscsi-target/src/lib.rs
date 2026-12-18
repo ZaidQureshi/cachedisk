@@ -90,11 +90,22 @@ pub struct TargetConfig {
     /// while the initiator is sending its next commands can hold its
     /// connection up for 8 to 32 ms.
     pub send_gap: Option<std::time::Duration>,
+    /// In a session of several connections, count the send gap from the
+    /// last send on any of them, not only on the connection's own: the
+    /// initiator's next commands on one connection can follow responses
+    /// that arrived on another.
+    pub send_gap_shared: bool,
     /// Serve the reads the device lets the target serve itself
     /// ([`BlockDevice::direct`]) straight from its file: the connection's
     /// threads read it with asynchronous I/O, with no worker in between.
     /// Needs `workers` above 0; other reads still use the workers.
     pub direct_reads: bool,
+    /// The most direct reads in flight on one connection: a plain read
+    /// that finds that many goes to the read workers instead. 0: no limit.
+    /// The connection's reader starts every direct read and its writer
+    /// ends every one, so with deep queues the workers, which read in
+    /// parallel, serve more reads.
+    pub direct_max: usize,
 }
 
 impl TargetConfig {
@@ -116,7 +127,9 @@ impl TargetConfig {
             send_chunk: 256 * 1024,
             coalesce: None,
             send_gap: None,
+            send_gap_shared: false,
             direct_reads: false,
+            direct_max: 0,
         }
     }
 }
@@ -140,6 +153,9 @@ pub struct TargetStats {
     /// response, summed, in nanoseconds.
     pub direct_reads: u64,
     pub direct_ns: u64,
+    /// Plain reads that went to the read workers because `direct_max`
+    /// direct reads were in flight on their connection.
+    pub direct_full: u64,
 }
 
 impl TargetStats {
@@ -153,6 +169,7 @@ impl TargetStats {
             read_queued_ns: self.read_queued_ns.wrapping_sub(earlier.read_queued_ns),
             direct_reads: self.direct_reads.wrapping_sub(earlier.direct_reads),
             direct_ns: self.direct_ns.wrapping_sub(earlier.direct_ns),
+            direct_full: self.direct_full.wrapping_sub(earlier.direct_full),
         }
     }
 }
@@ -166,6 +183,7 @@ pub(crate) struct Counters {
     pub read_queued_ns: AtomicU64,
     pub direct_reads: AtomicU64,
     pub direct_ns: AtomicU64,
+    pub direct_full: AtomicU64,
     pub wire: wire::WireCounters,
 }
 
@@ -232,6 +250,7 @@ impl Target {
             read_queued_ns: self.counters.read_queued_ns.load(Ordering::Relaxed),
             direct_reads: self.counters.direct_reads.load(Ordering::Relaxed),
             direct_ns: self.counters.direct_ns.load(Ordering::Relaxed),
+            direct_full: self.counters.direct_full.load(Ordering::Relaxed),
         }
     }
 

@@ -231,11 +231,15 @@ microseconds apart), tcp_send_chunk (256K; 4K to 64M: the most one
 send call carries, in whole PDUs), tcp_send_gap_us (0; up to 1000: the
 least time between two sends of responses, while more responses join
 the next one, as Windows' initiator can stall when responses arrive
-while it sends its next commands), iscsi_connections (1; up to 8:
+while it sends its next commands), tcp_send_gap_shared (no; yes: with
+several connections per session, the gap counts from the last send on
+any of them), iscsi_connections (1; up to 8:
 connections per session, which the target allows and the Windows
-service opens for the drive) and direct_reads (no; yes: reads wholly in
+service opens for the drive), direct_reads (no; yes: reads wholly in
 the SSD cache, in whole 4 KiB blocks, are read from the cache file by
-the connection's own threads with asynchronous I/O, not by a worker).
+the connection's own threads with asynchronous I/O, not by a worker)
+and direct_reads_max (32; 0 for no limit, up to 4096: the most direct
+reads in flight on a connection, more go to the workers).
 
 Replies (nbd and nfs): reply_batching (yes: replies of up to 64 KiB of
 data that are ready while another one is being sent go out together, in

@@ -160,6 +160,10 @@ pub struct Config {
     /// while the initiator sends its next commands can hold the connection
     /// up for a timer tick. 0 by default until measured.
     pub tcp_send_gap_us: u32,
+    /// With several connections per session (iscsi_connections), count the
+    /// send gap from the last send on any of them, not only on the
+    /// connection's own. Off by default while it is measured.
+    pub tcp_send_gap_shared: bool,
     /// Replies that wait for the same connection go out together (NBD and
     /// NFS).
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -185,6 +189,11 @@ pub struct Config {
     /// cache file by the connection's own threads, with asynchronous I/O,
     /// instead of by a worker. Off by default while it is measured.
     pub direct_reads: bool,
+    /// The most direct reads in flight on one connection; more reads go
+    /// to the read workers, which read in parallel (0: no limit). One
+    /// thread starts every direct read of a connection, which capped 4
+    /// threads x QD32 at about 160k reads/s on G:.
+    pub direct_reads_max: usize,
     /// Linux and macOS: the accounts that may mount and unmount the drive,
     /// and prefetch into it, without a password (`cachedisk service
     /// install` writes the permission rule for them on Linux; `cachedisk
@@ -265,6 +274,7 @@ impl Config {
         let mut tcp_coalesce_us = if cfg!(windows) { DEFAULT_COALESCE_US } else { 0 };
         let mut tcp_send_chunk = 256usize << 10;
         let mut tcp_send_gap_us = 0u32;
+        let mut tcp_send_gap_shared = false;
         let mut reply_batching = true;
         let mut nbd_send_buffer = Some(DEFAULT_NBD_SEND_BUFFER);
         let mut nbd_connections = 1usize;
@@ -274,6 +284,7 @@ impl Config {
         let mut cpu_latency_us = CpuWake::Auto;
         let mut iscsi_connections = 1u32;
         let mut direct_reads = false;
+        let mut direct_reads_max = 32usize;
         let mut mount_users = Vec::new();
 
         for (n, raw) in text.lines().enumerate() {
@@ -381,6 +392,7 @@ impl Config {
                     }
                     tcp_send_chunk = b as usize;
                 }
+                "tcp_send_gap_shared" => tcp_send_gap_shared = yes_no(k, v).map_err(at)?,
                 "tcp_send_gap_us" => {
                     tcp_send_gap_us = number(k, v).map_err(at)?;
                     if tcp_send_gap_us > 1000 {
@@ -437,6 +449,12 @@ impl Config {
                     }
                 }
                 "direct_reads" => direct_reads = yes_no(k, v).map_err(at)?,
+                "direct_reads_max" => {
+                    direct_reads_max = number(k, v).map_err(at)?;
+                    if direct_reads_max > 4096 {
+                        return Err(at("direct_reads_max must be 0 (no limit) to 4096".into()));
+                    }
+                }
                 "mount_users" => {
                     mount_users = Vec::new();
                     for u in v.split(',').map(str::trim).filter(|u| !u.is_empty()) {
@@ -535,12 +553,14 @@ impl Config {
             tcp_coalesce_us,
             tcp_send_chunk,
             tcp_send_gap_us,
+            tcp_send_gap_shared,
             reply_batching,
             nbd_send_buffer,
             nbd_connections,
             cpu_latency_us,
             iscsi_connections,
             direct_reads,
+            direct_reads_max,
             mount_users,
         })
     }
@@ -727,6 +747,8 @@ mod tests {
         assert_eq!(c.tcp_send_gap_us, 0, "no send gap unless asked for");
         assert_eq!(parse(&format!("{base}tcp_send_gap_us = 30")).unwrap().tcp_send_gap_us, 30);
         assert!(parse(&format!("{base}tcp_send_gap_us = 1001")).unwrap_err().contains("1000"));
+        assert!(!c.tcp_send_gap_shared, "each connection keeps its own gap unless asked");
+        assert!(parse(&format!("{base}tcp_send_gap_shared = yes")).unwrap().tcp_send_gap_shared);
         assert_eq!(c.iscsi_connections, 1);
         assert_eq!(parse(&format!("{base}iscsi_connections = 4")).unwrap().iscsi_connections, 4);
         for bad in ["0", "9", "two"] {
@@ -735,6 +757,10 @@ mod tests {
         assert!(!c.direct_reads, "direct reads are off unless asked for");
         assert!(parse(&format!("{base}direct_reads = yes")).unwrap().direct_reads);
         assert!(parse(&format!("{base}direct_reads = maybe")).unwrap_err().contains("yes or no"));
+        assert_eq!(c.direct_reads_max, 32);
+        assert_eq!(parse(&format!("{base}direct_reads_max = 0")).unwrap().direct_reads_max, 0);
+        assert_eq!(parse(&format!("{base}direct_reads_max = 16")).unwrap().direct_reads_max, 16);
+        assert!(parse(&format!("{base}direct_reads_max = 4097")).unwrap_err().contains("4096"));
         // The switches of the speed tests that did not help are gone.
         assert!(parse(&format!("{base}tcp_quick_ack = yes")).is_err());
         assert!(parse(&format!("{base}priority = high")).is_err());

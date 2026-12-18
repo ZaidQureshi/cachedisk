@@ -1360,6 +1360,41 @@ fn the_send_gap_spaces_the_sends_and_gathers_what_is_ready_meanwhile() {
     assert_eq!(target.wire_stats().since(&before).gap.count(), 1);
 }
 
+/// In a session of two connections, each counts the send gap from its own
+/// sends; with `send_gap_shared`, from the last send on either.
+#[test]
+fn a_shared_send_gap_counts_from_the_last_send_on_any_connection() {
+    for shared in [false, true] {
+        let gap = Duration::from_millis(400);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+        cfg.prefs.max_connections = 2;
+        cfg.send_gap = Some(gap);
+        cfg.send_gap_shared = shared;
+        let target = Target::new(cfg, Arc::new(MemDisk(Mutex::new(vec![0; 8 << 20]))));
+        let served = target.clone();
+        std::thread::spawn(move || iscsi_target::serve(listener, served));
+        let (_, mut conns) = mcs_session(addr, 2, &[]);
+        for c in &conns {
+            c.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        }
+        let before = target.wire_stats();
+        let t = Instant::now();
+        assert_eq!(conns[0].read10(0, 8), vec![0u8; 8 * BS]);
+        conns[1].cmd_sn = conns[0].cmd_sn;
+        assert_eq!(conns[1].read10(8, 8), vec![0u8; 8 * BS]);
+        let waits = target.wire_stats().since(&before).gap.count();
+        if shared {
+            assert!(t.elapsed() >= gap, "the second connection did not wait: {:?}", t.elapsed());
+            assert_eq!(waits, 1);
+        } else {
+            assert!(t.elapsed() < Duration::from_millis(250), "the second connection waited {:?}", t.elapsed());
+            assert_eq!(waits, 0);
+        }
+    }
+}
+
 /// The send gap holds batches of a connection with direct reads too, and
 /// the reads that end during it join the batch.
 #[test]
@@ -1515,6 +1550,10 @@ struct FileDisk {
     /// LBAs whose planned pieces lie past the end of the file, so that
     /// reading them fails.
     bad: Mutex<HashSet<u64>>,
+    /// While set, `finish` waits: the writer that ends a direct read stops
+    /// there, and the read still counts as in flight.
+    hold: Mutex<bool>,
+    released: Condvar,
 }
 
 impl FileDisk {
@@ -1530,6 +1569,8 @@ impl FileDisk {
             bytes: data.len() as u64,
             tickets: Mutex::new(Tickets::default()),
             bad: Mutex::new(HashSet::new()),
+            hold: Mutex::new(false),
+            released: Condvar::new(),
         };
         d.write(0, data, false).unwrap();
         Arc::new(d)
@@ -1555,6 +1596,12 @@ impl FileDisk {
 
     fn tickets(&self) -> Tickets {
         *self.tickets.lock().unwrap()
+    }
+
+    /// Holds the ends of direct reads (`finish`) while `on`.
+    fn hold_finish(&self, on: bool) {
+        *self.hold.lock().unwrap() = on;
+        self.released.notify_all();
     }
 
     /// Waits until every planned read has been finished.
@@ -1629,6 +1676,11 @@ impl DirectRead for FileDisk {
 
     fn finish(&self, ticket: Ticket, end: ReadEnd) {
         assert!(ticket.0.downcast_ref::<u64>().is_some(), "a ticket of this disk");
+        let mut held = self.hold.lock().unwrap();
+        while *held {
+            held = self.released.wait(held).unwrap();
+        }
+        drop(held);
         let mut t = self.tickets.lock().unwrap();
         match end {
             ReadEnd::Read => t.read += 1,
@@ -1740,6 +1792,36 @@ fn direct_reads_are_off_unless_asked_for() {
     assert!(ini.read10(8, 8) == data[8 * BS..16 * BS]);
     assert_eq!(target.stats().direct_reads, 0);
     assert_eq!(disk.tickets(), Tickets::default());
+}
+
+/// With a limit on direct reads in flight on a connection, a plain read
+/// that finds it reached goes to the read workers.
+#[test]
+fn reads_past_the_direct_limit_go_to_the_read_workers() {
+    let data = unique(8 << 20);
+    let disk = FileDisk::new(&data);
+    let (target, addr) = direct_target(&disk, |c| c.direct_max = 1);
+    let mut ini = Initiator::login(addr, &[]);
+    ini.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // The first read's end waits until the workers have read the other
+    // three, so it is in flight while they arrive.
+    disk.hold_finish(true);
+    let (d, t) = (disk.clone(), target.clone());
+    let release = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while t.stats().reads < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        d.hold_finish(false);
+    });
+    reads_in_flight(&mut ini, &[(8, 8), (64, 8), (128, 8), (256, 16)], &data);
+    release.join().unwrap();
+    let s = target.stats();
+    assert_eq!((s.direct_reads, s.reads, s.direct_full), (1, 3, 3), "{s:?}");
+    assert_eq!(disk.wait_all_finished(), Tickets { planned: 1, read: 1, failed: 0, dropped: 0 });
+    // With nothing in flight, the next read is direct again.
+    reads_in_flight(&mut ini, &[(512, 8)], &data);
+    assert_eq!(target.stats().direct_reads, 2);
 }
 
 #[test]

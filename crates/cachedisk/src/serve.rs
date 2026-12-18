@@ -414,8 +414,10 @@ impl Served {
                 tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
                 tc.send_chunk = cfg.tcp_send_chunk;
                 tc.send_gap = (cfg.tcp_send_gap_us > 0).then(|| Duration::from_micros(cfg.tcp_send_gap_us.into()));
+                tc.send_gap_shared = cfg.tcp_send_gap_shared;
                 tc.prefs.max_connections = cfg.iscsi_connections;
                 tc.direct_reads = cfg.direct_reads;
+                tc.direct_max = cfg.direct_reads_max;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;
                 info!(
@@ -425,9 +427,10 @@ impl Served {
                     cfg.listen,
                     if target.config.chap.is_some() { " with CHAP" } else { "" },
                     if target.config.direct_reads { ", cache hits read directly" } else { "" },
-                    match target.config.send_gap {
-                        Some(g) => format!(", {} us between sends", g.as_micros()),
-                        None => String::new(),
+                    match (target.config.send_gap, target.config.send_gap_shared) {
+                        (Some(g), false) => format!(", {} us between sends", g.as_micros()),
+                        (Some(g), true) => format!(", {} us between the session's sends", g.as_micros()),
+                        (None, _) => String::new(),
                     }
                 );
                 let stop = Arc::new(AtomicBool::new(false));
@@ -842,6 +845,9 @@ fn timing(d: &Stats, t: &TargetStats, secs: f64) -> String {
             ms_each(t.direct_ns, t.direct_reads),
             flight(t.direct_ns)
         );
+        if t.direct_full > 0 {
+            s += &format!(", {} more to the workers past the limit", t.direct_full);
+        }
     }
     s
 }
@@ -1176,6 +1182,12 @@ mod tests {
         let t = TargetStats { direct_reads: 3000, direct_ns: 450_000_000, ..t };
         assert!(
             activity(&d, 0, &t, 0.25).ends_with("32.0 in flight; direct reads: 3000, avg 0.150 ms, 1.8 in flight"),
+            "{}",
+            activity(&d, 0, &t, 0.25)
+        );
+        let t = TargetStats { direct_full: 700, ..t };
+        assert!(
+            activity(&d, 0, &t, 0.25).ends_with("1.8 in flight, 700 more to the workers past the limit"),
             "{}",
             activity(&d, 0, &t, 0.25)
         );
