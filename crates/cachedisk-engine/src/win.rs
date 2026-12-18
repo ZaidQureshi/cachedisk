@@ -128,6 +128,7 @@ extern "system" {
     fn SetFileValidData(file: *mut c_void, length: i64) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn ReOpenFile(original: *mut c_void, access: u32, share: u32, flags: u32) -> *mut c_void;
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
     fn FindFirstVolumeW(name: *mut u16, len: u32) -> *mut c_void;
     fn FindNextVolumeW(find: *mut c_void, name: *mut u16, len: u32) -> i32;
@@ -342,6 +343,10 @@ pub(crate) struct OverlappedFile {
 }
 
 impl OverlappedFile {
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
     fn new(file: File) -> Self {
         // Completions need not signal the file handle itself: requests wait
         // on their own events. Best effort.
@@ -968,6 +973,29 @@ pub fn create_cache_file(path: &Path, size: u64, progress: &mut dyn FnMut(u64)) 
         let _ = std::fs::remove_file(path);
     }
     result
+}
+
+/// A new handle on the file `f` is open on, for unbuffered overlapped
+/// reads, that shares it for reading and writing with every other handle.
+/// It is a file object of its own, so binding it to an I/O completion port
+/// and cancelling its requests leave the other handles alone; and, being
+/// unbuffered, it does not make NTFS serialize the unbuffered reads of the
+/// other handles, as a buffered handle that reads does.
+pub(crate) fn reopen_for_overlapped_reads(f: &File) -> io::Result<File> {
+    // SAFETY: f's handle is valid for the call; the result is checked.
+    let h = unsafe {
+        ReOpenFile(
+            f.as_raw_handle(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+        )
+    };
+    if h.is_null() || h as isize == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new handle that nothing else owns.
+    Ok(unsafe { File::from_raw_handle(h) })
 }
 
 /// Opens the cache file for unbuffered I/O that many requests can use at

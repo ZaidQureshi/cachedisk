@@ -39,6 +39,16 @@ pub trait Storage: Send + Sync {
         let _ = (off, len);
         Ok(())
     }
+
+    /// A new handle on the device for reads made outside this object that
+    /// see what it writes, or `None` when there is no file behind it. On
+    /// Windows it is opened anew, for unbuffered overlapped reads, so that
+    /// it can be bound to an I/O completion port of its own; elsewhere it
+    /// is a duplicate of the descriptor, in the same caching mode. Reads
+    /// through it need 4 KiB-aligned buffers, offsets and lengths.
+    fn reader(&self) -> Option<io::Result<File>> {
+        None
+    }
 }
 
 fn check_range(off: u64, len: u64, sector: u32, size: u64) -> io::Result<()> {
@@ -495,6 +505,15 @@ impl FileStorage {
         self.aligned && p as usize % ALIGN != 0
     }
 
+    /// One of the handles, to open readers from.
+    fn any_file(&self) -> &File {
+        match &self.io {
+            Io::Handles(h) => &h.files[0],
+            #[cfg(windows)]
+            Io::Overlapped(f) => f.file(),
+        }
+    }
+
     /// Creates a new file of `size` bytes (sparse where the file system
     /// allows) and opens it.
     pub fn create(path: &Path, size: u64, sector: u32) -> io::Result<Self> {
@@ -503,6 +522,18 @@ impl FileStorage {
         drop(f);
         Self::open(path, sector)
     }
+}
+
+/// See [`Storage::reader`]. A buffered Windows handle's writes sit in the
+/// system cache, where an unbuffered reader would not see them.
+#[cfg(windows)]
+fn reader_of(f: &File, unbuffered: bool) -> Option<io::Result<File>> {
+    unbuffered.then(|| crate::win::reopen_for_overlapped_reads(f))
+}
+
+#[cfg(not(windows))]
+fn reader_of(f: &File, _unbuffered: bool) -> Option<io::Result<File>> {
+    Some(f.try_clone())
 }
 
 #[cfg(unix)]
@@ -567,6 +598,10 @@ impl Storage for FileStorage {
             return Ok(());
         }
         self.pread(off, buf)
+    }
+
+    fn reader(&self) -> Option<io::Result<File>> {
+        reader_of(self.any_file(), self.aligned)
     }
 
     fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {

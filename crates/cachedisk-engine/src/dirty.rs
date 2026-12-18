@@ -135,6 +135,20 @@ impl DirtyMap {
             .collect()
     }
 
+    /// Whether any extent overlaps `[start, end)`; unlike
+    /// [`DirtyMap::overlapping`] it allocates nothing.
+    pub fn overlaps(&self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        if let Some((_, v)) = self.map.range(..start).next_back() {
+            if v.end > start {
+                return true;
+            }
+        }
+        self.map.range(start..end).next().is_some()
+    }
+
     /// Drops the extents written by records before `lsn`; returns the bytes
     /// they covered.
     pub fn remove_before(&mut self, lsn: u64) -> u64 {
@@ -280,6 +294,9 @@ mod tests {
             ]
         );
         assert!(m.overlapping(100, 200).is_empty());
+        for (s, e) in [(50, 350), (0, 1), (99, 100), (150, 201), (399, 500), (100, 200), (400, 500), (150, 160)] {
+            assert_eq!(m.overlaps(s, e), !m.overlapping(s, e).is_empty(), "[{s}, {e})");
+        }
         assert_eq!(m.remove_before(30), 200);
         check(&m);
         assert_eq!(m.extents().map(|e| e.start).collect::<Vec<_>>(), vec![300]);
