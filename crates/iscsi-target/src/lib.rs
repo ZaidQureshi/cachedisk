@@ -82,6 +82,14 @@ pub struct TargetConfig {
     /// busy anyway, and waiting would leave it idle. (Windows' initiator
     /// stalls when small responses arrive microseconds apart.)
     pub coalesce: Option<std::time::Duration>,
+    /// The least time from the end of one send of responses to the start
+    /// of the next. The writer waits for it, spinning, while more
+    /// responses join the batch; a batch that already holds 256 KiB goes
+    /// at once. `None`: no gap. On Windows' loopback, which does the
+    /// initiator's receive work inside our send call, responses that land
+    /// while the initiator is sending its next commands can hold its
+    /// connection up for 8 to 32 ms.
+    pub send_gap: Option<std::time::Duration>,
     /// Serve the reads the device lets the target serve itself
     /// ([`BlockDevice::direct`]) straight from its file: the connection's
     /// threads read it with asynchronous I/O, with no worker in between.
@@ -107,6 +115,7 @@ impl TargetConfig {
             send_buffer: None,
             send_chunk: 256 * 1024,
             coalesce: None,
+            send_gap: None,
             direct_reads: false,
         }
     }

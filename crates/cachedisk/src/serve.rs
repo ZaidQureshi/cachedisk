@@ -413,17 +413,22 @@ impl Served {
                 tc.send_buffer = cfg.tcp_send_buffer;
                 tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
                 tc.send_chunk = cfg.tcp_send_chunk;
+                tc.send_gap = (cfg.tcp_send_gap_us > 0).then(|| Duration::from_micros(cfg.tcp_send_gap_us.into()));
                 tc.prefs.max_connections = cfg.iscsi_connections;
                 tc.direct_reads = cfg.direct_reads;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;
                 info!(
-                    "serving {} (serial {}) on {}{}{}",
+                    "serving {} (serial {}) on {}{}{}{}",
                     cfg.iqn,
                     serial,
                     cfg.listen,
                     if target.config.chap.is_some() { " with CHAP" } else { "" },
-                    if target.config.direct_reads { ", cache hits read directly" } else { "" }
+                    if target.config.direct_reads { ", cache hits read directly" } else { "" },
+                    match target.config.send_gap {
+                        Some(g) => format!(", {} us between sends", g.as_micros()),
+                        None => String::new(),
+                    }
                 );
                 let stop = Arc::new(AtomicBool::new(false));
                 let server = {

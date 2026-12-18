@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
     Measures a cachedisk drive's cached reads under each of several sets of
-    settings (tcp_send_buffer, tcp_coalesce_us, tcp_send_chunk, workers,
-    iscsi_connections, direct_reads): a test build of cachedisk serves the drive with one
-    set at a time while DiskSpd reads a file on the drive that the cache
-    holds.
+    settings (tcp_send_buffer, tcp_coalesce_us, tcp_send_chunk,
+    tcp_send_gap_us, workers, iscsi_connections, direct_reads): a test
+    build of cachedisk serves the drive with one set at a time while
+    DiskSpd reads a file on the drive that the cache holds.
 
 .DESCRIPTION
     Must run elevated. Written for Windows PowerShell 5.1. The drive is only
@@ -130,6 +130,12 @@ $AllVariants = [ordered]@{
     conn2            = [ordered]@{ iscsi_connections = '2' }
     conn4            = [ordered]@{ iscsi_connections = '4' }
     direct           = [ordered]@{ direct_reads = 'yes' }
+    gap30            = [ordered]@{ tcp_send_gap_us = '30' }
+    gap60            = [ordered]@{ tcp_send_gap_us = '60' }
+    gap100           = [ordered]@{ tcp_send_gap_us = '100' }
+    gap30_nc         = [ordered]@{ tcp_send_gap_us = '30'; tcp_coalesce_us = '0' }
+    gap60_nc         = [ordered]@{ tcp_send_gap_us = '60'; tcp_coalesce_us = '0' }
+    gap100_nc        = [ordered]@{ tcp_send_gap_us = '100'; tcp_coalesce_us = '0' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(

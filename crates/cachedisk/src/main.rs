@@ -228,7 +228,10 @@ tcp_coalesce_us (100 on Windows, 0 elsewhere; up to 10000: wait that
 many microseconds for the responses of the commands running and send
 them together, as Windows' initiator stalls when responses arrive
 microseconds apart), tcp_send_chunk (256K; 4K to 64M: the most one
-send call carries, in whole PDUs), iscsi_connections (1; up to 8:
+send call carries, in whole PDUs), tcp_send_gap_us (0; up to 1000: the
+least time between two sends of responses, while more responses join
+the next one, as Windows' initiator can stall when responses arrive
+while it sends its next commands), iscsi_connections (1; up to 8:
 connections per session, which the target allows and the Windows
 service opens for the drive) and direct_reads (no; yes: reads wholly in
 the SSD cache, in whole 4 KiB blocks, are read from the cache file by

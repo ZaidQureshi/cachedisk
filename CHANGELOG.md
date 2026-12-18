@@ -39,6 +39,11 @@
   worker thread in between; the pieces of a large read are read at once.
   A read that fails there is served the usual way, from the NAS. The
   statistics lines count them as `direct reads`.
+- New setting `tcp_send_gap_us` (iSCSI; 0, off, by default while it is
+  measured): the least time between two sends of responses on a
+  connection, while the responses that become ready join the next one.
+  On Windows' loopback, responses landing while the initiator sends its
+  next commands stall its connection for 8 to 32 ms.
 - Write-back: a write whose record reached the SSD before an earlier one
   now waits for that one alone. Before, every record that landed woke
   every waiting write, which then went back to sleep.

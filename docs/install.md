@@ -167,6 +167,18 @@ there; it no longer waits for a worker and back. Every other read is
 served as before. It is off by default until it has been measured on
 Windows. The statistics lines count these reads as `direct reads`.
 
+**A gap between sends (`tcp_send_gap_us`).** On Windows the loopback
+connection does the initiator's receive work inside $disk's send call.
+When responses land while the initiator is sending its next commands,
+its side of the connection can stop for 8 to 32 ms. With
+`tcp_send_gap_us = N`, the next batch of responses goes out at least N
+microseconds after the previous send ended, and the responses that
+become ready meanwhile join it; a batch of 256 KiB or more goes at once.
+It is 0 (off) by default until it has been measured. The statistics
+lines count the waits as `waits for the send gap`. The variants `gap30`,
+`gap60` and `gap100` of `scripts/speed-variants.ps1` try it, and
+`gap30_nc`, `gap60_nc` and `gap100_nc` try it with `tcp_coalesce_us = 0`.
+
 ## 5. Prepare the volume and the cache
 
 ```

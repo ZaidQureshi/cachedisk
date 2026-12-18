@@ -1300,6 +1300,87 @@ fn coalesce_does_not_hold_back_a_large_read() {
     assert_eq!(recv_n(&mut ini, 1), vec![(0x25, small)]);
 }
 
+/// With a send gap, a send waits until the gap has passed since the end
+/// of the one before, and the responses that are ready meanwhile go with
+/// it. The first send, a large read and a send after a quiet spell are not
+/// held.
+#[test]
+fn the_send_gap_spaces_the_sends_and_gathers_what_is_ready_meanwhile() {
+    let gap = Duration::from_millis(500);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+    cfg.workers = 8;
+    cfg.send_gap = Some(gap);
+    let target = Target::new(cfg, Arc::new(MemDisk(Mutex::new(vec![0; 8 << 20]))));
+    let served = target.clone();
+    std::thread::spawn(move || iscsi_target::serve(listener, served));
+    let mut ini = Initiator::login(addr, &[]);
+    ini.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let before = target.wire_stats();
+
+    let t = Instant::now();
+    let first = send_read1(&mut ini, 0);
+    assert_eq!(recv_n(&mut ini, 1), vec![(0x25, first)]);
+    assert!(t.elapsed() < Duration::from_millis(250), "the first send waited {:?}", t.elapsed());
+
+    // Three reads sent right after it: their responses wait out the gap
+    // and go with one send.
+    let itts: Vec<u32> = (1..4).map(|lba| send_read1(&mut ini, lba)).collect();
+    let mut got = recv_n(&mut ini, 3);
+    assert!(t.elapsed() >= gap, "the gap was not kept: {:?}", t.elapsed());
+    got.sort();
+    assert_eq!(got, itts.iter().map(|&i| (0x25, i)).collect::<Vec<_>>());
+    let d = wire_since(&target, &before, |d| d.turnaround.count() >= 4);
+    assert_eq!((d.turnaround.count(), d.send.count()), (4, 2), "one send for the three: {}", d.describe());
+    assert_eq!(d.gap.count(), 1, "{}", d.describe());
+    assert!(d.gap.sum_ns >= gap.as_nanos() as u64 / 2, "most of the gap was waited: {}", d.gap.describe());
+    assert!(d.describe().contains("; waits for the send gap: n 1, "), "{}", d.describe());
+
+    // A batch of 256 KiB goes at once.
+    let t = Instant::now();
+    let big = ini.command(&read10_cdb(0, 512), 0x80 | 0x40, 512 * BS as u32, &[]);
+    loop {
+        let p = ini.recv().unwrap();
+        assert_eq!((p.opcode(), p.itt()), (0x25, big));
+        if p.bhs[1] & 0x01 != 0 {
+            break;
+        }
+    }
+    assert!(t.elapsed() < Duration::from_millis(250), "the large read waited {:?}", t.elapsed());
+
+    // After a quiet spell as long as the gap, nothing waits.
+    std::thread::sleep(gap);
+    let t = Instant::now();
+    let last = send_read1(&mut ini, 9);
+    assert_eq!(recv_n(&mut ini, 1), vec![(0x25, last)]);
+    assert!(t.elapsed() < Duration::from_millis(250), "the send after a quiet spell waited {:?}", t.elapsed());
+    // A wait is counted before its send, so the responses received tell
+    // the whole count.
+    assert_eq!(target.wire_stats().since(&before).gap.count(), 1);
+}
+
+/// The send gap holds batches of a connection with direct reads too, and
+/// the reads that end during it join the batch.
+#[test]
+fn the_send_gap_holds_direct_reads_too() {
+    let gap = Duration::from_millis(300);
+    let data = unique(8 << 20);
+    let disk = FileDisk::new(&data);
+    let (target, addr) = direct_target(&disk, |c| c.send_gap = Some(gap));
+    let mut ini = Initiator::login(addr, &[]);
+    ini.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let before = target.wire_stats();
+    let t = Instant::now();
+    reads_in_flight(&mut ini, &[(0, 8)], &data);
+    reads_in_flight(&mut ini, &[(8, 8), (64, 8), (128, 16)], &data);
+    assert!(t.elapsed() >= gap, "the gap was not kept: {:?}", t.elapsed());
+    let d = wire_since(&target, &before, |d| d.turnaround.count() >= 4);
+    assert_eq!((d.turnaround.count(), d.send.count(), d.gap.count()), (4, 2, 1), "{}", d.describe());
+    assert_eq!(target.stats().direct_reads, 4);
+    assert_eq!(disk.wait_all_finished(), Tickets { planned: 4, read: 4, failed: 0, dropped: 0 });
+}
+
 #[test]
 fn chap_login_with_the_right_secret() {
     let addr = start_chap_target();

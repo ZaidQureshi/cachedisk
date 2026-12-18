@@ -1685,6 +1685,8 @@ impl Writer {
     fn pump(&mut self, rx: &Receiver<Out>) -> io::Result<()> {
         // When each SCSI response of the batch being sent was ready to run.
         let mut ready: Vec<Instant> = Vec::new();
+        // When the last send ended, for the send gap.
+        let mut sent: Option<Instant> = None;
         loop {
             let msg = match self.next(rx, true) {
                 Next::Msg(m) => m,
@@ -1696,9 +1698,13 @@ impl Writer {
             if !close {
                 close = self.gather(rx, &mut ready, start)?;
             }
+            if let (false, Some(gap), Some(sent)) = (close, self.target.config.send_gap, sent) {
+                close = self.hold(rx, &mut ready, sent + gap)?;
+            }
             let pool = &self.pool;
             self.w.send(|b| pool.put(b))?;
             let now = Instant::now();
+            sent = Some(now);
             let wire = &self.target.counters.wire;
             wire.send.record(now - start);
             if !ready.is_empty() {
@@ -1805,6 +1811,33 @@ impl Writer {
             }
             std::hint::spin_loop();
         }
+    }
+
+    /// Keeps the batch until `until`, spinning, while the messages that are
+    /// ready join it: the send gap. A batch that holds 256 KiB, or grows to
+    /// it, goes at once. Returns true when the connection should close.
+    fn hold(&mut self, rx: &Receiver<Out>, ready: &mut Vec<Instant>, until: Instant) -> io::Result<bool> {
+        let began = Instant::now();
+        if began >= until || self.w.len() >= COALESCE_MAX_BYTES {
+            return Ok(false);
+        }
+        let mut close = false;
+        while Instant::now() < until && self.w.len() < COALESCE_MAX_BYTES {
+            match self.next(rx, false) {
+                Next::Msg(m) => {
+                    if self.take(m, ready)? {
+                        close = true;
+                        break;
+                    }
+                }
+                // What is in the batch still goes; the next call finds
+                // the channel closed.
+                Next::Closed => break,
+                Next::Empty => std::hint::spin_loop(),
+            }
+        }
+        self.target.counters.wire.gap.record(began.elapsed());
+        Ok(close)
     }
 
     /// Takes a message from the reader or a worker into the batch, timing
