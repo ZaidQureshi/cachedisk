@@ -154,6 +154,12 @@ pub struct Config {
     /// the time when a send carried megabytes, which made 1 MiB reads 3
     /// times slower.
     pub tcp_send_chunk: usize,
+    /// The least time in microseconds from the end of one send of
+    /// responses to the start of the next, waited for while more responses
+    /// join the batch; 0: none. With Windows' loopback, responses that land
+    /// while the initiator sends its next commands can hold the connection
+    /// up for a timer tick. 0 by default until measured.
+    pub tcp_send_gap_us: u32,
     /// Replies that wait for the same connection go out together (NBD and
     /// NFS).
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -175,6 +181,10 @@ pub struct Config {
     /// and on Windows how many the service opens for the drive. 1, the
     /// default, keeps the one connection Windows makes.
     pub iscsi_connections: u32,
+    /// iSCSI: reads that are wholly in the read cache are read from the
+    /// cache file by the connection's own threads, with asynchronous I/O,
+    /// instead of by a worker. Off by default while it is measured.
+    pub direct_reads: bool,
     /// Linux and macOS: the accounts that may mount and unmount the drive,
     /// and prefetch into it, without a password (`cachedisk service
     /// install` writes the permission rule for them on Linux; `cachedisk
@@ -254,6 +264,7 @@ impl Config {
         let mut tcp_send_buffer = cfg!(windows).then_some(DEFAULT_SEND_BUFFER);
         let mut tcp_coalesce_us = if cfg!(windows) { DEFAULT_COALESCE_US } else { 0 };
         let mut tcp_send_chunk = 256usize << 10;
+        let mut tcp_send_gap_us = 0u32;
         let mut reply_batching = true;
         let mut nbd_send_buffer = Some(DEFAULT_NBD_SEND_BUFFER);
         let mut nbd_connections = 1usize;
@@ -262,6 +273,7 @@ impl Config {
         // 2.6 times as fast, 1 MiB reads 1.9 times.
         let mut cpu_latency_us = CpuWake::Auto;
         let mut iscsi_connections = 1u32;
+        let mut direct_reads = false;
         let mut mount_users = Vec::new();
 
         for (n, raw) in text.lines().enumerate() {
@@ -369,6 +381,12 @@ impl Config {
                     }
                     tcp_send_chunk = b as usize;
                 }
+                "tcp_send_gap_us" => {
+                    tcp_send_gap_us = number(k, v).map_err(at)?;
+                    if tcp_send_gap_us > 1000 {
+                        return Err(at("tcp_send_gap_us must be 0 (off) to 1000 microseconds".into()));
+                    }
+                }
                 "reply_batching" => reply_batching = yes_no(k, v).map_err(at)?,
                 "nbd_send_buffer" => {
                     nbd_send_buffer = if v.eq_ignore_ascii_case("auto") {
@@ -418,6 +436,7 @@ impl Config {
                         return Err(at("iscsi_connections must be 1 to 8".into()));
                     }
                 }
+                "direct_reads" => direct_reads = yes_no(k, v).map_err(at)?,
                 "mount_users" => {
                     mount_users = Vec::new();
                     for u in v.split(',').map(str::trim).filter(|u| !u.is_empty()) {
@@ -515,11 +534,13 @@ impl Config {
             tcp_send_buffer,
             tcp_coalesce_us,
             tcp_send_chunk,
+            tcp_send_gap_us,
             reply_batching,
             nbd_send_buffer,
             nbd_connections,
             cpu_latency_us,
             iscsi_connections,
+            direct_reads,
             mount_users,
         })
     }
@@ -703,11 +724,17 @@ mod tests {
         assert!(parse(&format!("{base}tcp_send_buffer = 0")).unwrap_err().contains("64K"));
         assert!(parse(&format!("{base}tcp_send_buffer = 1G")).is_err());
         assert!(parse(&format!("{base}tcp_coalesce_us = 10001")).unwrap_err().contains("10000"));
+        assert_eq!(c.tcp_send_gap_us, 0, "no send gap unless asked for");
+        assert_eq!(parse(&format!("{base}tcp_send_gap_us = 30")).unwrap().tcp_send_gap_us, 30);
+        assert!(parse(&format!("{base}tcp_send_gap_us = 1001")).unwrap_err().contains("1000"));
         assert_eq!(c.iscsi_connections, 1);
         assert_eq!(parse(&format!("{base}iscsi_connections = 4")).unwrap().iscsi_connections, 4);
         for bad in ["0", "9", "two"] {
             assert!(parse(&format!("{base}iscsi_connections = {bad}")).is_err(), "{bad}");
         }
+        assert!(!c.direct_reads, "direct reads are off unless asked for");
+        assert!(parse(&format!("{base}direct_reads = yes")).unwrap().direct_reads);
+        assert!(parse(&format!("{base}direct_reads = maybe")).unwrap_err().contains("yes or no"));
         // The switches of the speed tests that did not help are gone.
         assert!(parse(&format!("{base}tcp_quick_ack = yes")).is_err());
         assert!(parse(&format!("{base}priority = high")).is_err());

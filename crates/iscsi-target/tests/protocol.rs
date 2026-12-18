@@ -2,8 +2,9 @@
 //! real TCP connection on 127.0.0.1.
 
 use iscsi_target::chap::{self, ChapCredentials};
-use iscsi_target::{text, BlockDevice, Target, TargetConfig};
-use std::collections::HashMap;
+use iscsi_target::{text, BlockDevice, DirectRead, Piece, ReadEnd, Target, TargetConfig, Ticket};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1299,6 +1300,87 @@ fn coalesce_does_not_hold_back_a_large_read() {
     assert_eq!(recv_n(&mut ini, 1), vec![(0x25, small)]);
 }
 
+/// With a send gap, a send waits until the gap has passed since the end
+/// of the one before, and the responses that are ready meanwhile go with
+/// it. The first send, a large read and a send after a quiet spell are not
+/// held.
+#[test]
+fn the_send_gap_spaces_the_sends_and_gathers_what_is_ready_meanwhile() {
+    let gap = Duration::from_millis(500);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+    cfg.workers = 8;
+    cfg.send_gap = Some(gap);
+    let target = Target::new(cfg, Arc::new(MemDisk(Mutex::new(vec![0; 8 << 20]))));
+    let served = target.clone();
+    std::thread::spawn(move || iscsi_target::serve(listener, served));
+    let mut ini = Initiator::login(addr, &[]);
+    ini.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let before = target.wire_stats();
+
+    let t = Instant::now();
+    let first = send_read1(&mut ini, 0);
+    assert_eq!(recv_n(&mut ini, 1), vec![(0x25, first)]);
+    assert!(t.elapsed() < Duration::from_millis(250), "the first send waited {:?}", t.elapsed());
+
+    // Three reads sent right after it: their responses wait out the gap
+    // and go with one send.
+    let itts: Vec<u32> = (1..4).map(|lba| send_read1(&mut ini, lba)).collect();
+    let mut got = recv_n(&mut ini, 3);
+    assert!(t.elapsed() >= gap, "the gap was not kept: {:?}", t.elapsed());
+    got.sort();
+    assert_eq!(got, itts.iter().map(|&i| (0x25, i)).collect::<Vec<_>>());
+    let d = wire_since(&target, &before, |d| d.turnaround.count() >= 4);
+    assert_eq!((d.turnaround.count(), d.send.count()), (4, 2), "one send for the three: {}", d.describe());
+    assert_eq!(d.gap.count(), 1, "{}", d.describe());
+    assert!(d.gap.sum_ns >= gap.as_nanos() as u64 / 2, "most of the gap was waited: {}", d.gap.describe());
+    assert!(d.describe().contains("; waits for the send gap: n 1, "), "{}", d.describe());
+
+    // A batch of 256 KiB goes at once.
+    let t = Instant::now();
+    let big = ini.command(&read10_cdb(0, 512), 0x80 | 0x40, 512 * BS as u32, &[]);
+    loop {
+        let p = ini.recv().unwrap();
+        assert_eq!((p.opcode(), p.itt()), (0x25, big));
+        if p.bhs[1] & 0x01 != 0 {
+            break;
+        }
+    }
+    assert!(t.elapsed() < Duration::from_millis(250), "the large read waited {:?}", t.elapsed());
+
+    // After a quiet spell as long as the gap, nothing waits.
+    std::thread::sleep(gap);
+    let t = Instant::now();
+    let last = send_read1(&mut ini, 9);
+    assert_eq!(recv_n(&mut ini, 1), vec![(0x25, last)]);
+    assert!(t.elapsed() < Duration::from_millis(250), "the send after a quiet spell waited {:?}", t.elapsed());
+    // A wait is counted before its send, so the responses received tell
+    // the whole count.
+    assert_eq!(target.wire_stats().since(&before).gap.count(), 1);
+}
+
+/// The send gap holds batches of a connection with direct reads too, and
+/// the reads that end during it join the batch.
+#[test]
+fn the_send_gap_holds_direct_reads_too() {
+    let gap = Duration::from_millis(300);
+    let data = unique(8 << 20);
+    let disk = FileDisk::new(&data);
+    let (target, addr) = direct_target(&disk, |c| c.send_gap = Some(gap));
+    let mut ini = Initiator::login(addr, &[]);
+    ini.s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let before = target.wire_stats();
+    let t = Instant::now();
+    reads_in_flight(&mut ini, &[(0, 8)], &data);
+    reads_in_flight(&mut ini, &[(8, 8), (64, 8), (128, 16)], &data);
+    assert!(t.elapsed() >= gap, "the gap was not kept: {:?}", t.elapsed());
+    let d = wire_since(&target, &before, |d| d.turnaround.count() >= 4);
+    assert_eq!((d.turnaround.count(), d.send.count(), d.gap.count()), (4, 2, 1), "{}", d.describe());
+    assert_eq!(target.stats().direct_reads, 4);
+    assert_eq!(disk.wait_all_finished(), Tickets { planned: 4, read: 4, failed: 0, dropped: 0 });
+}
+
 #[test]
 fn chap_login_with_the_right_secret() {
     let addr = start_chap_target();
@@ -1373,4 +1455,379 @@ fn no_chap_configured_still_allows_auth_none() {
     assert_eq!(r.bhs[36], 0);
     assert_eq!(kv.get("AuthMethod").map(String::as_str), Some("None"));
     assert_eq!(r.bhs[1] & 0x83, 0x81);
+}
+
+// Direct reads (`TargetConfig::direct_reads`).
+
+/// Chunks of a [`FileDisk`]: the file holds them in reverse order.
+const CHUNK: u64 = 64 << 10;
+
+#[cfg(unix)]
+fn pread(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, off)
+}
+
+#[cfg(unix)]
+fn pwrite(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(f, buf, off)
+}
+
+#[cfg(windows)]
+fn pread(f: &File, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(f, buf, off)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                buf = &mut buf[n..];
+                off += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn pwrite(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_write(f, buf, off)?;
+        buf = &buf[n..];
+        off += n as u64;
+    }
+    Ok(())
+}
+
+/// What the target did with a [`FileDisk`]'s tickets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Tickets {
+    planned: u64,
+    read: u64,
+    failed: u64,
+    dropped: u64,
+}
+
+/// A disk kept in a file, its 64 KiB chunks in reverse order, that lets the
+/// target read whole 4 KiB blocks of it directly, a piece per chunk.
+struct FileDisk {
+    path: std::path::PathBuf,
+    file: File,
+    bytes: u64,
+    tickets: Mutex<Tickets>,
+    /// LBAs whose planned pieces lie past the end of the file, so that
+    /// reading them fails.
+    bad: Mutex<HashSet<u64>>,
+}
+
+impl FileDisk {
+    fn new(data: &[u8]) -> Arc<FileDisk> {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("iscsi-direct-{}-{}", std::process::id(), n));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        file.set_len(data.len() as u64).unwrap();
+        let d = FileDisk {
+            path,
+            file,
+            bytes: data.len() as u64,
+            tickets: Mutex::new(Tickets::default()),
+            bad: Mutex::new(HashSet::new()),
+        };
+        d.write(0, data, false).unwrap();
+        Arc::new(d)
+    }
+
+    /// Where byte `off` of the disk is in the file.
+    fn place(&self, off: u64) -> u64 {
+        (self.bytes / CHUNK - 1 - off / CHUNK) * CHUNK + off % CHUNK
+    }
+
+    /// Calls `f` for each run of the range `[off, off + len)` that lies in
+    /// one chunk: (file offset, offset in the range, length).
+    fn runs(&self, off: u64, len: u64, mut f: impl FnMut(u64, usize, usize) -> io::Result<()>) -> io::Result<()> {
+        let mut at = 0;
+        while at < len {
+            let o = off + at;
+            let n = (CHUNK - o % CHUNK).min(len - at);
+            f(self.place(o), at as usize, n as usize)?;
+            at += n;
+        }
+        Ok(())
+    }
+
+    fn tickets(&self) -> Tickets {
+        *self.tickets.lock().unwrap()
+    }
+
+    /// Waits until every planned read has been finished.
+    fn wait_all_finished(&self) -> Tickets {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let t = self.tickets();
+            if t.planned == t.read + t.failed + t.dropped {
+                return t;
+            }
+            assert!(Instant::now() < deadline, "planned reads never finished: {t:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for FileDisk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl BlockDevice for FileDisk {
+    fn block_size(&self) -> u32 {
+        BS as u32
+    }
+    fn num_blocks(&self) -> u64 {
+        self.bytes / BS as u64
+    }
+    fn read(&self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.runs(lba * BS as u64, buf.len() as u64, |fo, at, n| pread(&self.file, &mut buf[at..at + n], fo))
+    }
+    fn write(&self, lba: u64, buf: &[u8], _fua: bool) -> io::Result<()> {
+        self.runs(lba * BS as u64, buf.len() as u64, |fo, at, n| pwrite(&self.file, &buf[at..at + n], fo))
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn unmap(&self, _: u64, _: u64) -> io::Result<()> {
+        Ok(())
+    }
+    fn direct(&self) -> Option<&dyn DirectRead> {
+        Some(self)
+    }
+}
+
+impl DirectRead for FileDisk {
+    fn open(&self) -> io::Result<File> {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut o, 0x4000_0000); // FILE_FLAG_OVERLAPPED
+        o.open(&self.path)
+    }
+
+    fn plan(&self, lba: u64, blocks: u32, pieces: &mut Vec<Piece>) -> Option<Ticket> {
+        pieces.clear();
+        let (off, len) = (lba * BS as u64, blocks as u64 * BS as u64);
+        if off % 4096 != 0 || len % 4096 != 0 {
+            return None;
+        }
+        let bad = self.bad.lock().unwrap().contains(&lba);
+        self.runs(off, len, |fo, at, n| {
+            let file_off = if bad { self.bytes * 2 } else { fo };
+            pieces.push(Piece { file_off, at, len: n });
+            Ok(())
+        })
+        .unwrap();
+        self.tickets.lock().unwrap().planned += 1;
+        Some(Ticket(Box::new(lba)))
+    }
+
+    fn finish(&self, ticket: Ticket, end: ReadEnd) {
+        assert!(ticket.0.downcast_ref::<u64>().is_some(), "a ticket of this disk");
+        let mut t = self.tickets.lock().unwrap();
+        match end {
+            ReadEnd::Read => t.read += 1,
+            ReadEnd::Failed(_) => t.failed += 1,
+            ReadEnd::Dropped => t.dropped += 1,
+        }
+    }
+}
+
+/// Data with no repeats, so that a piece in the wrong place shows.
+fn unique(len: usize) -> Vec<u8> {
+    (0..len as u64).map(|i| (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as u8).collect()
+}
+
+/// A target with 8 workers and direct reads on `disk`, changed by `setup`.
+fn direct_target(disk: &Arc<FileDisk>, setup: impl FnOnce(&mut TargetConfig)) -> (Arc<Target>, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = TargetConfig::new(IQN, "TESTSERIAL0001");
+    cfg.workers = 8;
+    cfg.direct_reads = true;
+    setup(&mut cfg);
+    let target = Target::new(cfg, disk.clone());
+    let served = target.clone();
+    std::thread::spawn(move || iscsi_target::serve(listener, served));
+    (target, addr)
+}
+
+fn read10_cdb(lba: u32, blocks: u16) -> [u8; 10] {
+    let mut cdb = [0u8; 10];
+    cdb[0] = 0x28;
+    cdb[2..6].copy_from_slice(&lba.to_be_bytes());
+    cdb[7..9].copy_from_slice(&blocks.to_be_bytes());
+    cdb
+}
+
+/// Sends READ(10)s, all in flight at once, and checks the answers: each
+/// read's data against `disk`, each answered once, and status numbers one
+/// after another.
+fn reads_in_flight(ini: &mut Initiator, reads: &[(u32, u16)], disk: &[u8]) {
+    let mut want = HashMap::new(); // ITT -> (LBA, data so far)
+    for &(lba, blocks) in reads {
+        let len = blocks as usize * BS;
+        let itt = ini.command(&read10_cdb(lba, blocks), 0x80 | 0x40, len as u32, &[]);
+        want.insert(itt, (lba, vec![0u8; len]));
+    }
+    let mut stat_sn = None;
+    let mut left = want.len();
+    while left > 0 {
+        let p = ini.recv().unwrap();
+        assert_eq!(p.opcode(), 0x25, "Data-In");
+        let (lba, data) = want.get_mut(&p.itt()).expect("a read in flight");
+        let off = p.u32_at(40) as usize;
+        data[off..off + p.data.len()].copy_from_slice(&p.data);
+        if p.bhs[1] & 0x01 == 0 {
+            continue;
+        }
+        assert_eq!(p.bhs[3], 0, "status of the read at LBA {lba}");
+        let sn = p.u32_at(24);
+        if let Some(prev) = stat_sn {
+            assert_eq!(sn, u32::wrapping_add(prev, 1), "StatSN");
+        }
+        stat_sn = Some(sn);
+        let at = *lba as usize * BS;
+        assert!(data[..] == disk[at..at + data.len()], "data of the read at LBA {lba}");
+        want.remove(&p.itt());
+        left -= 1;
+    }
+}
+
+#[test]
+fn direct_reads_serve_whole_blocks_and_leave_the_rest_to_the_pool() {
+    let data = unique(8 << 20);
+    let disk = FileDisk::new(&data);
+    let (target, addr) = direct_target(&disk, |_| {});
+    let mut ini = Initiator::login(addr, &[]);
+    // Whole 4 KiB blocks: one piece, a 64 KiB chunk, across chunks, and the
+    // largest read the initiator may ask for here (MaxBurstLength 256 KiB).
+    for (lba, blocks) in [(8u32, 8u16), (128, 128), (120, 16), (1000, 512), (16376, 8)] {
+        assert!(ini.read10(lba, blocks) == data[lba as usize * BS..(lba as usize + blocks as usize) * BS]);
+    }
+    assert_eq!(target.stats().direct_reads, 5);
+    // Not in whole 4 KiB blocks: the pool reads those.
+    for (lba, blocks) in [(3u32, 8u16), (16, 3), (0, 1)] {
+        assert!(ini.read10(lba, blocks) == data[lba as usize * BS..(lba as usize + blocks as usize) * BS]);
+    }
+    assert_eq!(target.stats().direct_reads, 5);
+    assert_eq!(target.stats().reads, 3);
+    // A write is seen by the direct reads after it.
+    let new = pattern(16 * BS, 5);
+    let itt = ini.command(&write10_cdb(64, 16), 0x80 | 0x20, new.len() as u32, &new);
+    assert_eq!(ini.response(itt).0, 0);
+    assert_eq!(ini.read10(64, 16), new);
+    // Errors are still answered as they should be.
+    let itt = ini.command(&read10_cdb(16384, 8), 0x80 | 0x40, 8 * BS as u32, &[]);
+    assert_eq!(ini.response(itt).0, 0x02, "a read beyond the end");
+    let itt = ini.command(&read10_cdb(8, 8), 0x80 | 0x40, 4 * BS as u32, &[]);
+    let p = ini.recv().unwrap();
+    assert_eq!((p.opcode(), p.itt()), (0x25, itt), "a read with a shorter expected length (overflow)");
+    assert_eq!(disk.wait_all_finished(), Tickets { planned: 6, read: 6, failed: 0, dropped: 0 });
+}
+
+#[test]
+fn direct_reads_are_off_unless_asked_for() {
+    let data = unique(1 << 20);
+    let disk = FileDisk::new(&data);
+    let (target, addr) = direct_target(&disk, |c| c.direct_reads = false);
+    let mut ini = Initiator::login(addr, &[]);
+    assert!(ini.read10(8, 8) == data[8 * BS..16 * BS]);
+    assert_eq!(target.stats().direct_reads, 0);
+    assert_eq!(disk.tickets(), Tickets::default());
+}
+
+#[test]
+fn a_direct_read_that_fails_is_served_by_the_pool() {
+    let data = unique(4 << 20);
+    let disk = FileDisk::new(&data);
+    let (target, addr) = direct_target(&disk, |_| {});
+    let mut ini = Initiator::login(addr, &[]);
+    disk.bad.lock().unwrap().insert(256);
+    assert!(ini.read10(256, 256) == data[256 * BS..512 * BS]);
+    assert!(ini.read10(512, 8) == data[512 * BS..520 * BS]);
+    let t = disk.wait_all_finished();
+    assert_eq!((t.failed, t.read), (1, 1));
+    assert_eq!(target.stats().direct_reads, 1);
+    assert_eq!(target.stats().reads, 1, "the failed read ran again on the pool");
+}
+
+#[test]
+fn direct_and_pool_reads_in_flight_together_keep_status_order() {
+    let data = unique(8 << 20);
+    for coalesce in [None, Some(Duration::from_micros(100))] {
+        let disk = FileDisk::new(&data);
+        let (target, addr) = direct_target(&disk, |c| c.coalesce = coalesce);
+        let mut ini = Initiator::login(addr, &[]);
+        let mut x = 7u64;
+        for round in 0..20 {
+            let reads: Vec<(u32, u16)> = (0..48)
+                .map(|i| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let blocks = [8u16, 8, 16, 128, 512, 3][(x >> 33) as usize % 6];
+                    let lba = ((x >> 40) as u32 % (16384 - 512)) & if i % 3 == 0 { !0 } else { !7 };
+                    (lba, blocks)
+                })
+                .collect();
+            if round == 7 {
+                disk.bad.lock().unwrap().extend(reads.iter().map(|r| r.0 as u64));
+            }
+            reads_in_flight(&mut ini, &reads, &data);
+            disk.bad.lock().unwrap().clear();
+        }
+        let t = disk.wait_all_finished();
+        assert!(t.read > 200 && t.failed > 0, "{t:?}");
+        assert_eq!(target.stats().direct_reads, t.read);
+    }
+}
+
+#[test]
+fn direct_reads_on_several_connections_of_a_session() {
+    let data = unique(8 << 20);
+    let disk = FileDisk::new(&data);
+    let (target, addr) = direct_target(&disk, |c| c.prefs.max_connections = 2);
+    let (_, mut c) = mcs_session(addr, 2, &[]);
+    for round in 0..10u32 {
+        let i = round as usize % 2;
+        let reads: Vec<(u32, u16)> = (0..16).map(|k| ((round * 16 + k) * 64, 64)).collect();
+        reads_in_flight(&mut c[i], &reads, &data);
+        let sn = c[i].cmd_sn;
+        c[1 - i].cmd_sn = sn;
+    }
+    assert_eq!(target.stats().direct_reads, 160);
+    disk.wait_all_finished();
+}
+
+#[test]
+fn a_connection_cut_with_direct_reads_in_flight_finishes_every_read() {
+    let data = unique(8 << 20);
+    let disk = FileDisk::new(&data);
+    let (target, addr) = direct_target(&disk, |_| {});
+    for _ in 0..5 {
+        let mut ini = Initiator::login(addr, &[]);
+        for i in 0..64u32 {
+            ini.command(&read10_cdb(i * 256, 512), 0x80 | 0x40, 512 * BS as u32, &[]);
+        }
+        // Gone without reading a response.
+        ini.s.shutdown(std::net::Shutdown::Both).unwrap();
+    }
+    // A connection's thread ends only once every read it planned has ended,
+    // so wait for that first: right after the cuts, the target may not have
+    // planned any read yet, and wait_all_finished would see 0 of 0 done.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while target.connections() > 0 {
+        assert!(Instant::now() < deadline, "connections still open");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let t = disk.tickets();
+    assert!(t.planned > 0, "{t:?}");
+    assert_eq!(t.planned, t.read + t.failed + t.dropped, "{t:?}");
+    // The target serves the next connection as before.
+    let mut ini = Initiator::login(addr, &[]);
+    assert!(ini.read10(8, 8) == data[8 * BS..16 * BS]);
 }

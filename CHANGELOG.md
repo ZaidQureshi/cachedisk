@@ -32,6 +32,26 @@
 - Windows: when the app asks cachedisk to erase a NAS volume or to remove a
   drive, cachedisk asks once more, in a Yes/No box of its own, before it
   does.
+- New setting `direct_reads` (iSCSI; off by default while it is
+  measured): reads whose data is all in the SSD cache are read from the
+  cache file by the connection's own threads, with asynchronous I/O (an
+  I/O completion port on Windows), and answered from there, without a
+  worker thread in between; the pieces of a large read are read at once.
+  A read that fails there is served the usual way, from the NAS. The
+  statistics lines count them as `direct reads`.
+- New setting `tcp_send_gap_us` (iSCSI; 0, off, by default while it is
+  measured): the least time between two sends of responses on a
+  connection, while the responses that become ready join the next one.
+  On Windows' loopback, responses landing while the initiator sends its
+  next commands stall its connection for 8 to 32 ms.
+- Write-back: a write whose record reached the SSD before an earlier one
+  now waits for that one alone. Before, every record that landed woke
+  every waiting write, which then went back to sleep.
+- New command `cachedisk bench-write FOLDER`: writes through the write log
+  into a scratch cache file, with the NAS volume in memory, and reports
+  writes per second, latency inside the engine (with the writes of 1, 4
+  and 15 ms or more counted), waits for log order and space, and SSD
+  flushes.
 
 ## 0.3.0
 

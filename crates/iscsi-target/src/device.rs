@@ -1,7 +1,9 @@
 //! The block device behind a logical unit.
 
 use crate::scsi::Sense;
+use std::any::Any;
 use std::fmt;
+use std::fs::File;
 use std::io;
 
 /// What a failed [`BlockDevice`] request reports to the initiator instead
@@ -107,4 +109,56 @@ pub trait BlockDevice: Send + Sync {
     fn read_only(&self) -> bool {
         false
     }
+
+    /// Reads the target may serve itself, straight from a file with
+    /// asynchronous I/O, if the device offers that.
+    fn direct(&self) -> Option<&dyn DirectRead> {
+        None
+    }
+}
+
+/// One piece of a read planned with [`DirectRead::plan`]: `len` bytes at
+/// `file_off` of the file are the bytes at `at` of the read's data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub file_off: u64,
+    pub at: usize,
+    pub len: usize,
+}
+
+/// What [`DirectRead::plan`] hands out for a read, to give back to
+/// [`DirectRead::finish`].
+pub struct Ticket(pub Box<dyn Any + Send>);
+
+/// How a read planned with [`DirectRead::plan`] ended.
+#[derive(Debug)]
+pub enum ReadEnd {
+    /// Every piece was read, and the data went to the initiator.
+    Read,
+    /// A piece could not be read. The target then serves the command with
+    /// [`BlockDevice::read`].
+    Failed(io::Error),
+    /// The data is not needed any more: the connection went away.
+    Dropped,
+}
+
+/// A device some of whose reads the target can serve itself: the device
+/// says where their data is in a file, keeps it there until the read is
+/// finished, and the target reads it with asynchronous I/O and sends it,
+/// with no worker thread in between. Reads it does not plan go to
+/// [`BlockDevice::read`].
+pub trait DirectRead: Send + Sync {
+    /// A new handle on the file, for the reads of one connection. On
+    /// Windows it must be open for overlapped reads, and not yet bound to
+    /// an I/O completion port; reads through it are unbuffered, so their
+    /// buffers, offsets and lengths are multiples of 4 KiB.
+    fn open(&self) -> io::Result<File>;
+
+    /// If the read of `blocks` blocks at `lba` can be served from the file,
+    /// puts where its data is in `pieces` (cleared first) and returns a
+    /// ticket that keeps the data there until [`DirectRead::finish`].
+    fn plan(&self, lba: u64, blocks: u32, pieces: &mut Vec<Piece>) -> Option<Ticket>;
+
+    /// Ends a planned read. Called exactly once for each ticket.
+    fn finish(&self, ticket: Ticket, end: ReadEnd);
 }

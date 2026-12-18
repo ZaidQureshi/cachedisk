@@ -1,8 +1,12 @@
 //! The cache engine as the iSCSI target's block device: a 512e disk with
-//! 4 KiB physical sectors and 64 KiB unmap granules.
+//! 4 KiB physical sectors and 64 KiB unmap granules. Reads that are wholly
+//! in the read cache can be served by the target itself, straight from the
+//! cache file ([`DirectRead`], with `direct_reads = yes`).
 
-use cachedisk_engine::{fault_of, Engine, Fault};
-use iscsi_target::{BlockDevice, DeviceFailure};
+use cachedisk_engine::{fault_of, Engine, Fault, HitEnd, HitPiece, HitPlan};
+use iscsi_target::{BlockDevice, DeviceFailure, DirectRead, Piece, ReadEnd, Ticket};
+use std::cell::RefCell;
+use std::fs::File;
 use std::io;
 use std::sync::Arc;
 
@@ -58,6 +62,43 @@ impl BlockDevice for EngineDevice {
 
     fn optimal_unmap_blocks(&self) -> u32 {
         (UNMAP_GRANULE / LOGICAL) as u32
+    }
+
+    fn direct(&self) -> Option<&dyn DirectRead> {
+        Some(self)
+    }
+}
+
+impl DirectRead for EngineDevice {
+    fn open(&self) -> io::Result<File> {
+        self.0.cache_reader().unwrap_or_else(|| {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "the cache device cannot be read directly"))
+        })
+    }
+
+    fn plan(&self, lba: u64, blocks: u32, pieces: &mut Vec<Piece>) -> Option<Ticket> {
+        thread_local! {
+            static HITS: RefCell<Vec<HitPiece>> = const { RefCell::new(Vec::new()) };
+        }
+        pieces.clear();
+        HITS.with(|hits| {
+            let hits = &mut *hits.borrow_mut();
+            let plan = self.0.plan_hits(lba * LOGICAL, u64::from(blocks) * LOGICAL, hits)?;
+            pieces.extend(hits.iter().map(|h| Piece { file_off: h.dev_off, at: h.at, len: h.len }));
+            Some(Ticket(Box::new(plan)))
+        })
+    }
+
+    fn finish(&self, ticket: Ticket, end: ReadEnd) {
+        let Ok(plan) = ticket.0.downcast::<HitPlan>() else {
+            unreachable!("a ticket that plan did not hand out");
+        };
+        let end = match end {
+            ReadEnd::Read => HitEnd::Read,
+            ReadEnd::Failed(e) => HitEnd::Failed(e),
+            ReadEnd::Dropped => HitEnd::Dropped,
+        };
+        self.0.finish_hits(*plan, end);
     }
 }
 

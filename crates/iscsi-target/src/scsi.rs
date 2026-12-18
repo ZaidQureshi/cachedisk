@@ -120,7 +120,7 @@ impl Default for CommandStats {
 }
 
 impl CommandStats {
-    fn record(&self, cdb: &[u8; 16]) {
+    pub(crate) fn record(&self, cdb: &[u8; 16]) {
         self.ops[cdb[0] as usize].fetch_add(1, Ordering::Relaxed);
         // WRITE(10), WRITE(12) and WRITE(16) carry FUA in bit 3 of byte 1.
         if matches!(cdb[0], 0x2a | 0xaa | 0x8a) && cdb[1] & 0x08 != 0 {
@@ -382,6 +382,24 @@ impl LogicalUnit {
                 default
             }
         }
+    }
+
+    /// The blocks a READ asks for, if the target may serve it straight from
+    /// the device's file ([`BlockDevice::direct`]): to LUN 0, asking for no
+    /// protection information, within the disk, at least one block and at
+    /// most `max_transfer_blocks`, with an Expected Data Transfer Length of
+    /// exactly its data. Any other command goes to
+    /// [`LogicalUnit::execute`], which answers it as it should.
+    pub(crate) fn plain_read(&self, lun: Option<u16>, cdb: &[u8; 16], edtl: u32) -> Option<(u64, u32)> {
+        if lun != Some(0) || !matches!(cdb[0], 0x08 | 0x28 | 0xa8 | 0x88) || protect_field(cdb) != 0 {
+            return None;
+        }
+        let rw = rw_fields(cdb)?;
+        if rw.blocks == 0 || rw.blocks > self.max_transfer_blocks || self.check_range(rw.lba, rw.blocks as u64).is_err()
+        {
+            return None;
+        }
+        (rw.blocks as u64 * self.block_size() as u64 == edtl as u64).then_some((rw.lba, rw.blocks))
     }
 
     fn check_range(&self, lba: u64, blocks: u64) -> Result<(), Sense> {
