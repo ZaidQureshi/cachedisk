@@ -1735,13 +1735,17 @@ fn a_connection_cut_with_direct_reads_in_flight_finishes_every_read() {
         // Gone without reading a response.
         ini.s.shutdown(std::net::Shutdown::Both).unwrap();
     }
-    let t = disk.wait_all_finished();
-    assert!(t.planned > 0, "{t:?}");
+    // A connection's thread ends only once every read it planned has ended,
+    // so wait for that first: right after the cuts, the target may not have
+    // planned any read yet, and wait_all_finished would see 0 of 0 done.
     let deadline = Instant::now() + Duration::from_secs(10);
     while target.connections() > 0 {
         assert!(Instant::now() < deadline, "connections still open");
         std::thread::sleep(Duration::from_millis(5));
     }
+    let t = disk.tickets();
+    assert!(t.planned > 0, "{t:?}");
+    assert_eq!(t.planned, t.read + t.failed + t.dropped, "{t:?}");
     // The target serves the next connection as before.
     let mut ini = Initiator::login(addr, &[]);
     assert!(ini.read10(8, 8) == data[8 * BS..16 * BS]);
