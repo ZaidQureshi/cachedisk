@@ -1283,7 +1283,12 @@ impl Ffp {
         self.seq.running.fetch_add(1, Ordering::AcqRel);
         let reads = reads_medium(cdb[0]);
         if let (true, true, Some(fast)) = (reads, is_read, &self.fast) {
-            if fast.start(&self.target, &self.pool, itt, lun, cdb, edtl, ready, &mut self.pieces) {
+            let max = self.target.config.direct_max;
+            if max > 0 && fast.jobs() >= max {
+                // This connection's threads have enough to do: the
+                // workers read in parallel.
+                self.target.counters.direct_full.fetch_add(1, Ordering::Relaxed);
+            } else if fast.start(&self.target, &self.pool, itt, lun, cdb, edtl, ready, &mut self.pieces) {
                 return;
             }
         }

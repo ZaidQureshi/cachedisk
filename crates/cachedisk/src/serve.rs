@@ -416,6 +416,7 @@ impl Served {
                 tc.send_gap = (cfg.tcp_send_gap_us > 0).then(|| Duration::from_micros(cfg.tcp_send_gap_us.into()));
                 tc.prefs.max_connections = cfg.iscsi_connections;
                 tc.direct_reads = cfg.direct_reads;
+                tc.direct_max = cfg.direct_reads_max;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;
                 info!(
@@ -424,7 +425,11 @@ impl Served {
                     serial,
                     cfg.listen,
                     if target.config.chap.is_some() { " with CHAP" } else { "" },
-                    if target.config.direct_reads { ", cache hits read directly" } else { "" },
+                    match (target.config.direct_reads, target.config.direct_max) {
+                        (false, _) => String::new(),
+                        (true, 0) => ", cache hits read directly".into(),
+                        (true, n) => format!(", cache hits read directly ({n} at most per connection)"),
+                    },
                     match target.config.send_gap {
                         Some(g) => format!(", {} us between sends", g.as_micros()),
                         None => String::new(),
@@ -842,6 +847,9 @@ fn timing(d: &Stats, t: &TargetStats, secs: f64) -> String {
             ms_each(t.direct_ns, t.direct_reads),
             flight(t.direct_ns)
         );
+        if t.direct_full > 0 {
+            s += &format!(", {} more to the workers past the limit", t.direct_full);
+        }
     }
     s
 }
@@ -1176,6 +1184,12 @@ mod tests {
         let t = TargetStats { direct_reads: 3000, direct_ns: 450_000_000, ..t };
         assert!(
             activity(&d, 0, &t, 0.25).ends_with("32.0 in flight; direct reads: 3000, avg 0.150 ms, 1.8 in flight"),
+            "{}",
+            activity(&d, 0, &t, 0.25)
+        );
+        let t = TargetStats { direct_full: 700, ..t };
+        assert!(
+            activity(&d, 0, &t, 0.25).ends_with("1.8 in flight, 700 more to the workers past the limit"),
             "{}",
             activity(&d, 0, &t, 0.25)
         );

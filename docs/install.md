@@ -159,13 +159,21 @@ So leave it at 1 unless your own measurements say otherwise. The
 variants `conn2` and `conn4` of `scripts/speed-variants.ps1` measure
 them against your installed build.
 
-**Direct reads (`direct_reads`).** With `direct_reads = yes`, a read
-whose data is all in the SSD cache, in whole 4 KiB blocks and none of it
-waiting in the write log, is read from the cache file by the loopback
-connection's own threads, with asynchronous I/O, and answered from
-there; it no longer waits for a worker and back. Every other read is
-served as before. It is off by default until it has been measured on
-Windows. The statistics lines count these reads as `direct reads`.
+**Direct reads (`direct_reads`).** A read whose data is all in the SSD
+cache, in whole 4 KiB blocks and none of it waiting in the write log, is
+read from the cache file by the loopback connection's own threads, with
+asynchronous I/O, and answered from there; it no longer waits for a
+worker and back. Every other read is served as before. It is on by
+default on Windows (`direct_reads = no` turns it off). The statistics
+lines count these reads as `direct reads`. One thread of the connection
+starts every direct read, so with deep queues (several programs reading
+at once) the read workers, which read in parallel, serve more: past
+`direct_reads_max` direct reads in flight on a connection (16 by
+default, 0 for no limit), reads go to the workers, and the statistics
+lines count them as `more to the workers past the limit`. On a Windows
+11 test PC, 4 KiB reads from 4 threads at QD32 went from about 164k/s
+with no limit to 211k with 16; with 16 or fewer reads in flight the
+limit never acts.
 
 **A gap between sends (`tcp_send_gap_us`).** On Windows the loopback
 connection does the initiator's receive work inside $disk's send call.
@@ -174,10 +182,18 @@ its side of the connection can stop for 8 to 32 ms. With
 `tcp_send_gap_us = N`, the next batch of responses goes out at least N
 microseconds after the previous send ended, and the responses that
 become ready meanwhile join it; a batch of 256 KiB or more goes at once.
-It is 0 (off) by default until it has been measured. The statistics
-lines count the waits as `waits for the send gap`. The variants `gap30`,
-`gap60` and `gap100` of `scripts/speed-variants.ps1` try it, and
-`gap30_nc`, `gap60_nc` and `gap100_nc` try it with `tcp_coalesce_us = 0`.
+It is 60 by default on Windows (0 elsewhere), and the statistics lines
+count the waits as `waits for the send gap`. With the gap off
+(`tcp_send_gap_us = 0`), Windows gets 0.3.0's way back: responses held
+for up to 100 us to go out together (`tcp_coalesce_us`, otherwise 0).
+On the test PC, the defaults (a 60 us gap, no coalescing, 32 workers and
+direct reads) doubled 4 KiB reads at QD8 against 0.3.0's (100 us
+coalescing, 8 workers) and beat them everywhere but 4 KiB at QD4 (4%
+lower, within the spread from one restart to the next). The variants
+`gap30`, `gap60` and `gap100` of `scripts/speed-variants.ps1` measure
+other gaps against your installed build. With several connections per
+session, each connection counts the gap from its own sends; with four,
+the test PC still stalled at QD32, with or without a gap.
 
 ## 5. Prepare the volume and the cache
 

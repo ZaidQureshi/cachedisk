@@ -4,11 +4,11 @@ version = 3
 
 [[package]]
 name = "aligned-buf"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "cachedisk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cachedisk-engine",
  "iscsi-initiator",
@@ -18,21 +18,21 @@ dependencies = [
 
 [[package]]
 name = "cachedisk-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aligned-buf",
 ]
 
 [[package]]
 name = "iscsi-initiator"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "iscsi-target",
 ]
 
 [[package]]
 name = "iscsi-target"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aligned-buf",
  "work-queue",
@@ -40,4 +40,4 @@ dependencies = [
 
 [[package]]
 name = "work-queue"
-version = "0.3.0"
+version = "0.4.0"

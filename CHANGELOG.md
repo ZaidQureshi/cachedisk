@@ -1,7 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
+Faster cached reads on Windows: with the new defaults, 4 KiB reads at
+queue depth 8 from the SSD cache are twice as fast as with 0.3.0, and
+the connection's 8 to 32 ms stalls are half as frequent.
+
+- Windows: new defaults for the loopback connection to the initiator:
+  a 60 us gap between sends (`tcp_send_gap_us`, new), no coalescing
+  (`tcp_coalesce_us = 0`, was 100; it stays 100 when the gap is turned
+  off), 32 read workers (`workers`, was 8) and direct reads of cache hits
+  (`direct_reads`, new), at most 16 in flight per connection
+  (`direct_reads_max`). A drive whose configuration sets any of these
+  keeps its value. On a Windows 11 PC (DiskSpd, random reads from the
+  SSD cache, averages of two rounds), against 0.3.0's defaults: 4 KiB at
+  QD1 9,075 reads/s (7,281), QD4 24,636 (25,677), QD8 41,879 (20,935;
+  p99 0.28 ms, was 9.6 ms), QD32 93,325 (69,034); 64 KiB at QD8
+  1,568 MiB/s (1,134); 1 MiB at QD8 4,780 MiB/s (4,309). From 4 threads
+  at QD32, 4 KiB reads went from 103,489/s to about 211,000 with the
+  limit of 16 direct reads (one round).
 - Linux gets the commands the app runs to set up and look after a drive:
   `cachedisk setup` (and `setup-erase`), `mount`, `unmount`, `allow-mount`,
   `resize-cache`, `grow` and `remove`. Each takes its request on standard
@@ -32,18 +49,24 @@
 - Windows: when the app asks cachedisk to erase a NAS volume or to remove a
   drive, cachedisk asks once more, in a Yes/No box of its own, before it
   does.
-- New setting `direct_reads` (iSCSI; off by default while it is
-  measured): reads whose data is all in the SSD cache are read from the
-  cache file by the connection's own threads, with asynchronous I/O (an
-  I/O completion port on Windows), and answered from there, without a
-  worker thread in between; the pieces of a large read are read at once.
-  A read that fails there is served the usual way, from the NAS. The
-  statistics lines count them as `direct reads`.
-- New setting `tcp_send_gap_us` (iSCSI; 0, off, by default while it is
-  measured): the least time between two sends of responses on a
-  connection, while the responses that become ready join the next one.
-  On Windows' loopback, responses landing while the initiator sends its
-  next commands stall its connection for 8 to 32 ms.
+- New setting `direct_reads` (iSCSI; yes on Windows, no elsewhere):
+  reads whose data is all in the SSD cache are read from the cache file
+  by the connection's own threads, with asynchronous I/O (an I/O
+  completion port on Windows), and answered from there, without a worker
+  thread in between; the pieces of a large read are read at once. A read
+  that fails there is served the usual way, from the NAS. The statistics
+  lines count them as `direct reads`. Past `direct_reads_max` direct
+  reads in flight on a connection (16 by default, 0 for no limit), reads
+  go to the read workers, which read in parallel, and the statistics
+  lines count them as `more to the workers past the limit`: with one
+  thread starting every direct read, 4 threads x QD32 stopped at about
+  164k reads/s on the test PC with no limit.
+- New setting `tcp_send_gap_us` (iSCSI; 60 on Windows, 0 elsewhere): the
+  least time between two sends of responses on a connection, while the
+  responses that become ready join the next one; a batch of 256 KiB or
+  more goes at once. On Windows' loopback, responses landing while the
+  initiator sends its next commands stall its connection for 8 to 32 ms.
+  The statistics lines count the waits as `waits for the send gap`.
 - Write-back: a write whose record reached the SSD before an earlier one
   now waits for that one alone. Before, every record that landed woke
   every waiting write, which then went back to sleep.

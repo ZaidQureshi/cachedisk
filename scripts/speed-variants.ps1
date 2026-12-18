@@ -2,9 +2,10 @@
 .SYNOPSIS
     Measures a cachedisk drive's cached reads under each of several sets of
     settings (tcp_send_buffer, tcp_coalesce_us, tcp_send_chunk,
-    tcp_send_gap_us, workers, iscsi_connections, direct_reads): a test
-    build of cachedisk serves the drive with one set at a time while
-    DiskSpd reads a file on the drive that the cache holds.
+    tcp_send_gap_us, workers, iscsi_connections, direct_reads,
+    direct_reads_max): a test build of cachedisk serves the
+    drive with one set at a time while DiskSpd reads a file on the drive
+    that the cache holds.
 
 .DESCRIPTION
     Must run elevated. Written for Windows PowerShell 5.1. The drive is only
@@ -145,6 +146,15 @@ $AllVariants = [ordered]@{
     gap60_nc_w32_direct = [ordered]@{ tcp_send_gap_us = '60'; tcp_coalesce_us = '0'; workers = '32'; direct_reads = 'yes' }
     gap100_nc_w32_direct = [ordered]@{ tcp_send_gap_us = '100'; tcp_coalesce_us = '0'; workers = '32'; direct_reads = 'yes' }
     gap60_nc_w32_conn4 = [ordered]@{ tcp_send_gap_us = '60'; tcp_coalesce_us = '0'; workers = '32'; iscsi_connections = '4' }
+    # On top of a configuration that already has direct reads and a send
+    # gap (0.4.0's defaults on Windows): the limit of direct reads in flight
+    # per connection (16 by default), and four connections with a longer
+    # gap.
+    dmax0            = [ordered]@{ direct_reads_max = '0' }
+    dmax16           = [ordered]@{ direct_reads_max = '16' }
+    dmax32           = [ordered]@{ direct_reads_max = '32' }
+    dmax64           = [ordered]@{ direct_reads_max = '64' }
+    conn4_gap100     = [ordered]@{ iscsi_connections = '4'; tcp_send_gap_us = '100' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(
