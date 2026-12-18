@@ -11,6 +11,7 @@
 
 pub mod logging;
 
+mod aio;
 pub mod chap;
 pub mod conn;
 pub mod device;
@@ -31,7 +32,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub use device::{BlockDevice, DeviceFailure};
+pub use device::{BlockDevice, DeviceFailure, DirectRead, Piece, ReadEnd, Ticket};
 
 /// Static configuration of a target.
 #[derive(Clone, Debug)]
@@ -81,6 +82,11 @@ pub struct TargetConfig {
     /// busy anyway, and waiting would leave it idle. (Windows' initiator
     /// stalls when small responses arrive microseconds apart.)
     pub coalesce: Option<std::time::Duration>,
+    /// Serve the reads the device lets the target serve itself
+    /// ([`BlockDevice::direct`]) straight from its file: the connection's
+    /// threads read it with asynchronous I/O, with no worker in between.
+    /// Needs `workers` above 0; other reads still use the workers.
+    pub direct_reads: bool,
 }
 
 impl TargetConfig {
@@ -101,6 +107,7 @@ impl TargetConfig {
             send_buffer: None,
             send_chunk: 256 * 1024,
             coalesce: None,
+            direct_reads: false,
         }
     }
 }
@@ -119,6 +126,11 @@ pub struct TargetStats {
     pub reads: u64,
     /// The part of `queued_ns` that reads spent waiting.
     pub read_queued_ns: u64,
+    /// Reads served straight from the device's file, not counted in
+    /// `commands`, and the time from planning each to queueing its
+    /// response, summed, in nanoseconds.
+    pub direct_reads: u64,
+    pub direct_ns: u64,
 }
 
 impl TargetStats {
@@ -130,6 +142,8 @@ impl TargetStats {
             queued_ns: self.queued_ns.wrapping_sub(earlier.queued_ns),
             reads: self.reads.wrapping_sub(earlier.reads),
             read_queued_ns: self.read_queued_ns.wrapping_sub(earlier.read_queued_ns),
+            direct_reads: self.direct_reads.wrapping_sub(earlier.direct_reads),
+            direct_ns: self.direct_ns.wrapping_sub(earlier.direct_ns),
         }
     }
 }
@@ -141,6 +155,8 @@ pub(crate) struct Counters {
     pub queued_ns: AtomicU64,
     pub reads: AtomicU64,
     pub read_queued_ns: AtomicU64,
+    pub direct_reads: AtomicU64,
+    pub direct_ns: AtomicU64,
     pub wire: wire::WireCounters,
 }
 
@@ -205,6 +221,8 @@ impl Target {
             queued_ns: self.counters.queued_ns.load(Ordering::Relaxed),
             reads: self.counters.reads.load(Ordering::Relaxed),
             read_queued_ns: self.counters.read_queued_ns.load(Ordering::Relaxed),
+            direct_reads: self.counters.direct_reads.load(Ordering::Relaxed),
+            direct_ns: self.counters.direct_ns.load(Ordering::Relaxed),
         }
     }
 
