@@ -531,6 +531,9 @@ struct LogState {
     tail: u64,
     /// Records reads are using: start -> count.
     pins: BTreeMap<u64, u32>,
+    /// Writers whose record is written but waits for an earlier one, by the
+    /// end of their record (see [`LogState::released`]).
+    order_waiters: BTreeMap<u64, Arc<Waiter>>,
     /// `close` has begun: writes waiting for space give up.
     closing: bool,
     /// The writeback thread should exit.
@@ -541,6 +544,29 @@ impl LogState {
     fn advance_complete(&mut self) {
         let first_busy = self.in_flight.keys().next().copied().unwrap_or(self.head);
         self.complete = first_busy.min(self.broken.unwrap_or(u64::MAX));
+    }
+
+    /// Takes the writers waiting for log order that may go now: those whose
+    /// record is complete, and those that can never be (after a failure),
+    /// with what each gets. Wake them once the engine lock is released.
+    fn released(&mut self) -> Vec<(Arc<Waiter>, io::Result<u64>)> {
+        if self.order_waiters.is_empty() {
+            return Vec::new();
+        }
+        let (complete, broken) = (self.complete, self.broken);
+        let mut out = Vec::new();
+        self.order_waiters.retain(|&end, w| {
+            let r = if end <= complete {
+                Ok(end)
+            } else if broken.is_some_and(|b| b < end) {
+                Err(broken_error())
+            } else {
+                return true;
+            };
+            out.push((w.clone(), r));
+            false
+        });
+        out
     }
 
     /// Moves the tail up to the verified point, as far as pinned records
@@ -611,6 +637,42 @@ pub struct Engine {
     /// [`Engine::set_keep_reads`]).
     keep_reads: AtomicBool,
     opts: Options,
+}
+
+/// Where a writer waits for the records before its own: one per thread,
+/// reused, as a thread appends one record at a time.
+#[derive(Default)]
+struct Waiter {
+    done: Mutex<Option<io::Result<u64>>>,
+    cv: Condvar,
+}
+
+impl Waiter {
+    fn wait(&self) -> io::Result<u64> {
+        let mut d = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(r) = d.take() {
+                return r;
+            }
+            d = self.cv.wait(d).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn wake(&self, r: io::Result<u64>) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        self.cv.notify_one();
+    }
+}
+
+thread_local! {
+    static WAITER: Arc<Waiter> = Arc::new(Waiter::default());
+}
+
+/// Wakes writers taken with [`LogState::released`].
+fn release(waiters: Vec<(Arc<Waiter>, io::Result<u64>)>) {
+    for (w, r) in waiters {
+        w.wake(r);
+    }
 }
 
 fn closed_error() -> io::Error {
@@ -1722,7 +1784,16 @@ impl Engine {
         h.encode(&mut buf);
         let r = cfg.ring.write(&*self.ssd, lsn, &buf);
         drop(buf);
-        {
+        // Writes complete in log order. Recovery replays only the unbroken
+        // start of the log, and if this process dies while Windows keeps
+        // running, Windows still counts on every write it was told had
+        // completed, flushed or not. So a record is acknowledged only once
+        // every record before it is on the device too. A writer that has
+        // to wait for that waits on its own: the writer that completes the
+        // records before it wakes it, and nobody else.
+        let rec_end = lsn + rec_len;
+        let me = WAITER.with(Arc::clone);
+        let (released, waits, broken) = {
             let mut st = self.lock();
             let st = &mut *st;
             st.log.in_flight.remove(&lsn);
@@ -1737,8 +1808,15 @@ impl Engine {
             }
             st.log.advance_complete();
             end_write(&mut st.index, off, end);
-        }
+            let broken = st.log.broken.is_some_and(|b| b < rec_end);
+            let waits = r.is_ok() && !broken && st.log.complete < rec_end;
+            if waits {
+                st.log.order_waiters.insert(rec_end, me.clone());
+            }
+            (st.log.released(), waits, broken)
+        };
         self.progress.notify_all();
+        release(released);
         if let Err(e) = r {
             self.st.ssd_write_errors.fetch_add(1, Relaxed);
             self.warn(|| format!("write log record at {lsn} failed; the log takes no more writes: {e}"));
@@ -1746,23 +1824,14 @@ impl Engine {
         }
         self.st.log_records.fetch_add(1, Relaxed);
         self.st.log_bytes.fetch_add(data.map_or(0, |d| d.len() as u64), Relaxed);
-        // Writes complete in log order. Recovery replays only the unbroken
-        // start of the log, and if this process dies while Windows keeps
-        // running, Windows still counts on every write it was told had
-        // completed, flushed or not. So a record is acknowledged only once
-        // every record before it is on the device too.
-        let end = lsn + rec_len;
-        let mut st = self.lock();
-        if st.log.complete < end {
-            self.st.log_order_waits.fetch_add(1, Relaxed);
-            while st.log.complete < end {
-                if st.log.broken.is_some_and(|b| b < end) {
-                    return Err(broken_error());
-                }
-                st = self.progress.wait(st).expect("cache engine lock poisoned");
-            }
+        if broken {
+            return Err(broken_error());
         }
-        Ok(end)
+        if waits {
+            self.st.log_order_waits.fetch_add(1, Relaxed);
+            return me.wait();
+        }
+        Ok(rec_end)
     }
 
     /// Closes the epoch and makes every record reserved so far durable.
@@ -1816,8 +1885,10 @@ impl Engine {
                 Err(e) => {
                     let d = st.log.durable;
                     st.log.broken = Some(st.log.broken.map_or(d, |b| b.min(d)));
+                    let released = st.log.released();
                     drop(st);
                     self.progress.notify_all();
+                    release(released);
                     self.warn(|| format!("cache flush failed; the log takes no more writes: {e}"));
                     return Err(cache_error("flushing the cache device failed", e));
                 }

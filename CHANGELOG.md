@@ -39,6 +39,14 @@
   worker thread in between; the pieces of a large read are read at once.
   A read that fails there is served the usual way, from the NAS. The
   statistics lines count them as `direct reads`.
+- Write-back: a write whose record reached the SSD before an earlier one
+  now waits for that one alone. Before, every record that landed woke
+  every waiting write, which then went back to sleep.
+- New command `cachedisk bench-write FOLDER`: writes through the write log
+  into a scratch cache file, with the NAS volume in memory, and reports
+  writes per second, latency inside the engine (with the writes of 1, 4
+  and 15 ms or more counted), waits for log order and space, and SSD
+  flushes.
 
 ## 0.3.0
 

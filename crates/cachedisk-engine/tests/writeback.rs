@@ -436,6 +436,129 @@ fn writeback_retries_while_the_nas_fails() {
     e.close().unwrap();
 }
 
+/// A cache device that holds back the first write made after `arm` until
+/// `release` says whether it succeeds; other writes land at once.
+struct HoldOne {
+    mem: Arc<MemStorage>,
+    armed: AtomicBool,
+    holding: AtomicBool,
+    outcome: Mutex<Option<bool>>,
+    cv: std::sync::Condvar,
+}
+
+impl HoldOne {
+    fn arm(&self) {
+        *self.outcome.lock().unwrap() = None;
+        self.armed.store(true, SeqCst);
+    }
+
+    fn wait_holding(&self) {
+        let t = Instant::now();
+        while !self.holding.load(SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(10), "no write was held");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn release(&self, ok: bool) {
+        *self.outcome.lock().unwrap() = Some(ok);
+        self.cv.notify_all();
+    }
+}
+
+impl Storage for HoldOne {
+    fn size(&self) -> u64 {
+        self.mem.size()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.mem.sector_size()
+    }
+
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.mem.read_at(off, buf)
+    }
+
+    fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
+        if self.armed.swap(false, SeqCst) {
+            self.holding.store(true, SeqCst);
+            let mut o = self.outcome.lock().unwrap();
+            while o.is_none() {
+                o = self.cv.wait(o).unwrap();
+            }
+            self.holding.store(false, SeqCst);
+            if o.take() == Some(false) {
+                return Err(io::Error::other("the held write failed"));
+            }
+        }
+        self.mem.write_at(off, buf)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.mem.flush()
+    }
+}
+
+/// Writes complete in log order: a writer whose record lands before an
+/// earlier one waits for it, and fails if it fails.
+#[test]
+fn a_write_waits_for_the_records_before_it_and_fails_with_them() {
+    for earlier_ok in [true, false] {
+        let (nas, mem) = setup(4, 8, 2, MemStorage::new(8 * MIB, 4096));
+        let ssd = Arc::new(HoldOne {
+            mem,
+            armed: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+        });
+        let (e, _) = Engine::open(nas.clone() as Arc<dyn Storage>, ssd.clone() as Arc<dyn Storage>, fast()).unwrap();
+        let e = Arc::new(e);
+        // The first record's write is held back.
+        ssd.arm();
+        let first = {
+            let e = e.clone();
+            thread::spawn(move || e.write(0, &[1u8; 4096], false))
+        };
+        ssd.wait_holding();
+        // Three later records land, and wait for it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let later: Vec<_> = (1..4u64)
+            .map(|i| {
+                let (e, tx) = (e.clone(), tx.clone());
+                thread::spawn(move || tx.send(e.write(i * 4096, &[i as u8 + 1; 4096], false)).unwrap())
+            })
+            .collect();
+        let t = Instant::now();
+        while e.stats().log_records < 3 {
+            assert!(t.elapsed() < Duration::from_secs(10), "the later records did not land");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "a later write finished before the first");
+        assert_eq!(e.stats().log_order_waits, 3);
+        ssd.release(earlier_ok);
+        assert_eq!(first.join().unwrap().is_ok(), earlier_ok);
+        for h in later {
+            h.join().unwrap();
+        }
+        let results: Vec<io::Result<()>> = rx.try_iter().collect();
+        assert_eq!(results.len(), 3);
+        for r in results {
+            assert_eq!(r.is_ok(), earlier_ok, "{r:?}");
+        }
+        if earlier_ok {
+            let mut b = vec![0u8; 16384];
+            e.read(0, &mut b).unwrap();
+            for (i, c) in b.chunks(4096).enumerate() {
+                assert!(c.iter().all(|&x| x == i as u8 + 1));
+            }
+        } else {
+            assert!(e.write(65536, &[9u8; 4096], false).is_err(), "no writes after a failed record");
+        }
+        e.close().unwrap();
+    }
+}
+
 #[test]
 fn a_failed_log_write_stops_the_log_but_keeps_what_was_logged() {
     let (nas, ssd) = setup(4, 8, 2, MemStorage::new(8 * MIB, 4096));

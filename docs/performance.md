@@ -108,3 +108,8 @@ most.
 - Prefetch: `cachedisk prefetch FOLDER`, then `cachedisk read-tree FOLDER
   --threads 8 --unbuffered` (Windows) and `cachedisk status -c FILE` for the
   share of reads the SSD answered.
+- The write log alone: `cachedisk bench-write FOLDER` writes through the
+  engine into a scratch cache file in FOLDER, with the NAS volume in memory,
+  and shows how long each write takes inside the engine (the slow ones
+  counted apart), how often writes waited for log order or space, and the
+  SSD flushes. It does not touch a drive, and deletes its file.

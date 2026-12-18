@@ -88,7 +88,9 @@ must find every record up to that head, or it refuses to start.
    copies of the range when the write starts. The write itself completes
    only once every record before it has landed too: recovery replays a
    prefix of the log, so after a crash of the process a completed write
-   behind a record that never landed would be lost (guarantee 2).
+   behind a record that never landed would be lost (guarantee 2). A write
+   that has to wait for that waits on its own: the write that lands the
+   last record before it lets it go, and wakes no other write.
 3. A flush closes the epoch, then waits until every record reserved before
    it is written, then flushes the SSD (concurrent flushes share one SSD
    flush). Recovery replays a prefix of the log, so a record is durable

@@ -152,6 +152,9 @@ Commands:
                  it writes)
   bench-read     Time random reads from a file the way serve reads its
                  cache file (only reads)
+  bench-write    Time writes through the write log into a scratch cache
+                 file in a folder, with the NAS volume in memory (writes
+                 only its own file, and deletes it)
   bench-nas      Time sequential reads straight from the NAS volume, as
                  serve reaches it (only reads; not while serve runs)
   read-tree      Time reading every file under a folder with several
@@ -170,7 +173,7 @@ allow-mount need nothing more: cachedisk mount media.
 All commands but drives, local-disks, nas-find, setup, setup-erase,
 remove, resize-cache, grow, mount, unmount, allow-mount, app-install,
 app-uninstall, migrate, list-disks, ram-target, probe-flush, bench-read,
-read-tree, prefetch and games need --config FILE (or -c FILE), the
+bench-write, read-tree, prefetch and games need --config FILE (or -c FILE), the
 configuration file. Example:
 
   nas_serial = 0123456789abcdef    # the NAS volume's SCSI serial number
@@ -368,6 +371,19 @@ bench-read FILE options:
   --aligned             Read into 4 KiB-aligned buffers (by default the
                         buffers are unaligned and copied, as in serve)
 
+bench-write FOLDER options:
+  --threads N           Writes at once (default 8, as serve's write workers)
+  --block SIZE          Write size (default 4K)
+  --span SIZE           Write within the first SIZE of the disk (default 1G;
+                        the NAS volume in memory takes that much memory)
+  --log SIZE            The write log's size (default 1G; the scratch file
+                        is 256M bigger)
+  --seconds N           How long to write, after 1 s of warm-up (default 10)
+  --fua                 Each write is durable when it ends (FUA)
+  --sequential          Each thread writes its own stretch in order
+  --mode MODE           handles or overlapped (default overlapped; see io)
+  --handles N           Handles for --mode handles (default 16)
+
 bench-nas options:
   --threads N           Sequential streams at once (default 4)
   --block SIZE          Read size (default 1M)
@@ -447,6 +463,7 @@ fn main() -> ExitCode {
         Some("probe-flush") => probe::probe_flush(&args[1..]),
         Some("bench-read") => bench::bench_read(&args[1..]),
         Some("bench-nas") => bench::bench_nas(&args[1..]),
+        Some("bench-write") => bench::bench_write(&args[1..]),
         Some("read-tree") => readtree::read_tree(&args[1..]),
         Some("prefetch") => prefetch::prefetch(&args[1..]),
         Some("games") => games::games(&args[1..]),
