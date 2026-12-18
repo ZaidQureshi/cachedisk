@@ -2,7 +2,7 @@
 .SYNOPSIS
     Measures a cachedisk drive's cached reads under each of several sets of
     settings (tcp_send_buffer, tcp_coalesce_us, tcp_send_chunk, workers,
-    iscsi_connections): a test build of cachedisk serves the drive with one
+    iscsi_connections, direct_reads): a test build of cachedisk serves the drive with one
     set at a time while DiskSpd reads a file on the drive that the cache
     holds.
 
@@ -48,6 +48,11 @@
     over the rounds against the installed build's average (with the
     highest p99 of the rounds).
 
+    With -MoreTests, each round also runs 4K random reads at QD1 and QD8,
+    64K random reads at QD8 and 4K random reads from 4 threads at QD32,
+    after the three tests the variants are judged by. They show what a
+    variant does at the depths those three leave out.
+
     With -CacheBench, -Exe's bench-read also reads the cache file itself
     (random 4K reads, 1 and then 8 threads, 5 s each): while the installed
     build serves, while the service is stopped, and after each start. It
@@ -79,6 +84,8 @@ param(
     [string]$OutDir,
     # Also read the cache file itself with -Exe's bench-read.
     [switch]$CacheBench,
+    # Also run the tests the variants are not judged by (see .DESCRIPTION).
+    [switch]$MoreTests,
     # Keep the test build installed at the end, if every step passed.
     [switch]$KeepTestBuild,
     # Keep the test build with the fastest variant's switches, if one beat
@@ -122,6 +129,7 @@ $AllVariants = [ordered]@{
     chunk16m         = [ordered]@{ tcp_send_chunk = '16M' }
     conn2            = [ordered]@{ iscsi_connections = '2' }
     conn4            = [ordered]@{ iscsi_connections = '4' }
+    direct           = [ordered]@{ direct_reads = 'yes' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(
@@ -129,6 +137,15 @@ $Tests = @(
     [pscustomobject]@{ Name = '4K random QD32'; Args = @('-b4K', '-r', '-o32', '-t1', '-w0') }
     [pscustomobject]@{ Name = '1M sequential QD8'; Args = @('-b1M', '-s', '-o8', '-t1', '-w0') }
 )
+# Select-Best judges a variant by the first three; these come after them.
+if ($MoreTests) {
+    $Tests += @(
+        [pscustomobject]@{ Name = '4K random QD1'; Args = @('-b4K', '-r', '-o1', '-t1', '-w0') }
+        [pscustomobject]@{ Name = '4K random QD8'; Args = @('-b4K', '-r', '-o8', '-t1', '-w0') }
+        [pscustomobject]@{ Name = '64K random QD8'; Args = @('-b64K', '-r', '-o8', '-t1', '-w0') }
+        [pscustomobject]@{ Name = '4K random 4 threads QD32'; Args = @('-b4K', '-r', '-o32', '-t4', '-w0') }
+    )
+}
 
 foreach ($v in $Variants) {
     if (-not $AllVariants.Contains($v)) { throw "Unknown variant '$v'; known: $($AllVariants.Keys -join ', ')" }
