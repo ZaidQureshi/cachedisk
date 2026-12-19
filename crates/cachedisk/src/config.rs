@@ -167,6 +167,15 @@ pub struct Config {
     /// no coalescing, 32 workers and direct reads, it doubled 4 KiB reads
     /// at QD8 on G:.
     pub tcp_send_gap_us: u32,
+    /// Before a send of responses, wait until the initiator has sent
+    /// nothing for this many microseconds, while more responses join the
+    /// batch; 0: don't (the default; up to 1000). Aimed at the timer-tick
+    /// stalls the send gap leaves: it keeps a send from landing while the
+    /// initiator is still sending its next commands.
+    pub tcp_send_quiet_us: u32,
+    /// The longest a batch waits for `tcp_send_quiet_us`, in microseconds
+    /// (500 by default; 1 to 10000).
+    pub tcp_send_quiet_most_us: u32,
     /// Replies that wait for the same connection go out together (NBD and
     /// NFS).
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -280,6 +289,8 @@ impl Config {
         let mut tcp_coalesce_us = None;
         let mut tcp_send_chunk = 256usize << 10;
         let mut tcp_send_gap_us = if cfg!(windows) { DEFAULT_SEND_GAP_US } else { 0 };
+        let mut tcp_send_quiet_us = 0u32;
+        let mut tcp_send_quiet_most_us = 500u32;
         let mut reply_batching = true;
         let mut nbd_send_buffer = Some(DEFAULT_NBD_SEND_BUFFER);
         let mut nbd_connections = 1usize;
@@ -402,6 +413,18 @@ impl Config {
                     tcp_send_gap_us = number(k, v).map_err(at)?;
                     if tcp_send_gap_us > 1000 {
                         return Err(at("tcp_send_gap_us must be 0 (off) to 1000 microseconds".into()));
+                    }
+                }
+                "tcp_send_quiet_us" => {
+                    tcp_send_quiet_us = number(k, v).map_err(at)?;
+                    if tcp_send_quiet_us > 1000 {
+                        return Err(at("tcp_send_quiet_us must be 0 (off) to 1000 microseconds".into()));
+                    }
+                }
+                "tcp_send_quiet_most_us" => {
+                    tcp_send_quiet_most_us = number(k, v).map_err(at)?;
+                    if !(1..=10_000).contains(&tcp_send_quiet_most_us) {
+                        return Err(at("tcp_send_quiet_most_us must be 1 to 10000 microseconds".into()));
                     }
                 }
                 "reply_batching" => reply_batching = yes_no(k, v).map_err(at)?,
@@ -565,6 +588,8 @@ impl Config {
             tcp_coalesce_us,
             tcp_send_chunk,
             tcp_send_gap_us,
+            tcp_send_quiet_us,
+            tcp_send_quiet_most_us,
             reply_batching,
             nbd_send_buffer,
             nbd_connections,
@@ -765,6 +790,14 @@ mod tests {
         let c = parse(&format!("{base}tcp_send_gap_us = 30")).unwrap();
         assert_eq!((c.tcp_send_gap_us, c.tcp_coalesce_us), (30, 0));
         assert!(parse(&format!("{base}tcp_send_gap_us = 1001")).unwrap_err().contains("1000"));
+        // The wait for the initiator to stop sending is off unless asked for.
+        assert_eq!((c.tcp_send_quiet_us, c.tcp_send_quiet_most_us), (0, 500));
+        let c = parse(&format!("{base}tcp_send_quiet_us = 20\ntcp_send_quiet_most_us = 200")).unwrap();
+        assert_eq!((c.tcp_send_quiet_us, c.tcp_send_quiet_most_us), (20, 200));
+        assert!(parse(&format!("{base}tcp_send_quiet_us = 1001")).unwrap_err().contains("1000"));
+        assert!(parse(&format!("{base}tcp_send_quiet_most_us = 0")).unwrap_err().contains("1 to 10000"));
+        assert!(parse(&format!("{base}tcp_send_quiet_most_us = 10001")).unwrap_err().contains("1 to 10000"));
+        let c = parse(&format!("{base}tcp_send_gap_us = 30")).unwrap();
         assert_eq!(c.iscsi_connections, 1);
         assert_eq!(parse(&format!("{base}iscsi_connections = 4")).unwrap().iscsi_connections, 4);
         for bad in ["0", "9", "two"] {

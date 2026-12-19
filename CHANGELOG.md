@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- New setting `tcp_send_quiet_us` (iSCSI; off by default, up to 1000): a
+  batch of responses waits until the initiator has sent nothing for that
+  many microseconds, at most `tcp_send_quiet_most_us` (500), aimed at the
+  stalls the send gap leaves on Windows. For speed tests; the statistics
+  lines count its waits.
+
 ## 0.4.0
 
 Faster cached reads on Windows: with the new defaults, 4 KiB reads at

@@ -2,8 +2,8 @@
 .SYNOPSIS
     Measures a cachedisk drive's cached reads under each of several sets of
     settings (tcp_send_buffer, tcp_coalesce_us, tcp_send_chunk,
-    tcp_send_gap_us, workers, iscsi_connections, direct_reads,
-    direct_reads_max): a test build of cachedisk serves the
+    tcp_send_gap_us, tcp_send_quiet_us, workers, iscsi_connections,
+    direct_reads, direct_reads_max): a test build of cachedisk serves the
     drive with one set at a time while DiskSpd reads a file on the drive
     that the cache holds.
 
@@ -155,6 +155,12 @@ $AllVariants = [ordered]@{
     dmax32           = [ordered]@{ direct_reads_max = '32' }
     dmax64           = [ordered]@{ direct_reads_max = '64' }
     conn4_gap100     = [ordered]@{ iscsi_connections = '4'; tcp_send_gap_us = '100' }
+    # Sends that wait until the initiator has sent nothing for 20 or 40 us
+    # (at most 500 us), after the 60 us gap or without it.
+    quiet20          = [ordered]@{ tcp_send_quiet_us = '20' }
+    quiet40          = [ordered]@{ tcp_send_quiet_us = '40' }
+    quiet20_nogap    = [ordered]@{ tcp_send_quiet_us = '20'; tcp_send_gap_us = '0'; tcp_coalesce_us = '0' }
+    quiet40_nogap    = [ordered]@{ tcp_send_quiet_us = '40'; tcp_send_gap_us = '0'; tcp_coalesce_us = '0' }
 }
 # The tests each variant runs: reads only.
 $Tests = @(
