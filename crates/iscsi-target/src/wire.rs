@@ -138,6 +138,11 @@ pub struct WireCounters {
     /// Waits before a send for the send gap since the previous one
     /// (`TargetConfig::send_gap`).
     pub gap: Hist,
+    /// Waits before a send for the initiator to stop sending
+    /// (`TargetConfig::send_quiet`), and those cut short by
+    /// `send_quiet_most`.
+    pub quiet: Hist,
+    pub quiet_cut: AtomicU64,
     /// Read calls on the sockets.
     pub socket_reads: AtomicU64,
     /// SCSI command PDUs received.
@@ -152,6 +157,8 @@ impl WireCounters {
             send: self.send.snapshot(),
             turnaround: self.turnaround.snapshot(),
             gap: self.gap.snapshot(),
+            quiet: self.quiet.snapshot(),
+            quiet_cut: self.quiet_cut.load(Ordering::Relaxed),
             socket_reads: self.socket_reads.load(Ordering::Relaxed),
             scsi_pdus: self.scsi_pdus.load(Ordering::Relaxed),
         }
@@ -166,6 +173,8 @@ pub struct WireStats {
     pub send: HistSnap,
     pub turnaround: HistSnap,
     pub gap: HistSnap,
+    pub quiet: HistSnap,
+    pub quiet_cut: u64,
     pub socket_reads: u64,
     pub scsi_pdus: u64,
 }
@@ -178,6 +187,8 @@ impl WireStats {
             send: self.send.since(&earlier.send),
             turnaround: self.turnaround.since(&earlier.turnaround),
             gap: self.gap.since(&earlier.gap),
+            quiet: self.quiet.since(&earlier.quiet),
+            quiet_cut: self.quiet_cut.wrapping_sub(earlier.quiet_cut),
             socket_reads: self.socket_reads.wrapping_sub(earlier.socket_reads),
             scsi_pdus: self.scsi_pdus.wrapping_sub(earlier.scsi_pdus),
         }
@@ -197,6 +208,12 @@ impl WireStats {
         );
         if self.gap.count() > 0 {
             s += &format!("; waits for the send gap: {}", self.gap.describe());
+        }
+        if self.quiet.count() > 0 {
+            s += &format!("; waits for the initiator to stop sending: {}", self.quiet.describe());
+            if self.quiet_cut > 0 {
+                s += &format!(", {} cut short", self.quiet_cut);
+            }
         }
         s
     }

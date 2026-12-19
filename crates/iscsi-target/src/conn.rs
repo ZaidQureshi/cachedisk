@@ -25,7 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SendError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -152,6 +152,33 @@ impl Flow {
         self.busy = self.busy.saturating_sub(n);
         if self.busy == 0 {
             self.idle_since = Some(now);
+        }
+    }
+}
+
+/// When the last PDU from the initiator arrived on a connection, for the
+/// writer's wait for the initiator to stop sending
+/// (`TargetConfig::send_quiet`): the reader sets it, the writer reads it
+/// without a lock.
+struct Arrivals {
+    epoch: Instant,
+    /// Nanoseconds after `epoch`; 0 before the first PDU.
+    last_ns: AtomicU64,
+}
+
+impl Arrivals {
+    fn new() -> Arrivals {
+        Arrivals { epoch: Instant::now(), last_ns: AtomicU64::new(0) }
+    }
+
+    fn mark(&self, at: Instant) {
+        self.last_ns.store(nanos(at.saturating_duration_since(self.epoch)).max(1), Ordering::Release);
+    }
+
+    fn last(&self) -> Option<Instant> {
+        match self.last_ns.load(Ordering::Acquire) {
+            0 => None,
+            ns => Some(self.epoch + Duration::from_nanos(ns)),
         }
     }
 }
@@ -355,6 +382,7 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         flow: flow.clone(),
     };
     let fast = direct_reads(&target, login.session_type, peer);
+    let arrivals = target.config.send_quiet.map(|_| Arc::new(Arrivals::new()));
     let (tx, rx) = mpsc::channel::<Out>();
     let tx = Tx { tx: Some(tx), fast: fast.clone() };
     let writer = Writer {
@@ -370,6 +398,8 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         books: books.clone(),
         pending: VecDeque::new(),
         done: Vec::new(),
+        arrivals: arrivals.clone(),
+        urgent: false,
     };
     let wh = std::thread::Builder::new().name("iscsi-writer".into()).spawn(move || writer.run(rx))?;
 
@@ -386,6 +416,7 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         local,
         text_accum: Vec::new(),
         arrived: Instant::now(),
+        arrivals,
         flow: flow.clone(),
         mcs,
         fast: fast.clone(),
@@ -889,6 +920,8 @@ struct Ffp {
     text_accum: Vec<u8>,
     /// When the PDU being handled arrived (its header was read).
     arrived: Instant,
+    /// Where the writer sees it, with `send_quiet`.
+    arrivals: Option<Arc<Arrivals>>,
     flow: Arc<Mutex<Flow>>,
     /// Set in a session that may have several connections.
     mcs: Option<Mcs>,
@@ -912,6 +945,9 @@ impl Ffp {
             // Ok only for a close between requests, where nothing is lost.
             let Some(bhs) = pdu::next_bhs(rd)? else { return Ok(()) };
             self.arrived = Instant::now();
+            if let Some(a) = &self.arrivals {
+                a.mark(self.arrived);
+            }
             if self.running.doomed.load(Ordering::Acquire) {
                 self.drop_doomed();
             }
@@ -1667,6 +1703,11 @@ struct Writer {
     pending: VecDeque<Out>,
     /// Scratch space for completions.
     done: Vec<Done>,
+    /// When the initiator last sent a PDU, with `send_quiet`.
+    arrivals: Option<Arc<Arrivals>>,
+    /// The batch holds something other than SCSI responses, which goes
+    /// without waiting for the initiator to stop sending.
+    urgent: bool,
 }
 
 /// What [`Writer::next`] found.
@@ -1692,6 +1733,7 @@ impl Writer {
         let mut ready: Vec<Instant> = Vec::new();
         // When the last send ended, for the send gap.
         let mut sent: Option<Instant> = None;
+        let arrivals = self.arrivals.clone();
         loop {
             let msg = match self.next(rx, true) {
                 Next::Msg(m) => m,
@@ -1706,8 +1748,12 @@ impl Writer {
             if let (false, Some(gap), Some(sent)) = (close, self.target.config.send_gap, sent) {
                 close = self.hold(rx, &mut ready, sent + gap)?;
             }
+            if let (false, Some(quiet), Some(arrivals)) = (close, self.target.config.send_quiet, &arrivals) {
+                close = self.quiet(rx, &mut ready, arrivals, quiet)?;
+            }
             let pool = &self.pool;
             self.w.send(|b| pool.put(b))?;
+            self.urgent = false;
             let now = Instant::now();
             sent = Some(now);
             let wire = &self.target.counters.wire;
@@ -1845,6 +1891,56 @@ impl Writer {
         Ok(close)
     }
 
+    /// Keeps the batch, spinning, until no PDU has arrived from the
+    /// initiator for `quiet` (`send_quiet_most` at the longest), while the
+    /// messages that are ready join it, so that the send does not land
+    /// while the initiator is still sending its next commands. A batch with
+    /// anything but SCSI responses, or of 256 KiB, goes at once. Returns
+    /// true when the connection should close.
+    fn quiet(
+        &mut self,
+        rx: &Receiver<Out>,
+        ready: &mut Vec<Instant>,
+        arrivals: &Arrivals,
+        quiet: Duration,
+    ) -> io::Result<bool> {
+        let calm = |now: Instant| arrivals.last().map_or(true, |t| now.saturating_duration_since(t) >= quiet);
+        let began = Instant::now();
+        if self.urgent || self.w.len() >= COALESCE_MAX_BYTES || calm(began) {
+            return Ok(false);
+        }
+        let until = began + self.target.config.send_quiet_most;
+        let (mut close, mut cut) = (false, false);
+        loop {
+            let now = Instant::now();
+            if self.urgent || self.w.len() >= COALESCE_MAX_BYTES || calm(now) {
+                break;
+            }
+            if now >= until {
+                cut = true;
+                break;
+            }
+            match self.next(rx, false) {
+                Next::Msg(m) => {
+                    if self.take(m, ready)? {
+                        close = true;
+                        break;
+                    }
+                }
+                // What is in the batch still goes; the next call finds the
+                // channel closed.
+                Next::Closed => break,
+                Next::Empty => std::hint::spin_loop(),
+            }
+        }
+        let wire = &self.target.counters.wire;
+        wire.quiet.record(began.elapsed());
+        if cut {
+            wire.quiet_cut.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(close)
+    }
+
     /// Takes a message from the reader or a worker into the batch, timing
     /// how long a SCSI response waited for the writer. Returns true when
     /// the connection should close.
@@ -1852,6 +1948,8 @@ impl Writer {
         if let Out::Scsi { times, .. } = &msg {
             self.target.counters.wire.writer_wait.record(times.queued.elapsed());
             ready.push(times.ready);
+        } else {
+            self.urgent = true;
         }
         self.send(msg)
     }
