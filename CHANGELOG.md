@@ -81,7 +81,7 @@
   settings, `backend-check`, and how to write a backend),
   [docs/disk.md](docs/disk.md) (a drive on a disk of the same computer)
   and [docs/nbd.md](docs/nbd.md) (a drive on an NBD export, with servers
-  to use and the settle time).
+  to use and the settle time), also on the website.
 - Messages and the status file of a drive on a disk say "disk partition"
   and "disk" where a NAS drive's say "NAS volume" and "NAS". On Linux,
   the service of a drive on a disk does not wait for the network.
