@@ -12,17 +12,21 @@
 # ROUNDS times, for each variant of VARIANTS ("name:setting, setting;
 # name:setting", as in speed-linux.sh), in an order that turns from round
 # to round, serve starts again (a warm start) with the variant's settings
-# and fio reads the raw device (/dev/rdiskN), RAMP seconds of warm-up and
-# RUNTIME seconds measured:
+# and fio reads all of SPAN once from the raw device (/dev/rdiskN), each
+# thread its own part, after `purge` has emptied the file cache:
 #
-#   4K random reads by 1, 8 and 32 threads, one read in flight each
-#   1M random reads by 4 threads
+#   1M sequential reads by 1 thread
+#   1M random reads by 8 threads, then by 32
 #
-# Results: summary.md (each test's average for each variant, also as a
-# share of the first variant's, and the most requests serve had in flight
-# in 10 s), results.csv (every run), the fio output and serve's logs.
-# Needs root, fio and jq. The last line printed is
-# "speed-macos: done, exit code N".
+# macOS's NFS client reads the disk image in blocks of up to 1 MiB and
+# keeps them in the file cache, so reads that fit in it are not counted
+# again: every test reads each block once. Results: summary.md (each
+# test's average for each variant, also as a share of the first variant's,
+# and the most requests serve had in flight in a second), results.csv
+# (every run), the fio output and serve's logs. Needs root, fio and jq.
+# fio keeps its jobs in System V shared memory, more than macOS allows by
+# default for 32 of them: the script raises the limits while it runs. The
+# last line printed is "speed-macos: done, exit code N".
 set -uo pipefail
 
 abspath() { (cd "$(dirname "$1")" && echo "$(pwd)/$(basename "$1")"); }
@@ -30,12 +34,10 @@ BIN=$(abspath "${1:-target/release/cachedisk}")
 OUT=${2:-speed-macos-results}
 mkdir -p "$OUT/fio"
 OUT=$(cd "$OUT" && pwd)
-SPAN=${SPAN:-1G}
-CACHE_SIZE=${CACHE_SIZE:-1536M}
+SPAN=${SPAN:-2G}
+CACHE_SIZE=${CACHE_SIZE:-2560M}
 LOG_SIZE=${LOG_SIZE:-256M}
 ROUNDS=${ROUNDS:-3}
-RUNTIME=${RUNTIME:-10}
-RAMP=${RAMP:-2}
 VARIANTS=${VARIANTS:-}
 LABEL=speed-trial
 NAME=speed
@@ -50,12 +52,11 @@ NAS_IQN=iqn.2026-12.local.cachedisk:speed-nas
 NAS_SERIAL=NASDISKSPEED002
 EXPORT_MNT=/private/var/run/cachedisk/$NAME
 
-# name|fio options
+# name|threads|fio options
 TESTS=(
-  "4K random, 1 thread|--rw=randread --bs=4k --numjobs=1"
-  "4K random, 8 threads|--rw=randread --bs=4k --numjobs=8"
-  "4K random, 32 threads|--rw=randread --bs=4k --numjobs=32"
-  "1M random, 4 threads|--rw=randread --bs=1m --numjobs=4"
+  "1M sequential, 1 thread|1|--rw=read --bs=1m"
+  "1M random, 8 threads|8|--rw=randread --bs=1m"
+  "1M random, 32 threads|32|--rw=randread --bs=1m"
 )
 
 NAS_PID=
@@ -179,7 +180,28 @@ wait_log_empty() {
   return 1
 }
 
-# The most requests serve had in flight in any 10 s of its log.
+# fio needs System V shared memory for its jobs, 8 to a segment; macOS's
+# default (4 MiB in all) holds about one segment. Raised while the test
+# runs, put back at the end.
+SHM_BEFORE=
+raise_shm() {
+  local max all
+  max=$(sysctl -n kern.sysv.shmmax) all=$(sysctl -n kern.sysv.shmall)
+  [ "$max" -ge 67108864 ] && [ "$all" -ge 65536 ] && return 0
+  SHM_BEFORE="$max $all"
+  if ! sysctl -w kern.sysv.shmall=65536 >> "$LOG" 2>&1 || ! sysctl -w kern.sysv.shmmax=67108864 >> "$LOG" 2>&1; then
+    log "note: the shared memory limits could not be raised; fio may not start 32 threads"
+  fi
+}
+restore_shm() {
+  [ -n "$SHM_BEFORE" ] || return 0
+  # shellcheck disable=SC2086
+  set -- $SHM_BEFORE
+  sysctl -w kern.sysv.shmmax="$1" > /dev/null 2>&1
+  sysctl -w kern.sysv.shmall="$2" > /dev/null 2>&1
+}
+
+# The most requests serve had in flight in any second of its log.
 most_in_flight() {
   grep -o 'target: [0-9]* commands, avg [0-9.]* ms ([0-9.]* ms waiting for a worker), [0-9.]* in flight' "$1" |
     awk '{ v = $(NF - 2); if (v > m) m = v } END { printf "%.1f\n", m + 0 }'
@@ -196,6 +218,7 @@ cleanup() {
   fi
   [ -n "$NAS_PID" ] && kill "$NAS_PID" 2> /dev/null
   rm -f "$OUT/cache.bin"
+  restore_shm
 }
 trap cleanup EXIT
 
@@ -212,7 +235,8 @@ SPAN_BYTES=$(bytes "$SPAN")
 SPAN_MIB=$((SPAN_BYTES / 1048576))
 NAS_SIZE=$((SPAN_MIB + 64))M
 log "cachedisk read speed test on macOS $(sw_vers -productVersion), $(sysctl -n hw.model), $(sysctl -n hw.ncpu) CPUs:" \
-  "$BIN, $SPAN, $ROUNDS rounds, $RUNTIME s per test; variants: ${VNAMES[*]}"
+  "$BIN, $SPAN, $ROUNDS rounds; variants: ${VNAMES[*]}"
+raise_shm
 
 # The NAS stand-in, the configuration, the cache and the volume.
 nas_start || {
@@ -232,7 +256,7 @@ log_size = $LOG_SIZE
 name = $NAME
 frontend = nfs
 status_path = $STATUS
-stats_interval = 10
+stats_interval = 1
 EOF
 write_conf -1
 rm -f "$OUT/cache.bin"
@@ -262,8 +286,8 @@ serve_stop || done_with 1
   echo "# cachedisk read speed on macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m)"
   echo
   echo "$("$BIN" --version 2>&1); $(sysctl -n hw.model), $(sysctl -n hw.ncpu) CPUs. NAS: ram-target."
-  echo "$SPAN of data, all in the SSD cache; $ROUNDS rounds, each test $RUNTIME s after $RAMP s of warm-up"
-  echo "(fio, psync, F_NOCACHE, on the raw device of the drive)."
+  echo "$SPAN of data, all in the SSD cache; $ROUNDS rounds; each test reads all of it once from the raw"
+  echo "device after purge (fio, psync, F_NOCACHE, each thread its own part)."
   echo
   for i in "${!VNAMES[@]}"; do
     echo "- ${VNAMES[$i]}: $([ -n "${VCONFS[$i]}" ] && echo "${VCONFS[$i]}" | paste -sd';' - || echo "default settings")"
@@ -287,12 +311,16 @@ for round in $(seq "$ROUNDS"); do
     RDEV=/dev/r${DEV#/dev/}
     for t in "${!TESTS[@]}"; do
       tname=${TESTS[$t]%%|*}
-      topts=${TESTS[$t]#*|}
+      rest=${TESTS[$t]#*|}
+      jobs=${rest%%|*}
+      topts=${rest#*|}
+      part=$((SPAN_BYTES / jobs / 1048576 * 1048576))
       json="$OUT/fio/r$round-${VNAMES[$v]}-t$t.json"
+      purge
       # shellcheck disable=SC2086
-      if ! tmo $((RUNTIME + RAMP + 120)) "$FIO" --name=t --filename="$RDEV" --ioengine=psync --direct=1 --thread \
-        --group_reporting --time_based --runtime="$RUNTIME" --ramp_time="$RAMP" --size="$SPAN_BYTES" \
-        --norandommap --randrepeat=0 $topts --output-format=json --output="$json" >> "$LOG" 2>&1; then
+      if ! tmo 900 "$FIO" --name=t --filename="$RDEV" --ioengine=psync --direct=1 --thread --group_reporting \
+        --numjobs="$jobs" --size="$part" --offset_increment="$part" --randrepeat=0 $topts \
+        --output-format=json --output="$json" >> "$LOG" 2>&1; then
         log "fio failed: ${VNAMES[$v]}, $tname"
         failed=1
         continue
@@ -300,7 +328,7 @@ for round in $(seq "$ROUNDS"); do
       line=$(jq -r '.jobs[0].read | [.iops, .bw_bytes / 1048576, (.clat_ns.percentile["99.000000"] // 0) / 1e6]
         | map(. * 1000 | round / 1000) | @csv' "$json")
       echo "$round,${VNAMES[$v]},$tname,$line" >> "$CSV"
-      log "round $round, ${VNAMES[$v]}: $tname: $(echo "$line" | awk -F, '{ printf "%.0f IOPS, %.0f MiB/s, p99 %.2f ms", $1, $2, $3 }')"
+      log "round $round, ${VNAMES[$v]}: $tname: $(echo "$line" | awk -F, '{ printf "%.0f MiB/s, p99 %.2f ms", $2, $3 }')"
     done
     serve_stop || failed=1
     echo "${VNAMES[$v]} $(most_in_flight "$SERVE_LOG")" >> "$OUT/inflight.txt"
@@ -318,8 +346,7 @@ done
   echo
   for t in "${!TESTS[@]}"; do
     tname=${TESTS[$t]%%|*}
-    unit=IOPS
-    case $tname in 1M*) unit=MiB/s ;; esac
+    unit=MiB/s
     printf '| %s |' "$tname"
     first=
     for n in "${VNAMES[@]}"; do
@@ -335,7 +362,7 @@ done
     done
     echo
   done
-  printf '| Most requests in flight in 10 s |'
+  printf '| Most requests in flight in a second |'
   for n in "${VNAMES[@]}"; do
     printf ' %s |' "$(awk -v v="$n" '$1 == v && $2 > m { m = $2 } END { printf "%.1f", m + 0 }' "$OUT/inflight.txt")"
   done

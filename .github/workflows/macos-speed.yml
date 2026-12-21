@@ -20,10 +20,6 @@ on:
         description: 'Rounds'
         required: false
         default: '3'
-      runtime:
-        description: 'Seconds measured per test'
-        required: false
-        default: '10'
 
 permissions:
   contents: read
@@ -52,16 +48,15 @@ jobs:
       - name: Speed test
         timeout-minutes: 35
         env:
-          ROUNDS: ${{ inputs.rounds || '2' }}
-          RUNTIME: ${{ inputs.runtime || '8' }}
+          ROUNDS: ${{ inputs.rounds || '3' }}
           VARIANTS: ${{ inputs.variants || 'w8:workers = 8; w32:workers = 32' }}
         run: |
-          sudo env "PATH=$PATH" ROUNDS="$ROUNDS" RUNTIME="$RUNTIME" VARIANTS="$VARIANTS" FIO="$(command -v fio)" \
+          sudo env "PATH=$PATH" ROUNDS="$ROUNDS" VARIANTS="$VARIANTS" FIO="$(command -v fio)" \
             scripts/speed-macos.sh target/release/cachedisk "$RUNNER_TEMP/speed" | tee "$RUNNER_TEMP/speed.log"
           tail -n 1 "$RUNNER_TEMP/speed.log" | grep -q 'exit code 0$'
           # Every test ran on every variant, in every round.
           variants=$(echo "$VARIANTS" | tr ';' '\n' | grep -c '[^ ]')
-          test "$(tail -n +2 "$RUNNER_TEMP/speed/results.csv" | wc -l | tr -d ' ')" = "$((ROUNDS * 4 * variants))"
+          test "$(tail -n +2 "$RUNNER_TEMP/speed/results.csv" | wc -l | tr -d ' ')" = "$((ROUNDS * 3 * variants))"
           test ! -e "$RUNNER_TEMP/speed/cache.bin"
       - name: Summary and logs
         if: always()
@@ -72,6 +67,6 @@ jobs:
           for f in serve-*.log; do
             echo "== $f"
             grep -vE 'INFO  last [0-9]+ s:' "$f" | tail -n 15
-            grep -E 'INFO  last [0-9]+ s:' "$f" | grep -o 'target: .*' | head -n 20
+            grep -E 'INFO  last [0-9]+ s:' "$f" | grep -o 'target: [^;]*' | sort -t, -k3 -rn | head -n 5
           done
           exit 0
