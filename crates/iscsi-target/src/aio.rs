@@ -749,14 +749,22 @@ mod uring {
             }
         }
 
-        /// Puts an entry in the submission queue and hands the queue to the
-        /// kernel. An error means the entry did not go in; once it is in, a
-        /// failed hand-over is made good by the next `enter` (a wait's
-        /// included), so its completion still comes.
-        fn push(&self, fill: impl FnOnce(&mut Sqe)) -> io::Result<()> {
+        /// Puts an entry in the submission queue and, with `now`, hands the
+        /// queue to the kernel (otherwise [`Aio::submit`] does, or any
+        /// `enter` before it). A full queue is handed over first. An error
+        /// means the entry did not go in; once it is in, a failed hand-over
+        /// is made good by the next `enter` (a wait's included), so its
+        /// completion still comes.
+        fn push(&self, now: bool, fill: impl FnOnce(&mut Sqe)) -> io::Result<()> {
             {
                 let _held = lock(&self.sq_lock);
                 let sq = &self.sq;
+                if self.unsubmitted() >= sq.entries {
+                    // Entries waiting for a submit: the kernel takes them now.
+                    if let Err(e) = self.enter(false, None) {
+                        crate::debug!("handing reads to the kernel failed: {}", e);
+                    }
+                }
                 // SAFETY: the ring stays mapped while self lives; the kernel
                 // moves head, and only this code, under the lock, tail. The
                 // entry at tail is ours until tail moves past it.
@@ -773,10 +781,20 @@ mod uring {
                     (*sq.tail).store(tail.wrapping_add(1), Ordering::Release);
                 }
             }
+            if now {
+                self.submit();
+            }
+            Ok(())
+        }
+
+        /// Hands the kernel the entries it has not taken yet, if any.
+        pub fn submit(&self) {
+            if self.unsubmitted() == 0 {
+                return;
+            }
             if let Err(e) = self.enter(false, None) {
                 crate::debug!("handing reads to the kernel failed, trying again later: {}", e);
             }
-            Ok(())
         }
 
         /// See the Windows version.
@@ -786,6 +804,20 @@ mod uring {
         /// `buf` must stay valid for `len` bytes, and untouched, until the
         /// completion has been handed out by [`Aio::poll`] or [`Aio::wait`].
         pub unsafe fn read(&self, token: usize, off: u64, buf: *mut u8, len: usize) -> io::Result<()> {
+            self.start_read(true, token, off, buf, len)
+        }
+
+        /// As [`Aio::read`], but the kernel gets the read with the next
+        /// [`Aio::submit`] (or anything else that enters the ring).
+        ///
+        /// # Safety
+        ///
+        /// As for [`Aio::read`].
+        pub unsafe fn read_later(&self, token: usize, off: u64, buf: *mut u8, len: usize) -> io::Result<()> {
+            self.start_read(false, token, off, buf, len)
+        }
+
+        unsafe fn start_read(&self, now: bool, token: usize, off: u64, buf: *mut u8, len: usize) -> io::Result<()> {
             if self.outstanding.load(Ordering::Acquire) >= self.capacity {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "too many reads in flight"));
             }
@@ -794,7 +826,7 @@ mod uring {
             let fd = self.file.as_raw_fd();
             // The Op, with its iovec, lives until its completion is taken.
             let iov = std::ptr::addr_of!((*op).iov) as u64;
-            let pushed = self.push(|e| {
+            let pushed = self.push(now, |e| {
                 e.opcode = OP_READV;
                 e.fd = fd;
                 e.off = off;
@@ -823,7 +855,7 @@ mod uring {
             if self.nop.swap(true, Ordering::AcqRel) {
                 return;
             }
-            let pushed = self.push(|e| {
+            let pushed = self.push(true, |e| {
                 e.opcode = OP_NOP;
                 e.user_data = WAKE;
             });
@@ -996,6 +1028,30 @@ mod unix {
         /// completion has been handed out by [`Aio::poll`] or [`Aio::wait`].
         pub unsafe fn read(&self, token: usize, off: u64, buf: *mut u8, len: usize) -> io::Result<()> {
             each!(self, a => a.read(token, off, buf, len))
+        }
+
+        /// As [`Aio::read`], but an io_uring gets the read with the next
+        /// [`Aio::submit`] (or sooner), so that one system call starts a
+        /// burst of reads; the helper threads start it at once.
+        ///
+        /// # Safety
+        ///
+        /// As for [`Aio::read`].
+        pub unsafe fn read_later(&self, token: usize, off: u64, buf: *mut u8, len: usize) -> io::Result<()> {
+            match &self.0 {
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                Inner::Ring(a) => a.read_later(token, off, buf, len),
+                Inner::Threads(a) => a.read(token, off, buf, len),
+            }
+        }
+
+        /// Starts the reads that [`Aio::read_later`] left for it.
+        pub fn submit(&self) {
+            match &self.0 {
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                Inner::Ring(a) => a.submit(),
+                Inner::Threads(_) => {}
+            }
         }
 
         /// Reports a failed read with `token`, for a piece that never
@@ -1245,6 +1301,53 @@ mod tests {
         assert_eq!(aio.outstanding(), 0, "{kind}");
         drop(aio);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn reads_started_later_start_with_a_submit() {
+        let data: Vec<u8> = (0..64 * 4096).map(|i| (i / 4096 * 7 + i % 251) as u8).collect();
+        for (kind, make) in makers() {
+            let (path, f) = file_with(&data);
+            let aio = make(f).unwrap();
+            let mut bufs: Vec<AlignedBuf> = (0..64).map(|_| AlignedBuf::zeroed(4096)).collect();
+            for (i, b) in bufs.iter_mut().enumerate() {
+                // SAFETY: each buffer outlives its read, collected below.
+                unsafe { aio.read_later(i, (i * 4096) as u64, b.as_mut_ptr(), 4096) }.unwrap();
+            }
+            let mut out = Vec::new();
+            if aio.kernel_async() {
+                // The kernel has not been handed them: nothing can end.
+                std::thread::sleep(Duration::from_millis(50));
+                aio.poll(&mut out);
+                assert!(out.is_empty(), "{kind}: {} reads ended before the submit", out.len());
+                assert_eq!(aio.outstanding(), 64);
+            }
+            aio.submit();
+            let mut done = collect(&aio, 64);
+            done.sort_by_key(|d| d.token);
+            for (i, d) in done.iter().enumerate() {
+                assert!(d.token == i && d.result.is_ok(), "{kind}: {:?}", d.result);
+                assert!(bufs[i][..] == data[i * 4096..(i + 1) * 4096], "{kind}: read {i}");
+            }
+            // More than the submission queue holds: a full queue is handed
+            // over as the next read goes in.
+            let mut many: Vec<AlignedBuf> = (0..300).map(|_| AlignedBuf::zeroed(4096)).collect();
+            for (i, b) in many.iter_mut().enumerate() {
+                let at = (i % 64 * 4096) as u64;
+                // SAFETY: as above.
+                unsafe { aio.read_later(i, at, b.as_mut_ptr(), 4096) }.unwrap();
+            }
+            aio.submit();
+            let done = collect(&aio, 300);
+            assert!(done.iter().all(|d| d.result.is_ok()), "{kind}");
+            for (i, b) in many.iter().enumerate() {
+                assert!(b[..] == data[i % 64 * 4096..(i % 64 + 1) * 4096], "{kind}: read {i} of 300");
+            }
+            assert_eq!(aio.outstanding(), 0, "{kind}");
+            drop(aio);
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]

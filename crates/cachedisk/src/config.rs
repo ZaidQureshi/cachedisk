@@ -188,17 +188,21 @@ pub struct Config {
     /// and on Windows how many the service opens for the drive. 1, the
     /// default, keeps the one connection Windows makes.
     pub iscsi_connections: u32,
-    /// iSCSI: reads that are wholly in the read cache are read from the
-    /// cache file by the connection's own threads, with asynchronous I/O,
-    /// instead of by a worker. On by default on Windows and Linux (macOS's
-    /// NFS server has none): with the send gap, 12% more 4 KiB reads at
-    /// QD1 on G:, 32% more at QD8 and 26% more at QD32.
+    /// iSCSI and NBD: reads that are wholly in the read cache are read from
+    /// the cache file by the connection's own threads, with asynchronous
+    /// I/O, instead of by a worker. On by default on Windows and Linux
+    /// (macOS's NFS server has none): with the send gap, 12% more 4 KiB
+    /// reads at QD1 on G:, 32% more at QD8 and 26% more at QD32.
     pub direct_reads: bool,
     /// The most direct reads in flight on one connection; more reads go
-    /// to the read workers, which read in parallel (0: no limit). One
-    /// thread starts every direct read of a connection, which capped 4
-    /// threads x QD32 at about 164k reads/s on G:; 16, the default, gave
-    /// 211k and never acts at QD16 or less.
+    /// to the read workers, which read in parallel (0: no limit). On
+    /// Windows one thread starts every direct read of a connection, one at
+    /// a time, which capped 4 threads x QD32 at about 164k reads/s on G:;
+    /// 16, the default there, gave 211k and never acts at QD16 or less. On
+    /// Linux the connection's thread starts a burst of them with one system
+    /// call and its completion thread answers them together, so no limit
+    /// (the default there) did best: at QD128 about 1.6 times the reads of
+    /// the workers, against 1.1 times with 16.
     pub direct_reads_max: usize,
     /// Linux and macOS: the accounts that may mount and unmount the drive,
     /// and prefetch into it, without a password (`cachedisk service
@@ -291,7 +295,7 @@ impl Config {
         // Direct reads need asynchronous reads of the cache file: Windows'
         // overlapped I/O, Linux's io_uring. macOS's NFS server has none.
         let mut direct_reads = cfg!(any(windows, target_os = "linux"));
-        let mut direct_reads_max = 16usize;
+        let mut direct_reads_max = if cfg!(target_os = "linux") { 0 } else { 16usize };
         let mut mount_users = Vec::new();
 
         for (n, raw) in text.lines().enumerate() {
@@ -776,7 +780,7 @@ mod tests {
         assert!(parse(&format!("{base}direct_reads = yes")).unwrap().direct_reads);
         assert!(!parse(&format!("{base}direct_reads = no")).unwrap().direct_reads);
         assert!(parse(&format!("{base}direct_reads = maybe")).unwrap_err().contains("yes or no"));
-        assert_eq!(c.direct_reads_max, 16);
+        assert_eq!(c.direct_reads_max, if cfg!(target_os = "linux") { 0 } else { 16 }, "no limit on Linux");
         assert_eq!(parse(&format!("{base}direct_reads_max = 32")).unwrap().direct_reads_max, 32);
         assert_eq!(parse(&format!("{base}direct_reads_max = 0")).unwrap().direct_reads_max, 0);
         assert_eq!(parse(&format!("{base}direct_reads_max = 16")).unwrap().direct_reads_max, 16);

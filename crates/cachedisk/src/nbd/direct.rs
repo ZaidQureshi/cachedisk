@@ -7,6 +7,12 @@
 //! `direct_reads_max` in flight on the connection, and one whose cache read
 //! fails: the engine then drops those blocks from the cache, and the worker
 //! reads them from the NAS.
+//!
+//! The connection's thread hands the kernel the reads of all the requests
+//! it has taken in one go ([`Direct::submit`], once no more are waiting in
+//! its buffer), and the completion thread sends the replies of all the
+//! reads it finds ended in one go: one system call each way for a burst of
+//! reads, rather than one per read.
 
 use super::server::{reply_head, Request, Shared, CMD_READ};
 use crate::outbox::{self, Reply};
@@ -25,6 +31,8 @@ const IDLE_WAIT: Duration = Duration::from_millis(500);
 /// One connection's direct reads.
 pub(super) struct Direct {
     aio: Aio,
+    /// The connection, which the replies go back on.
+    conn: usize,
     /// The most direct reads in flight at once; 0: no limit.
     max: usize,
     /// Direct reads started and not yet ended.
@@ -36,7 +44,6 @@ pub(super) struct Direct {
 
 /// A request being read directly, and how far its pieces have come.
 struct Job {
-    conn: usize,
     cookie: [u8; 8],
     from: u64,
     len: u32,
@@ -50,11 +57,11 @@ struct Job {
 }
 
 impl Direct {
-    /// Direct reads for one connection, with at most `max` in flight (0: no
-    /// limit). Fails, saying why, unless the cache is a file that the
+    /// Direct reads for connection `conn`, with at most `max` in flight (0:
+    /// no limit). Fails, saying why, unless the cache is a file that the
     /// kernel can read for us (io_uring): without one, helper threads would
     /// only stand in for the workers.
-    pub(super) fn open(engine: &Engine, max: usize) -> Result<Direct, String> {
+    pub(super) fn open(engine: &Engine, conn: usize, max: usize) -> Result<Direct, String> {
         let file = match engine.cache_reader() {
             Some(Ok(f)) => f,
             Some(Err(e)) => return Err(format!("the cache file cannot be opened for them: {e}")),
@@ -66,7 +73,7 @@ impl Direct {
                         forbids it)"
                 .into());
         }
-        Ok(Direct { aio, max, jobs: AtomicUsize::new(0), stop: AtomicBool::new(false) })
+        Ok(Direct { aio, conn, max, jobs: AtomicUsize::new(0), stop: AtomicBool::new(false) })
     }
 
     /// The most direct reads in flight at once on the connection (0: no
@@ -77,7 +84,8 @@ impl Direct {
 
     /// Starts reading `r` directly when the read cache holds all of it and
     /// fewer than `max` direct reads are in flight; otherwise gives it back,
-    /// for the workers.
+    /// for the workers. The kernel gets the read with the next
+    /// [`Direct::submit`] (or sooner).
     pub(super) fn start(&self, sh: &Shared, r: Request) -> Option<Request> {
         thread_local! {
             static PIECES: RefCell<Vec<HitPiece>> = const { RefCell::new(Vec::new()) };
@@ -99,8 +107,8 @@ impl Direct {
             let base = buf.as_mut_ptr();
             let n = pieces.len();
             debug_assert!(n > 0 && pieces.iter().all(|p| p.at + p.len <= r.len as usize));
+            debug_assert_eq!(r.conn, self.conn);
             let job = Box::new(Job {
-                conn: r.conn,
                 cookie: r.cookie,
                 from: r.from,
                 len: r.len,
@@ -117,7 +125,7 @@ impl Direct {
                 // SAFETY: the buffer is the job's, which is freed only once
                 // every piece has completed (`complete`), and the piece lies
                 // inside it. The job is not touched here any more.
-                let started = unsafe { self.aio.read(token, p.dev_off, base.add(p.at), p.len) };
+                let started = unsafe { self.aio.read_later(token, p.dev_off, base.add(p.at), p.len) };
                 if let Err(e) = started {
                     // This piece and the ones after it never start: their
                     // completions are failures.
@@ -132,14 +140,26 @@ impl Direct {
         })
     }
 
+    /// Hands the kernel the reads started since the last call.
+    pub(super) fn submit(&self) {
+        self.aio.submit();
+    }
+
     /// The completion thread: ends each direct read once its last piece has
-    /// completed. Returns after [`Direct::stop`], once every read has ended.
+    /// completed, and sends the replies of those that ended together.
+    /// Returns after [`Direct::stop`], once every read has ended.
     pub(super) fn run(&self, sh: &Shared) {
-        let mut done = Vec::new();
+        let (mut done, mut replies) = (Vec::new(), Vec::new());
         loop {
             self.aio.wait(&mut done, Some(IDLE_WAIT));
             for d in done.drain(..) {
-                self.complete(sh, d);
+                self.complete(sh, d, &mut replies);
+            }
+            if !replies.is_empty() {
+                if let Err(e) = sh.conns[self.conn].out.send_all(std::mem::take(&mut replies)) {
+                    sh.end(&format!("sending a reply failed: {e}"));
+                    sh.shutdown();
+                }
             }
             // No read starts after the stop: the reader has gone.
             if self.stop.load(Ordering::Acquire) && self.aio.outstanding() == 0 {
@@ -157,11 +177,11 @@ impl Direct {
     }
 
     /// Takes a completion. When it is the last of its read, ends the read:
-    /// sends its reply; or, if a piece failed, hands the request to the
-    /// read workers, after the engine has dropped the blocks from the
-    /// cache. Once the connections are ending, nothing is answered: the
-    /// kernel asks again on its next connection.
-    fn complete(&self, sh: &Shared, d: Done) {
+    /// adds its reply to `replies`; or, if a piece failed, hands the
+    /// request to the read workers, after the engine has dropped the blocks
+    /// from the cache. Once the connections are ending, nothing is
+    /// answered: the kernel asks again on its next connection.
+    fn complete(&self, sh: &Shared, d: Done, replies: &mut Vec<Reply>) {
         let p = d.token as *mut Job;
         // SAFETY: tokens are jobs leaked by `start`, freed below after their
         // last completion; only this thread touches them meanwhile.
@@ -178,7 +198,7 @@ impl Direct {
         let mut job = unsafe { Box::from_raw(p) };
         let plan = job.plan.take().expect("a job's plan is taken once");
         let error = job.error.take();
-        let Job { conn, cookie, from, len, received, started, buf, .. } = *job;
+        let Job { cookie, from, len, received, started, buf, .. } = *job;
         self.jobs.fetch_sub(1, Ordering::AcqRel);
         if sh.ending() {
             sh.engine.finish_hits(plan, error.map_or(HitEnd::Dropped, HitEnd::Failed));
@@ -191,15 +211,12 @@ impl Direct {
                 sh.engine.finish_hits(plan, HitEnd::Read);
                 sh.n.direct_reads.fetch_add(1, Ordering::Relaxed);
                 sh.n.direct_ns.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                let reply = Reply::short(reply_head(&cookie, 0)).with_data(buf, 0);
-                if let Err(e) = sh.conns[conn].out.send(reply) {
-                    sh.end(&format!("sending a reply failed: {e}"));
-                    sh.shutdown();
-                }
+                replies.push(Reply::short(reply_head(&cookie, 0)).with_data(buf, 0));
             }
             Some(e) => {
                 sh.engine.finish_hits(plan, HitEnd::Failed(e));
                 outbox::Done::recycle(&*sh.replied, buf);
+                let conn = self.conn;
                 sh.reads.push(Request { conn, cmd: CMD_READ, flags: 0, cookie, from, len, data: None, received });
             }
         }

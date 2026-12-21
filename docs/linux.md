@@ -318,6 +318,18 @@ defaults suit most machines:
   are sent by the threads that read them, in turn.
 - `nbd_send_buffer = 4M`: serve's side of each socket takes a 1 MiB reply
   whole.
+- `direct_reads = yes` (Linux 5.11 or later): a read whose data is all in
+  the SSD cache, in whole 4 KiB blocks and none of it waiting in the write
+  log, is read from the cache file by the kernel, through an io_uring,
+  and answered by a thread of the connection's own, with no worker in
+  between. The connection's thread hands the kernel the reads of every
+  request it has taken in, in one system call, and the replies of the
+  reads that end together go out in one call too. `direct_reads_max`
+  limits how many are in flight on a connection (0, no limit, by default
+  on Linux); past it reads go to the workers, as do all of them where
+  io_uring is missing or forbidden (some containers forbid it; serve says
+  so when it starts). The statistics lines count these reads as `direct
+  reads`.
 
 `nbd_connections = 4` (the default is 1) gives the kernel four sockets
 instead of one, each with its own receiving thread. Programs that read
@@ -331,9 +343,10 @@ the longest wait for the NAS.
 
 On a test machine (20 Arm cores, an NVMe SSD, Linux 6.17), reads of
 cached data through `/dev/nbd0`, next to the same reads from a file on the
-SSD (fio with direct I/O except in the last row; averages of 3 rounds):
+SSD (fio with direct I/O except in the last row; averages of 3 rounds),
+before direct reads:
 
-| Test | Before these settings | Defaults | nbd_connections = 4 | File on the SSD |
+| Test | Before these settings | Defaults of 0.4.0 | nbd_connections = 4 | File on the SSD |
 |---|---|---|---|---|
 | 4 KiB random, queue depth 4 | 9,298 IOPS | 53,699 IOPS | 54,906 IOPS | 82,525 IOPS |
 | 4 KiB random, queue depth 32 | 119,339 IOPS | 254,106 IOPS | 257,913 IOPS | 313,922 IOPS |
@@ -341,6 +354,17 @@ SSD (fio with direct I/O except in the last row; averages of 3 rounds):
 | 1 MiB sequential, queue depth 8 | 2,484 MiB/s | 4,831 MiB/s | 5,043 MiB/s | 7,038 MiB/s |
 | 1 MiB sequential, 4 jobs at queue depth 8 | 1,922 MiB/s | 5,019 MiB/s | 6,115 MiB/s | 6,499 MiB/s |
 | 1 MiB sequential through the page cache | 1,005 MiB/s | 2,316 MiB/s | 2,307 MiB/s | 2,908 MiB/s |
+
+Direct reads against the workers, on a 4-core virtual machine with the
+cache on a block device in memory (read with direct I/O), from a client
+that keeps a number of 4 KiB reads in flight on one connection (2 rounds
+of 3 seconds): about the same at queue depth 1, 3% more reads at queue
+depth 4 with 16% less CPU, 1.47 times the reads at 32 and 1.66 times at
+128; 1 MiB reads at queue depth 8, 16% more. With the old limit of 16 in
+flight per connection, queue depth 128 got only 1.1 times. This test runs
+inside serve's own tests, by hand: `BENCH_CACHE=/dev/loop0 cargo test -p
+cachedisk --release bench_cached_reads -- --ignored --nocapture` (its
+settings are in its comment).
 
 `scripts/speed-linux.sh` measures a machine the same way and compares
 settings side by side (`VARIANTS`, in the script's header).

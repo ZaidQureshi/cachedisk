@@ -222,3 +222,14 @@ open, a start while the NAS is away, and uninstall.
 Both run as root, make APFS volumes named `cachedisk-e2e` and
 `cachedisk-e2esvc`, and remove everything at the end; CI runs them on
 macOS 15, 26 and 27.
+
+`scripts/speed-macos.sh` measures reads of cached data through the drive
+and compares settings side by side (`VARIANTS`, as in the Linux speed
+test): it fills the SSD cache, then for each setting restarts serve and
+reads all of the data once with fio from the raw device, with 1, 8 and 32
+threads, after emptying macOS's file cache. It needs root, fio and jq
+(`brew install fio jq`). On GitHub's macOS 26 runners (3 cores, a slow
+virtual disk) 32 workers were no faster than the default 8: 1 MiB
+sequential reads 1.28 times, random reads from 8 threads 0.95 times and
+from 32 threads 0.86 times (3 rounds), with the disk the limit and the
+NFS client keeping about 10 reads in flight.

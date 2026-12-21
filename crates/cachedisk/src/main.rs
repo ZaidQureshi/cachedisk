@@ -239,8 +239,9 @@ Direct reads (iscsi, and nbd on Linux 5.11 or later): direct_reads (yes
 on Windows and Linux, no on macOS: reads wholly in the SSD cache, in
 whole 4 KiB blocks, are read from the cache file by the connection's own
 threads with asynchronous I/O, io_uring on Linux, not by a worker) and
-direct_reads_max (16; 0 for no limit, up to 4096: the most direct reads
-in flight on a connection, more go to the workers).
+direct_reads_max (16 on Windows, 0 on Linux; 0 for no limit, up to
+4096: the most direct reads in flight on a connection, more go to the
+workers).
 
 Replies (nbd and nfs): reply_batching (yes: replies of up to 64 KiB of
 data that are ready while another one is being sent go out together, in

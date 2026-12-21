@@ -224,8 +224,8 @@ impl Server {
         }
         let mut direct: Vec<Option<Direct>> = socks.iter().map(|_| None).collect();
         if let Some(max) = tuning.direct {
-            for d in &mut direct {
-                match Direct::open(&engine, max) {
+            for (i, d) in direct.iter_mut().enumerate() {
+                match Direct::open(&engine, i, max) {
                     Ok(o) => *d = Some(o),
                     Err(why) => {
                         warn!("NBD reads of cache hits go to the workers: {why}");
@@ -469,7 +469,15 @@ pub(super) fn reply_head(cookie: &[u8; 8], error: u32) -> [u8; REPLY_LEN] {
 /// sends DISC; then every connection ends.
 fn receive(sh: &Shared, conn: usize, sock: UnixStream) {
     let mut rd = BufReader::with_capacity(64 << 10, sock);
+    let direct = sh.direct[conn].as_ref();
     let why = loop {
+        if rd.buffer().len() < REQUEST_LEN {
+            // No whole request waiting: the direct reads of those taken in
+            // so far start before this thread waits for more.
+            if let Some(d) = direct {
+                d.submit();
+            }
+        }
         let mut h = [0u8; REQUEST_LEN];
         if let Err(e) = rd.read_exact(&mut h) {
             break if e.kind() == io::ErrorKind::UnexpectedEof {
@@ -500,6 +508,9 @@ fn receive(sh: &Shared, conn: usize, sock: UnixStream) {
         }
         let mut req = Request { conn, cmd, flags, cookie, from, len, data: None, received: Instant::now() };
         if cmd == CMD_WRITE {
+            if let Some(d) = direct {
+                d.submit();
+            }
             // Wait while the workers have much write data to get through.
             {
                 let mut q = lock(&sh.queued);
@@ -519,13 +530,16 @@ fn receive(sh: &Shared, conn: usize, sock: UnixStream) {
         sh.conns[conn].requests.fetch_add(1, Relaxed);
         if cmd != CMD_READ {
             sh.others.push(req);
-        } else if let Some(req) = match &sh.direct[conn] {
+        } else if let Some(req) = match direct {
             Some(d) => d.start(sh, req),
             None => Some(req),
         } {
             sh.reads.push(req);
         }
     };
+    if let Some(d) = direct {
+        d.submit();
+    }
     sh.end(&why);
 }
 
@@ -995,6 +1009,83 @@ mod tests {
     }
 
     #[test]
+    fn direct_reads_that_end_together_are_answered_together() {
+        let dir = test_dir("direct-together");
+        let data = random(4 << 20);
+        let (e, _) = file_engine(&dir, &data);
+        let (mut ks, s) = serve(&e, 1, Tuning { direct: Some(0), ..Tuning::default() });
+        if !direct_reads_allowed(&s) {
+            s.stop("test over");
+            return;
+        }
+        let k = &mut ks[0];
+        k.send(CMD_READ, 0, 1, 0, &[], 4 << 20);
+        assert!(k.reply(4 << 20).2 == data);
+        settle(&s);
+        let (before, (_, replies_before, sends_before)) = (s.stats(), s.connection_counts());
+        // 256 requests in one go: the connection's thread takes them all in
+        // before it hands the kernel their reads, which end close together.
+        let mut burst = Vec::new();
+        for i in 0..256u64 {
+            burst.extend_from_slice(&REQUEST_MAGIC.to_be_bytes());
+            burst.extend_from_slice(&u32::from(CMD_READ).to_be_bytes());
+            burst.extend_from_slice(&i.to_be_bytes());
+            burst.extend_from_slice(&((i * 13 % 1024) * 4096).to_be_bytes());
+            burst.extend_from_slice(&4096u32.to_be_bytes());
+        }
+        assert_eq!(burst.len(), 256 * REQUEST_LEN);
+        k.s.write_all(&burst).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..256 {
+            let (i, err, d) = k.reply(4096);
+            let at = ((i * 13 % 1024) * 4096) as usize;
+            assert!(err == 0 && d == data[at..at + 4096], "read {i}");
+            assert!(seen.insert(i), "read {i} answered twice");
+        }
+        settle(&s);
+        let t = s.stats().since(&before);
+        assert_eq!((t.direct_reads, t.reads), (256, 0), "all read directly, with no limit");
+        let (_, replies, sends) = s.connection_counts();
+        let (replies, sends) = (replies - replies_before, sends - sends_before);
+        assert_eq!(replies, 256);
+        assert!(sends < replies, "{sends} sends for {replies} replies: each went out alone");
+        s.stop("test over");
+        e.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lone_direct_read_starts_at_once() {
+        let dir = test_dir("direct-lone");
+        let data = random(1 << 20);
+        let (e, _) = file_engine(&dir, &data);
+        let (mut ks, s) = serve(&e, 1, Tuning { direct: Some(0), ..Tuning::default() });
+        if !direct_reads_allowed(&s) {
+            s.stop("test over");
+            return;
+        }
+        let k = &mut ks[0];
+        k.send(CMD_READ, 0, 1, 0, &[], 1 << 20);
+        assert!(k.reply(1 << 20).2 == data);
+        settle(&s);
+        // One at a time: the connection's thread hands each read to the
+        // kernel before it waits for the next request. Left for the
+        // completion thread's next look, each would take half a second.
+        let t = Instant::now();
+        for i in 0..20u64 {
+            k.send(CMD_READ, 0, i, i * 4096, &[], 4096);
+            let (c, err, d) = k.reply(4096);
+            assert!((c, err) == (i, 0) && d == data[i as usize * 4096..(i as usize + 1) * 4096]);
+        }
+        assert!(t.elapsed() < Duration::from_secs(3), "20 reads one at a time took {:?}", t.elapsed());
+        settle(&s);
+        assert_eq!(s.stats().direct_reads, 20);
+        s.stop("test over");
+        e.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_failed_cache_read_is_answered_from_the_nas() {
         let dir = test_dir("direct-fail");
         let data = random(4 << 20);
@@ -1075,5 +1166,123 @@ mod tests {
         settle(&s);
         assert_eq!((s.stats().direct_reads, s.stats().reads), (0, 2));
         s.stop("test over");
+    }
+
+    /// Not a test: how fast reads of cached data go, with and without
+    /// direct reads, with the cache on a real file or device, from a client
+    /// that keeps BENCH_QD reads in flight. Run by hand (as root for a
+    /// block device):
+    ///
+    /// BENCH_CACHE=/dev/loop0 cargo test -p cachedisk --release bench_cached_reads -- --ignored --nocapture
+    ///
+    /// Also BENCH_QD (32), BENCH_BS (4096), BENCH_SECS (3), BENCH_SPAN_MIB
+    /// (256), BENCH_ROUNDS (2), BENCH_WORKERS (32), BENCH_MODES
+    /// ("workers,direct").
+    #[test]
+    #[ignore]
+    fn bench_cached_reads() {
+        use std::sync::mpsc;
+        let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+        let path = PathBuf::from(env("BENCH_CACHE", ""));
+        assert!(!path.as_os_str().is_empty(), "set BENCH_CACHE to a file or device for the cache");
+        let qd: usize = env("BENCH_QD", "32").parse().unwrap();
+        let bs: u32 = env("BENCH_BS", "4096").parse().unwrap();
+        let secs: f64 = env("BENCH_SECS", "3").parse().unwrap();
+        let span: u64 = env("BENCH_SPAN_MIB", "256").parse::<u64>().unwrap() << 20;
+        let rounds: usize = env("BENCH_ROUNDS", "2").parse().unwrap();
+        let workers: usize = env("BENCH_WORKERS", "32").parse().unwrap();
+        let modes = env("BENCH_MODES", "workers,direct");
+        let nas = Arc::new(MemStorage::new(span + IMAGE_DATA_OFFSET, 4096));
+        let p = ImageParams {
+            image_uuid: Uuid::from_random([7; 16]),
+            virtual_size: None,
+            label: "t".into(),
+            discard: false,
+        };
+        cachedisk_engine::format_image(&*nas, &p).unwrap();
+        let (ssd, how) = cachedisk_engine::unix::open_cache_file(&path).unwrap();
+        eprintln!("cache {}: {how:?}", path.display());
+        let ssd = Arc::new(ssd);
+        cachedisk_engine::create_cache(&*ssd, Uuid::from_random([9; 16])).unwrap();
+        let (e, _) = Engine::open_device(Arc::new(FixedNas(nas as Arc<dyn Storage>)), ssd, Options::default()).unwrap();
+        let e = Arc::new(e);
+        e.start().unwrap();
+        let mut buf = vec![0u8; 1 << 20];
+        for off in (0..span).step_by(1 << 20) {
+            e.read(off, &mut buf).unwrap();
+        }
+        let cpu = || {
+            let st = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let f: Vec<&str> = st.rsplit(')').next().unwrap().split_whitespace().collect();
+            (f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()) as f64 / 100.0
+        };
+        for round in 0..rounds {
+            for mode in modes.split(',') {
+                let direct = match mode {
+                    "workers" => None,
+                    "direct" => Some(16),
+                    m => match m.strip_prefix("direct") {
+                        Some(n) => Some(n.parse().expect("direct<limit>")),
+                        None => panic!("mode {m}: workers, direct or direct<limit>"),
+                    },
+                };
+                let (mut ks, s) = serve(&e, 1, Tuning { workers, batching: true, direct, ..Tuning::default() });
+                let k = ks.pop().unwrap();
+                let mut rd = Kernel { s: k.s.try_clone().unwrap() };
+                let (credit, credits) = mpsc::channel::<()>();
+                for _ in 0..qd {
+                    credit.send(()).unwrap();
+                }
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let sender = {
+                    let stop = stop.clone();
+                    let mut k = k;
+                    thread::spawn(move || {
+                        let (mut x, mut sent) = (0x9e37_79b9_7f4a_7c15u64 ^ round as u64, 0u64);
+                        let blocks = span / u64::from(bs);
+                        while credits.recv().is_ok() && !stop.load(SeqCst) {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            k.send(CMD_READ, 0, sent, (x % blocks) * u64::from(bs), &[], bs);
+                            sent += 1;
+                        }
+                        (k, sent)
+                    })
+                };
+                let before = s.stats();
+                let (c0, t0) = (cpu(), Instant::now());
+                let mut got = 0u64;
+                while t0.elapsed().as_secs_f64() < secs {
+                    let (_, err, _) = rd.reply(bs as usize);
+                    assert_eq!(err, 0);
+                    got += 1;
+                    let _ = credit.send(());
+                }
+                let el = t0.elapsed().as_secs_f64();
+                let used = cpu() - c0;
+                stop.store(true, SeqCst);
+                drop(credit);
+                let (_k, sent) = sender.join().unwrap();
+                for _ in got..sent {
+                    rd.reply(bs as usize);
+                }
+                settle(&s);
+                let t = s.stats().since(&before);
+                let (_, replies, sends) = s.connection_counts();
+                eprintln!(
+                    "round {round} {mode:>7}: {:>8.0} reads/s, {:>5.0} MiB/s, CPU {:>4.0}%, {:.2} replies per send, \
+                     direct {} / workers {}",
+                    got as f64 / el,
+                    got as f64 * f64::from(bs) / el / 1048576.0,
+                    used / el * 100.0,
+                    replies as f64 / sends.max(1) as f64,
+                    t.direct_reads,
+                    t.reads
+                );
+                s.stop("bench over");
+            }
+        }
+        e.close().unwrap();
     }
 }

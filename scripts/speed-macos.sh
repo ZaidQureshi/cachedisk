@@ -52,11 +52,11 @@ NAS_IQN=iqn.2026-12.local.cachedisk:speed-nas
 NAS_SERIAL=NASDISKSPEED002
 EXPORT_MNT=/private/var/run/cachedisk/$NAME
 
-# name|threads|fio options
+# name (no commas: results.csv)|threads|fio options
 TESTS=(
-  "1M sequential, 1 thread|1|--rw=read --bs=1m"
-  "1M random, 8 threads|8|--rw=randread --bs=1m"
-  "1M random, 32 threads|32|--rw=randread --bs=1m"
+  "1M sequential (1 thread)|1|--rw=read --bs=1m"
+  "1M random (8 threads)|8|--rw=randread --bs=1m"
+  "1M random (32 threads)|32|--rw=randread --bs=1m"
 )
 
 NAS_PID=

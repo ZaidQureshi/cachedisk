@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Linux: direct reads of cache hits, as on Windows. A read whose data is
+  all in the SSD cache is read from the cache file through an io_uring
+  (Linux 5.11 or later) and answered by the connection's own completion
+  thread, with no read worker in between; the connection's thread hands
+  the kernel the reads of all the requests it has taken in with one
+  system call, and the replies of reads that end together go out in one
+  call. On by default (`direct_reads`), with no limit per connection on
+  Linux (`direct_reads_max = 0`; Windows keeps 16). Where io_uring is
+  missing or forbidden the workers read, as before. Against the workers
+  on a 4-core virtual machine (cache on a block device in memory, one
+  connection): 4 KiB reads about the same at queue depth 1 to 4, with
+  less CPU, 1.47 times as many at queue depth 32 and 1.66 times at 128;
+  1 MiB reads 16% faster.
+- macOS: `scripts/speed-macos.sh` measures reads of cached data through
+  the drive and compares settings. On GitHub's Macs 32 workers were no
+  faster than 8, which stays the default.
 - Docs: Windows' worker loopback mode with `iscsi_connections = 4`
   (install.md, Configure). On a Windows 11 PC it made cached reads about
   a third faster than 0.4.0's defaults (4 KiB at QD8 53,731 reads/s
