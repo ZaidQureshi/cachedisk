@@ -302,7 +302,7 @@ mod tests {
         assert!(e("iscsi --nas-portal n --nas-portal m").contains("twice"));
         assert!(e("iscsi --nas-portal").contains("needs a value"));
         assert!(e("file").contains("written by hand"));
-        assert!(e("floppy").contains("the backends are iscsi, disk or file"));
+        assert!(e("floppy").contains("the backends are iscsi, disk, nbd or file"));
         assert!(e("").contains("name a backend"));
         assert!(e("iscsi file").contains("unexpected argument"));
     }

@@ -876,7 +876,7 @@ mod tests {
         let c = parse("backend = file\nnas_path = /tmp/n\ncache_path = x").unwrap();
         assert_eq!(nas(&c), NasSource::Path { path: "/tmp/n".into(), sector: 4096 });
         let e = parse("backend = floppy\nnas_serial = a\ncache_path = x").unwrap_err();
-        assert_eq!(e, "line 1: backend must be iscsi, disk or file, not \"floppy\"");
+        assert_eq!(e, "line 1: backend must be iscsi, disk, nbd or file, not \"floppy\"");
         // The disk backend, named; its key without the name is a mistake.
         let c = parse("backend = disk\ndisk_partition = 3f2504e0-4f89-41d3-9a0c-0305e82c3301\ncache_path = x").unwrap();
         assert_eq!(c.backend.id().to_string(), "3F2504E0-4F89-41D3-9A0C-0305E82C3301");

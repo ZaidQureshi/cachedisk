@@ -1156,6 +1156,63 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
     }
 
+    /// The nbd backend on the test server, which answers out of order and
+    /// takes at most 256 KiB per request.
+    fn nbd(s: &crate::backend::nbd::testserver::Server) -> Arc<dyn crate::backend::Backend> {
+        use crate::backend::{nbd, BackendKind, Settings};
+        use crate::names::Names;
+        use cachedisk_engine::IoMode;
+        let values = BTreeMap::from([
+            ("nbd_address", s.addr.to_string()),
+            ("nbd_export", "check".into()),
+            ("nbd_settle", "0".into()),
+        ]);
+        let set = Settings::new(values, std::path::Path::new("/"), Names::Cachedisk, IoMode::Overlapped);
+        nbd::KIND.configure(&set).unwrap()
+    }
+
+    #[test]
+    fn the_nbd_backend_passes() {
+        use crate::backend::nbd::testserver::{Server, Vol};
+        let s = Server::start(vec![Vol::new("check", 24 * MIB).block(512, 4096, 256 << 10)]);
+        s.f.delay_us.store(300, Relaxed);
+        let b = nbd(&s);
+        let open = || b.open(OpenOptions::default()).map(|(s, _)| s);
+        let f = run(open().unwrap(), &open);
+        assert!(f.iter().all(|x| x.level != Level::Failed), "{f:?}");
+        assert_eq!(level(&f, "trims"), Some(Level::Ok), "{f:?}");
+        assert!(s.out_of_order() > 0);
+    }
+
+    #[test]
+    fn an_nbd_server_that_crashes_comes_back_with_what_was_flushed() {
+        use crate::backend::nbd::testserver::{Server, Vol};
+        let s = Server::start(vec![Vol::new("check", 24 * MIB)]);
+        let b = nbd(&s);
+        let open = || b.open(OpenOptions::default()).map(|(s, _)| s);
+        let mut say = |f: &Finding| eprintln!("{:<8} {}: {}", f.level.word(), f.check, f.text);
+        let mut ch = Checker::new(open().unwrap(), &open, 5, &mut say);
+        ch.limits =
+            Limits { cut: Duration::from_secs(2), back: Duration::from_secs(5), answer: Duration::from_secs(2) };
+        assert!(ch.sizes_step());
+        ch.close();
+        let (dev, _) = b.device(None).unwrap();
+        let mut asked = 0;
+        let mut ask = |_: &str| {
+            asked += 1;
+            // Cut: the server crashes and stays away; then it is back.
+            s.f.away.store(asked == 1, Relaxed);
+            if asked == 1 {
+                s.crash();
+            }
+            Ok(())
+        };
+        ch.outage_step(&*dev, &mut ask);
+        let f = ch.findings.pop().unwrap();
+        assert_eq!(f.level, Level::Ok, "{f:?}");
+        assert!(f.text.starts_with("calls failed while it was away (the connection to the NBD server"), "{}", f.text);
+    }
+
     /// A volume that can be cut off: while `cut`, its calls fail, or wait,
     /// or go on as if nothing happened.
     struct Cuttable {

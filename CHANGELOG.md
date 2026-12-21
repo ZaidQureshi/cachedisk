@@ -52,11 +52,36 @@
   it back, and checks that calls fail meanwhile and that it opens again
   with what was flushed. It writes to the volume: it refuses one that
   holds data unless given `--yes-destroy-data`, and writes zeros where it
-  wrote at the end. The iSCSI, disk and file backends pass it; whoever
-  writes another backend runs it until it passes.
+  wrote at the end. The iSCSI, disk, nbd and file backends pass it (nbd
+  with nbdkit and qemu-nbd); whoever writes another backend runs it until
+  it passes.
+- New backend `nbd`: a drive's data on an export of an NBD server
+  (nbdkit, qemu-nbd, nbd-server or any other that speaks the Network
+  Block Device protocol), so that cachedisk reaches storage it has no
+  backend of its own for, on Windows, Linux and macOS. `nbd_address`
+  names the server (`host[:port]`, port 10809 by default, or on Linux and
+  macOS `unix:/path`), `nbd_export` the export (the server's default one
+  without it). The export must take flushes; one that is read-only or
+  needs requests of more than 4 KiB is refused, and trims go out only if
+  the server takes them. Requests share one connection, many in flight,
+  in pieces no larger than the server takes. A server that goes away is
+  an outage, as a NAS that goes down: writes wait in the write log, and
+  the drive connects again once the server is back. No timer cuts a
+  connection the server still holds writes of; after a connection ended
+  with writes in flight, and after start, writes wait `nbd_settle`
+  seconds (5) first, since a server can carry out a write after its
+  client is gone: nbdkit and qemu-nbd both let such a write land after a
+  newer one sent on a new connection, in a test with a backend whose
+  writes took 1.5 s. `cachedisk volumes nbd --nbd-address ADDRESS` lists
+  the exports and what each holds; setup takes `backend = nbd` with
+  `nbd_address` and `nbd_export`. NBD has no login and is not encrypted
+  here: the server belongs on this computer or a network you trust, and
+  `volumes` warns about any other.
 - Guides: [docs/backends.md](docs/backends.md) (the backends, their
-  settings, `backend-check`, and how to write a backend) and
-  [docs/disk.md](docs/disk.md) (a drive on a disk of the same computer).
+  settings, `backend-check`, and how to write a backend),
+  [docs/disk.md](docs/disk.md) (a drive on a disk of the same computer)
+  and [docs/nbd.md](docs/nbd.md) (a drive on an NBD export, with servers
+  to use and the settle time).
 - Messages and the status file of a drive on a disk say "disk partition"
   and "disk" where a NAS drive's say "NAS volume" and "NAS". On Linux,
   the service of a drive on a disk does not wait for the network.
