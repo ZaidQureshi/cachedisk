@@ -66,7 +66,9 @@ connection on 127.0.0.1 to `cachedisk serve`, which reads the cache file and
 answers. The initiator's 64 KiB receive window and one connection are
 what limit large reads; many small reads at once wait on the same
 connection. `iscsi_connections` (several connections per session) did not
-help on this machine: see [install.md](install.md).
+help on this machine with Windows' inline loopback handling; with its
+worker loopback mode, four connections made 0.4.0 about a third faster:
+see [install.md](install.md).
 
 ## Microbenchmarks (Linux)
 
