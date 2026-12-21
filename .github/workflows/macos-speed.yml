@@ -1,0 +1,77 @@
+# The macOS read speed test (scripts/speed-macos.sh) on one of GitHub's
+# Mac machines, with a RAM disk iSCSI target standing in for the NAS: 8
+# read workers (the default on macOS) against 32, or other settings when
+# run by hand. The speeds of a runner mean little; it shows whether a
+# setting helps at all, and that the test works.
+name: macOS read speed test
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/speed-macos.sh'
+      - '.github/workflows/macos-speed.yml'
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: 'Settings to compare, as VARIANTS of scripts/speed-macos.sh'
+        required: false
+        default: 'w8:workers = 8; w32:workers = 32'
+      rounds:
+        description: 'Rounds'
+        required: false
+        default: '3'
+      runtime:
+        description: 'Seconds measured per test'
+        required: false
+        default: '10'
+
+permissions:
+  contents: read
+
+jobs:
+  speed:
+    name: Read speed test (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --release --locked -p cachedisk
+      - name: fio
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install fio
+      - name: Speed test
+        timeout-minutes: 35
+        env:
+          ROUNDS: ${{ inputs.rounds || '2' }}
+          RUNTIME: ${{ inputs.runtime || '8' }}
+          VARIANTS: ${{ inputs.variants || 'w8:workers = 8; w32:workers = 32' }}
+        run: |
+          sudo env "PATH=$PATH" ROUNDS="$ROUNDS" RUNTIME="$RUNTIME" VARIANTS="$VARIANTS" FIO="$(command -v fio)" \
+            scripts/speed-macos.sh target/release/cachedisk "$RUNNER_TEMP/speed" | tee "$RUNNER_TEMP/speed.log"
+          tail -n 1 "$RUNNER_TEMP/speed.log" | grep -q 'exit code 0$'
+          # Every test ran on every variant, in every round.
+          variants=$(echo "$VARIANTS" | tr ';' '\n' | grep -c '[^ ]')
+          test "$(tail -n +2 "$RUNNER_TEMP/speed/results.csv" | wc -l | tr -d ' ')" = "$((ROUNDS * 4 * variants))"
+          test ! -e "$RUNNER_TEMP/speed/cache.bin"
+      - name: Summary and logs
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/speed" 2> /dev/null || exit 0
+          cat summary.md >> "$GITHUB_STEP_SUMMARY" || true
+          cat results.csv log.txt || true
+          for f in serve-*.log; do
+            echo "== $f"
+            grep -vE 'INFO  last [0-9]+ s:' "$f" | tail -n 15
+            grep -E 'INFO  last [0-9]+ s:' "$f" | grep -o 'target: .*' | head -n 20
+          done
+          exit 0
