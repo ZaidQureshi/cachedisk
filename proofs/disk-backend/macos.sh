@@ -22,16 +22,17 @@ check() {
 proof() { "$EXE" "$@" || FAILED=1; }
 cleanup() {
     local d
-    for d in "${DEVS[@]}"; do hdiutil detach -force "$d" > /dev/null 2>&1; done
+    # bash 3.2 (macOS) calls an empty array unbound under set -u.
+    for d in ${DEVS[@]+"${DEVS[@]}"}; do hdiutil detach -force "$d" > /dev/null 2>&1; done
     rm -rf "$WORK"
 }
 trap cleanup EXIT
 
-attach() { # attach IMAGE [-nomount]: prints the whole-disk device
-    local dev
-    dev=$(hdiutil attach -noverify "$@" | awk 'NR==1 {print $1}')
-    DEVS+=("$dev")
-    echo "$dev"
+# attach [-nomount] IMAGE: sets DEV to the whole-disk device. Not used as
+# $(attach ...), whose subshell would lose the DEVS entry.
+attach() {
+    DEV=$(hdiutil attach -noverify "$@" | awk 'NR==1 {print $1}')
+    [ -n "$DEV" ] && DEVS+=("$DEV")
 }
 
 info() { diskutil info "$1" | grep -E 'Device Node|Partition Type|Mounted|File System Personality|Volume Name|Disk / Partition UUID|Solid State|Device Block Size'; }
@@ -51,7 +52,8 @@ uname -a
 
 say "== image A: diskutil partitionDisk with a JHFS+ neighbour and \$disk's type"
 hdiutil create -quiet -size 640m -layout NONE -o "$WORK/a" || { say "FAIL: hdiutil create"; exit 1; }
-A=$(attach -nomount "$WORK/a.dmg")
+attach -nomount "$WORK/a.dmg"; A=$DEV
+[ -n "$A" ] || { say "FAIL: could not attach image A"; exit 1; }
 say "image A: $A"
 check "partitionDisk with %$TYPE% %noformat%" \
     diskutil partitionDisk "$A" GPT JHFS+ Neighbour 128M "%$TYPE%" "%noformat%" 256M "Free Space" Free R
@@ -72,7 +74,7 @@ fi
 
 say "== image A again, attached with mounting allowed: the neighbour mounts, ours does not"
 hdiutil detach -quiet "$A"
-A=$(attach "$WORK/a.dmg")
+attach "$WORK/a.dmg"; A=$DEV
 sleep 3
 mount | grep "$A" || true
 S=$(ours "$A")
@@ -88,11 +90,16 @@ fi
 
 say "== image B: diskutil addPartition into free space next to a mounted neighbour"
 hdiutil create -quiet -size 640m -layout NONE -o "$WORK/b" || { say "FAIL: hdiutil create"; exit 1; }
-B=$(attach "$WORK/b.dmg")
+# A blank image has nothing to mount, and hdiutil refuses to attach it
+# unless told not to mount.
+attach -nomount "$WORK/b.dmg"; B=$DEV
+[ -n "$B" ] || { say "FAIL: could not attach image B"; exit 1; }
+say "image B: $B"
 check "partitionDisk with a neighbour and free space" diskutil partitionDisk "$B" GPT JHFS+ NeighbourB 128M "Free Space" Free R
 sleep 2
-mount | grep "$B" || true
 FIRST=$(diskutil list "$B" | awk '/NeighbourB/ {print $NF}')
+mount | grep -q "/dev/$FIRST " || diskutil mount "$FIRST"
+check "the neighbour ($FIRST) is mounted before addPartition" sh -c "mount | grep -q '/dev/$FIRST '"
 check "addPartition $FIRST %$TYPE% %noformat% 256M while the neighbour is mounted" \
     diskutil addPartition "$FIRST" "%$TYPE%" "%noformat%" 256M
 diskutil list "$B"
@@ -101,6 +108,9 @@ if [ -n "$S" ]; then
     info "$S"
     check "$S is not mounted" sh -c "! mount | grep -q '/dev/$S '"
     check "the neighbour is still mounted" sh -c "mount | grep -q '/dev/$FIRST '"
+    say "== raw I/O on /dev/r$S while the neighbour is mounted"
+    proof dev "/dev/r$S"
+    check "the neighbour is still mounted after raw I/O next to it" sh -c "mount | grep -q '/dev/$FIRST '"
 else
     say "FAIL: addPartition made no partition of our type"; FAILED=1
 fi

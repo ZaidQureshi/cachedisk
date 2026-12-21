@@ -25,15 +25,17 @@ function Proof {
     & $Exe @args | Out-Host
     if ($LASTEXITCODE -ne 0) { $script:failed = $true }
 }
-function DiskPart([string[]]$Lines, [string]$Name) {
+# Not named DiskPart: PowerShell names ignore case, so a function of that name
+# would hide diskpart.exe and call itself.
+function Invoke-Script([string[]]$Lines, [string]$Name) {
     $f = Join-Path $work "$Name.txt"
     $Lines | Set-Content -Encoding ascii $f
-    diskpart /s $f | Out-Host
+    diskpart.exe /s $f | Out-Host
     return ($LASTEXITCODE -eq 0)
 }
 function New-TestDisk([string]$Name, [int]$Mb) {
     $vhd = Join-Path $work "$Name.vhdx"
-    if (-not (DiskPart @("create vdisk file=`"$vhd`" maximum=$Mb type=expandable", "select vdisk file=`"$vhd`"", "attach vdisk") "$Name-create")) {
+    if (-not (Invoke-Script @("create vdisk file=`"$vhd`" maximum=$Mb type=expandable", "select vdisk file=`"$vhd`"", "attach vdisk") "$Name-create")) {
         throw "diskpart could not make and attach $vhd"
     }
     $script:vhds += $vhd
@@ -127,10 +129,10 @@ try {
     Say '== disk B: diskpart, create partition with id= and set id='
     $diskB = New-TestDisk 'b' 1024
     $nb = $diskB.Number
-    if (DiskPart @("select disk $nb", 'convert gpt', 'create partition primary size=256', 'format fs=ntfs quick label=NeighbourB', 'assign', 'create partition primary size=256 id=1cbecc3d-430e-450e-b7cc-65076847dd58') 'b-create') {
+    if (Invoke-Script @("select disk $nb", 'convert gpt', 'create partition primary size=256', 'format fs=ntfs quick label=NeighbourB', 'assign', 'create partition primary size=256 id=1cbecc3d-430e-450e-b7cc-65076847dd58') 'b-create') {
         Ok 'diskpart create partition primary id=<our type>'
     } else { Fail 'diskpart create partition primary id=<our type>' }
-    if (DiskPart @("select disk $nb", 'create partition primary size=128', 'set id=1cbecc3d-430e-450e-b7cc-65076847dd58 override') 'b-setid') {
+    if (Invoke-Script @("select disk $nb", 'create partition primary size=128', 'set id=1cbecc3d-430e-450e-b7cc-65076847dd58 override') 'b-setid') {
         Ok 'diskpart set id=<our type>'
     } else { Note 'diskpart set id=<our type> failed' }
     Show-Partitions $nb
