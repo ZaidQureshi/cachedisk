@@ -8,6 +8,15 @@
 //! fails: the engine then drops those blocks from the cache, and the worker
 //! reads them from the NAS.
 //!
+//! A large read (more than 64 KiB) is read directly only while at most one
+//! other request is in flight; otherwise the workers read it. The
+//! completion thread copies the reply of every direct read into the socket
+//! itself, and one thread copying every large reply made 1 MiB reads at
+//! queue depth 8 29% slower than the workers, which each copy their own,
+//! on the test machine (20 Arm cores, an NVMe SSD), while sequential reads
+//! through the page cache, one or two requests at a time, were 36% faster
+//! directly.
+//!
 //! The connection's thread hands the kernel the reads of all the requests
 //! it has taken in one go ([`Direct::submit`], once no more are waiting in
 //! its buffer), and the completion thread sends the replies of all the
@@ -27,6 +36,14 @@ use std::time::{Duration, Instant};
 /// How long the completion thread sleeps at most between looks at whether
 /// it should stop (a stop wakes it at once anyway).
 const IDLE_WAIT: Duration = Duration::from_millis(500);
+
+/// A read larger than this is large: its reply is one the outbox's sending
+/// thread would not take along either.
+const LARGE: u32 = outbox::MAX_HANDED_OVER as u32;
+
+/// The most requests in flight on all connections, this one included, with
+/// which a large read is still read directly.
+const LARGE_DEPTH: usize = 2;
 
 /// One connection's direct reads.
 pub(super) struct Direct {
@@ -82,13 +99,18 @@ impl Direct {
         self.max
     }
 
-    /// Starts reading `r` directly when the read cache holds all of it and
-    /// fewer than `max` direct reads are in flight; otherwise gives it back,
-    /// for the workers. The kernel gets the read with the next
-    /// [`Direct::submit`] (or sooner).
+    /// Starts reading `r` directly when the read cache holds all of it,
+    /// fewer than `max` direct reads are in flight and, for a large read, at
+    /// most one other request; otherwise gives it back, for the workers.
+    /// The kernel gets the read with the next [`Direct::submit`] (or
+    /// sooner).
     pub(super) fn start(&self, sh: &Shared, r: Request) -> Option<Request> {
         thread_local! {
             static PIECES: RefCell<Vec<HitPiece>> = const { RefCell::new(Vec::new()) };
+        }
+        if r.len > LARGE && sh.replied.in_flight.load(Ordering::Relaxed) > LARGE_DEPTH {
+            sh.n.direct_large.fetch_add(1, Ordering::Relaxed);
+            return Some(r);
         }
         if self.max != 0 && self.jobs.load(Ordering::Acquire) >= self.max {
             sh.n.direct_full.fetch_add(1, Ordering::Relaxed);

@@ -122,13 +122,16 @@ pub(super) struct Counters {
     pub direct_ns: AtomicU64,
     /// Reads that went to the workers because `direct` were in flight.
     pub direct_full: AtomicU64,
+    /// Large reads that went to the workers because other requests were in
+    /// flight.
+    pub direct_large: AtomicU64,
 }
 
 /// What the connections' senders report back: requests answered, and the
 /// read buffers they no longer need.
 pub(super) struct Replied {
     /// Requests taken and not yet answered.
-    in_flight: AtomicUsize,
+    pub(super) in_flight: AtomicUsize,
     small: BufPool,
     large: BufPool,
 }
@@ -310,6 +313,7 @@ impl Server {
             direct_reads: n.direct_reads.load(Relaxed),
             direct_ns: n.direct_ns.load(Relaxed),
             direct_full: n.direct_full.load(Relaxed),
+            direct_large: n.direct_large.load(Relaxed),
         }
     }
 
@@ -1049,6 +1053,73 @@ mod tests {
         let (replies, sends) = (replies - replies_before, sends - sends_before);
         assert_eq!(replies, 256);
         assert!(sends < replies, "{sends} sends for {replies} replies: each went out alone");
+        s.stop("test over");
+        e.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_reads_go_to_the_workers_while_others_are_in_flight() {
+        let dir = test_dir("direct-large");
+        let data = random(8 << 20);
+        let (e, _) = file_engine(&dir, &data);
+        let (mut ks, s) = serve(&e, 1, Tuning { direct: Some(16), ..Tuning::default() });
+        if !direct_reads_allowed(&s) {
+            s.stop("test over");
+            return;
+        }
+        let k = &mut ks[0];
+        k.send(CMD_READ, 0, 1, 0, &[], 8 << 20);
+        assert!(k.reply(8 << 20).2 == data);
+        settle(&s);
+        let check = |i: u64, len: usize, d: &[u8]| {
+            let at = (i as usize % 8) << 20;
+            assert!(d == &data[at..at + len], "read {i}");
+        };
+        // One at a time, large or not, each is read directly.
+        let before = s.stats();
+        for (i, len) in [(0u64, 128usize << 10), (1, 1 << 20), (2, 64 << 10)] {
+            k.send(CMD_READ, 0, i, (i % 8) << 20, &[], len as u32);
+            let (c, err, d) = k.reply(len);
+            assert_eq!((c, err), (i, 0));
+            check(i, len, &d);
+        }
+        settle(&s);
+        let t = s.stats().since(&before);
+        assert_eq!((t.direct_reads, t.reads, t.direct_large), (3, 0, 0));
+        // Eight 1 MiB reads at once, their replies not taken until all eight
+        // are in: the first two are read directly (one other in flight at
+        // most), the other six by the workers.
+        let (before, taken) = (s.stats(), s.connection_counts().0[0]);
+        for i in 0..8u64 {
+            k.send(CMD_READ, 0, 10 + i, i << 20, &[], 1 << 20);
+        }
+        let t0 = Instant::now();
+        while s.connection_counts().0[0] < taken + 8 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the requests were not taken");
+            thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..8 {
+            let (c, err, d) = k.reply(1 << 20);
+            assert_eq!(err, 0);
+            check(c - 10, 1 << 20, &d);
+        }
+        settle(&s);
+        let t = s.stats().since(&before);
+        assert_eq!((t.direct_reads, t.reads, t.direct_large), (2, 6, 6));
+        // Reads of 64 KiB are not large: eight at once are all read directly.
+        let before = s.stats();
+        for i in 0..8u64 {
+            k.send(CMD_READ, 0, 20 + i, i << 20, &[], 64 << 10);
+        }
+        for _ in 0..8 {
+            let (c, err, d) = k.reply(64 << 10);
+            assert_eq!(err, 0);
+            check(c - 20, 64 << 10, &d);
+        }
+        settle(&s);
+        let t = s.stats().since(&before);
+        assert_eq!((t.direct_reads, t.reads, t.direct_large), (8, 0, 0));
         s.stop("test over");
         e.close().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

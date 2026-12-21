@@ -859,6 +859,9 @@ fn timing(d: &Stats, t: &TargetStats, secs: f64) -> String {
         if t.direct_full > 0 {
             s += &format!(", {} more to the workers past the limit", t.direct_full);
         }
+        if t.direct_large > 0 {
+            s += &format!(", {} large ones to the workers with others in flight", t.direct_large);
+        }
     }
     s
 }
@@ -1199,6 +1202,12 @@ mod tests {
         let t = TargetStats { direct_full: 700, ..t };
         assert!(
             activity(&d, 0, &t, 0.25).ends_with("1.8 in flight, 700 more to the workers past the limit"),
+            "{}",
+            activity(&d, 0, &t, 0.25)
+        );
+        let t = TargetStats { direct_large: 90, ..t };
+        assert!(
+            activity(&d, 0, &t, 0.25).ends_with("past the limit, 90 large ones to the workers with others in flight"),
             "{}",
             activity(&d, 0, &t, 0.25)
         );

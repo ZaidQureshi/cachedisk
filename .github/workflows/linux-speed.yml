@@ -76,9 +76,8 @@ jobs:
           # variant's requests came on two connections.
           grep -q '^| base | 1.00 | all on one |$' "$RUNNER_TEMP/speed/summary.md"
           grep -qE '^\| new \| [0-9.]+ \| [0-9]+%, [0-9]+% \|$' "$RUNNER_TEMP/speed/summary.md"
-          # The container lets serve read cache hits through io_uring, with
-          # no limit on Linux.
-          grep -q 'cache hits read directly$' "$RUNNER_TEMP"/speed/serve-*.log
+          # The container lets serve read cache hits through io_uring.
+          grep -q 'cache hits read directly (16 at most per connection)' "$RUNNER_TEMP"/speed/serve-*.log
       - name: Summary and logs
         if: always()
         run: |

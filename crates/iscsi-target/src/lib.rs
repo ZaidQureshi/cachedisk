@@ -150,6 +150,9 @@ pub struct TargetStats {
     /// Plain reads that went to the read workers because `direct_max`
     /// direct reads were in flight on their connection.
     pub direct_full: u64,
+    /// Large reads that went to the read workers because other requests
+    /// were in flight (NBD).
+    pub direct_large: u64,
 }
 
 impl TargetStats {
@@ -164,6 +167,7 @@ impl TargetStats {
             direct_reads: self.direct_reads.wrapping_sub(earlier.direct_reads),
             direct_ns: self.direct_ns.wrapping_sub(earlier.direct_ns),
             direct_full: self.direct_full.wrapping_sub(earlier.direct_full),
+            direct_large: self.direct_large.wrapping_sub(earlier.direct_large),
         }
     }
 }
@@ -245,6 +249,7 @@ impl Target {
             direct_reads: self.counters.direct_reads.load(Ordering::Relaxed),
             direct_ns: self.counters.direct_ns.load(Ordering::Relaxed),
             direct_full: self.counters.direct_full.load(Ordering::Relaxed),
+            direct_large: 0,
         }
     }
 
