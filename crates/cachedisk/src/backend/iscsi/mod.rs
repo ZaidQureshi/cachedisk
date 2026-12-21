@@ -608,12 +608,16 @@ mod tests {
         assert_eq!(p.named(), "iqn.2005-10.org.freenas.ctl:media");
         assert_eq!(p.id(), VolumeId { backend: "iscsi", value: "6589cfc".into() });
         let s = p.settings(Path::new("/etc/cachedisk"), "media");
+        let secret = Path::new("/etc/cachedisk").join("media-nas-chap.txt");
         assert_eq!(
             s.lines,
-            "nas_serial = 6589cfc\nnas_target = iqn.2005-10.org.freenas.ctl:media\nnas_portal = 192.0.2.10:3260\n\
-             nas_chap_user = mypc\nnas_chap_secret_file = /etc/cachedisk/media-nas-chap.txt\n"
+            format!(
+                "nas_serial = 6589cfc\nnas_target = iqn.2005-10.org.freenas.ctl:media\nnas_portal = 192.0.2.10:3260\n\
+                 nas_chap_user = mypc\nnas_chap_secret_file = {}\n",
+                secret.display()
+            )
         );
-        assert_eq!(s.files, [(PathBuf::from("/etc/cachedisk/media-nas-chap.txt"), "abc#def=ghi123".to_string())]);
+        assert_eq!(s.files, [(secret, "abc#def=ghi123".to_string())]);
         let p = request("nas_portal = nas.lan\nnas_target = iqn.x:y\nnas_serial = s").unwrap();
         assert!(p.settings(Path::new("/c"), "d").files.is_empty());
         assert!(request("nas_target = iqn.x:y\nnas_serial = s").unwrap_err().contains("no nas_portal"));

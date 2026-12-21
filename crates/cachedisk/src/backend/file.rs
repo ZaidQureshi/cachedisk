@@ -132,9 +132,10 @@ mod tests {
     fn a_file_and_its_sector_size() {
         let b = configure(&[("nas_path", "vol.img")]).unwrap();
         let f = b.as_any().downcast_ref::<File>().unwrap();
-        assert_eq!((f.path.as_path(), f.sector), (Path::new("/etc/cachedisk/vol.img"), 4096));
-        assert_eq!(b.id(), VolumeId { backend: "file", value: "/etc/cachedisk/vol.img".into() });
-        assert_eq!(b.paths(), [PathBuf::from("/etc/cachedisk/vol.img")]);
+        let vol = Path::new("/etc/cachedisk").join("vol.img");
+        assert_eq!((f.path.as_path(), f.sector), (vol.as_path(), 4096));
+        assert_eq!(b.id(), VolumeId { backend: "file", value: vol.to_string_lossy().into_owned() });
+        assert_eq!(b.paths(), [vol]);
         assert!(b.files().is_empty(), "the volume is never the drive's to delete");
         let b = configure(&[("nas_path", "/v"), ("nas_sector", "512")]).unwrap();
         assert_eq!(b.as_any().downcast_ref::<File>().unwrap().sector, 512);

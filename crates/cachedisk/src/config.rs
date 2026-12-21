@@ -907,12 +907,16 @@ mod tests {
         );
         assert_eq!(c.backend.files(), [dir.join("media-nas-chap.txt")]);
         assert_eq!((c.fetch_unit, c.nas_wait, c.nas_fail_fast), (64 << 10, 15, 120));
-        let linux = windows.replace("names = cachedisk\n", "names = cachedisk\nfrontend = nbd\n").replace(
-            "listen = 127.0.0.1:3261\nchap_secret_file = /etc/cachedisk/media-chap.txt\n",
-            "mount_users = alice\n",
-        );
-        let l = read(&linux).unwrap();
-        assert_eq!((l.backend.id(), nas_login(&l)), (c.backend.id(), nas_login(&c)));
+        // The NBD frontend is Linux's alone, so only Linux reads its layout.
+        #[cfg(target_os = "linux")]
+        {
+            let linux = windows.replace("names = cachedisk\n", "names = cachedisk\nfrontend = nbd\n").replace(
+                "listen = 127.0.0.1:3261\nchap_secret_file = /etc/cachedisk/media-chap.txt\n",
+                "mount_users = alice\n",
+            );
+            let l = read(&linux).unwrap();
+            assert_eq!((l.backend.id(), nas_login(&l)), (c.backend.id(), nas_login(&c)));
+        }
         // A drive without the NAS login (Windows logs in by itself), and a
         // file for tests.
         let c = read("nas_serial = 0123456789abcdef\ncache_path = c.bin\nnas_wait = 5").unwrap();
