@@ -448,7 +448,16 @@ impl Served {
             #[cfg(target_os = "linux")]
             Frontend::Nbd => {
                 let nbd = crate::nbd::Nbd::attach(engine.clone(), cfg)?;
-                info!("serving the disk as {} (backend {})", nbd.device(), nbd.backend());
+                info!(
+                    "serving the disk as {} (backend {}){}",
+                    nbd.device(),
+                    nbd.backend(),
+                    match nbd.direct_reads() {
+                        None => String::new(),
+                        Some(0) => ", cache hits read directly".into(),
+                        Some(n) => format!(", cache hits read directly ({n} at most per connection)"),
+                    }
+                );
                 Ok(Served::Nbd(nbd))
             }
             #[cfg(not(target_os = "linux"))]

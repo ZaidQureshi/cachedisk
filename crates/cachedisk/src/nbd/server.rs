@@ -12,6 +12,7 @@
 //! fails: the kernel turns any error reply into an I/O error for the file
 //! system above, with no retry of its own.
 
+use super::direct::Direct;
 use super::qos::CpuLatency;
 use crate::outbox::{self, Outbox, Reply};
 use cachedisk_engine::align::{AlignedBuf, BufPool};
@@ -81,29 +82,33 @@ pub(crate) struct Tuning {
     pub send_buffer: Option<usize>,
     /// Told of every request, to keep the CPUs awake while they come.
     pub qos: Option<Arc<CpuLatency>>,
+    /// Reads the read cache holds entirely are read straight from the cache
+    /// file, at most this many at once on each connection (0: no limit);
+    /// `None`: every read goes to the workers.
+    pub direct: Option<usize>,
 }
 
 impl Default for Tuning {
     fn default() -> Tuning {
-        Tuning { workers: 2, batching: true, send_buffer: None, qos: None }
+        Tuning { workers: 2, batching: true, send_buffer: None, qos: None, direct: None }
     }
 }
 
-struct Request {
+pub(super) struct Request {
     /// The connection it came on, which its reply goes back on.
-    conn: usize,
-    cmd: u16,
-    flags: u16,
-    cookie: [u8; 8],
-    from: u64,
-    len: u32,
+    pub conn: usize,
+    pub cmd: u16,
+    pub flags: u16,
+    pub cookie: [u8; 8],
+    pub from: u64,
+    pub len: u32,
     /// A write's data.
-    data: Option<AlignedBuf>,
-    received: Instant,
+    pub data: Option<AlignedBuf>,
+    pub received: Instant,
 }
 
 #[derive(Default)]
-struct Counters {
+pub(super) struct Counters {
     commands: AtomicU64,
     command_ns: AtomicU64,
     queued_ns: AtomicU64,
@@ -111,11 +116,17 @@ struct Counters {
     read_queued_ns: AtomicU64,
     errors: AtomicU64,
     holds: AtomicU64,
+    /// Reads answered straight from the cache file, not counted in
+    /// `commands`, and the time from planning each to its reply.
+    pub direct_reads: AtomicU64,
+    pub direct_ns: AtomicU64,
+    /// Reads that went to the workers because `direct` were in flight.
+    pub direct_full: AtomicU64,
 }
 
 /// What the connections' senders report back: requests answered, and the
 /// read buffers they no longer need.
-struct Replied {
+pub(super) struct Replied {
     /// Requests taken and not yet answered.
     in_flight: AtomicUsize,
     small: BufPool,
@@ -124,12 +135,17 @@ struct Replied {
 
 impl Replied {
     /// A buffer for a read of `len` bytes.
-    fn take(&self, len: usize) -> AlignedBuf {
+    pub(super) fn take(&self, len: usize) -> AlignedBuf {
         if len <= SMALL_READ {
             self.small.take(len)
         } else {
             self.large.take(len)
         }
+    }
+
+    /// A request taken that will not be answered: its connection is ending.
+    pub(super) fn not_answered(&self) {
+        self.in_flight.fetch_sub(1, Relaxed);
     }
 }
 
@@ -148,18 +164,18 @@ impl outbox::Done for Replied {
     }
 }
 
-struct Conn {
+pub(super) struct Conn {
     sock: UnixStream,
-    out: Outbox,
+    pub out: Outbox,
     requests: AtomicU64,
 }
 
-struct Shared {
-    engine: Arc<Engine>,
-    conns: Vec<Conn>,
-    reads: WorkQueue<Request>,
+pub(super) struct Shared {
+    pub engine: Arc<Engine>,
+    pub conns: Vec<Conn>,
+    pub reads: WorkQueue<Request>,
     others: WorkQueue<Request>,
-    replied: Arc<Replied>,
+    pub replied: Arc<Replied>,
     /// Of the requests in flight, the ones waiting for the NAS.
     held: AtomicUsize,
     /// Bytes of write data waiting for a worker, and its condition.
@@ -170,13 +186,19 @@ struct Shared {
     /// Write data buffers.
     bufs: BufPool,
     qos: Option<Arc<CpuLatency>>,
-    n: Counters,
+    pub n: Counters,
+    /// Each connection's direct reads, when they are on.
+    direct: Vec<Option<Direct>>,
 }
 
 /// The server of a device's connections.
 pub(crate) struct Server {
     shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
+    /// The connections' reader threads, their completion threads (direct
+    /// reads) and the workers: stopped in that order.
+    receivers: Vec<JoinHandle<()>>,
+    completers: Vec<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl Server {
@@ -200,6 +222,19 @@ impl Server {
             let out = Outbox::new(s.try_clone()?, tuning.batching, replied.clone());
             conns.push(Conn { sock: s.try_clone()?, out, requests: AtomicU64::new(0) });
         }
+        let mut direct: Vec<Option<Direct>> = socks.iter().map(|_| None).collect();
+        if let Some(max) = tuning.direct {
+            for d in &mut direct {
+                match Direct::open(&engine, max) {
+                    Ok(o) => *d = Some(o),
+                    Err(why) => {
+                        warn!("NBD reads of cache hits go to the workers: {why}");
+                        direct = socks.iter().map(|_| None).collect();
+                        break;
+                    }
+                }
+            }
+        }
         let shared = Arc::new(Shared {
             engine,
             conns,
@@ -213,19 +248,44 @@ impl Server {
             bufs: BufPool::new(256, 8 << 20),
             qos: tuning.qos.clone(),
             n: Counters::default(),
+            direct,
         });
-        let mut threads = Vec::new();
+        let mut server =
+            Server { shared: shared.clone(), receivers: Vec::new(), completers: Vec::new(), workers: Vec::new() };
         let spawn = |name: String, f: Box<dyn FnOnce() + Send>| thread::Builder::new().name(name).spawn(f);
-        for (i, sock) in socks.into_iter().enumerate() {
-            let sh = shared.clone();
-            threads.push(spawn(format!("nbd-rx-{i}"), Box::new(move || receive(&sh, i, sock)))?);
+        let started = (|| {
+            for i in 0..tuning.workers.max(1) * 2 {
+                let sh = shared.clone();
+                let (name, reads) = if i % 2 == 0 { ("nbd-read", true) } else { ("nbd-exec", false) };
+                let q = Box::new(move || work(&sh, if reads { &sh.reads } else { &sh.others }));
+                server.workers.push(spawn(name.into(), q)?);
+            }
+            for i in 0..socks.len() {
+                if shared.direct[i].is_some() {
+                    let sh = shared.clone();
+                    let run = Box::new(move || sh.direct[i].as_ref().expect("checked above").run(&sh));
+                    server.completers.push(spawn(format!("nbd-direct-{i}"), run)?);
+                }
+            }
+            for (i, sock) in socks.into_iter().enumerate() {
+                let sh = shared.clone();
+                server.receivers.push(spawn(format!("nbd-rx-{i}"), Box::new(move || receive(&sh, i, sock)))?);
+            }
+            Ok(())
+        })();
+        match started {
+            Ok(()) => Ok(server),
+            Err(e) => {
+                server.stop("a thread did not start");
+                Err(e)
+            }
         }
-        for i in 0..tuning.workers.max(1) * 2 {
-            let sh = shared.clone();
-            let (name, reads) = if i % 2 == 0 { ("nbd-read", true) } else { ("nbd-exec", false) };
-            threads.push(spawn(name.into(), Box::new(move || work(&sh, if reads { &sh.reads } else { &sh.others })))?);
-        }
-        Ok(Server { shared, threads })
+    }
+
+    /// The most direct reads in flight on each connection (0: no limit),
+    /// when reads of cache hits go straight to the cache file.
+    pub(crate) fn direct_reads(&self) -> Option<usize> {
+        self.shared.direct.first().and_then(Option::as_ref).map(Direct::max)
     }
 
     /// Why the connections ended, once one has.
@@ -247,7 +307,9 @@ impl Server {
             queued_ns: n.queued_ns.load(Relaxed),
             reads: n.reads.load(Relaxed),
             read_queued_ns: n.read_queued_ns.load(Relaxed),
-            ..TargetStats::default()
+            direct_reads: n.direct_reads.load(Relaxed),
+            direct_ns: n.direct_ns.load(Relaxed),
+            direct_full: n.direct_full.load(Relaxed),
         }
     }
 
@@ -275,7 +337,15 @@ impl Server {
     pub(crate) fn stop(mut self, why: &str) {
         self.shared.end(why);
         self.shared.shutdown();
-        for t in self.threads.drain(..) {
+        // Readers first: once they have gone, no direct read starts, and the
+        // completion threads can wait for the last ones to end.
+        for t in self.receivers.drain(..) {
+            let _ = t.join();
+        }
+        for d in self.shared.direct.iter().flatten() {
+            d.stop();
+        }
+        for t in self.completers.drain(..).chain(self.workers.drain(..)) {
             let _ = t.join();
         }
         let (requests, replies, rounds) = self.connection_counts();
@@ -291,7 +361,7 @@ impl Server {
 }
 
 impl Shared {
-    fn end(&self, why: &str) {
+    pub(super) fn end(&self, why: &str) {
         let mut e = lock(&self.ended);
         if e.is_none() {
             debug!("NBD connection ended: {why}");
@@ -303,10 +373,15 @@ impl Shared {
         self.queued_cv.notify_all();
     }
 
-    fn shutdown(&self) {
+    pub(super) fn shutdown(&self) {
         for c in &self.conns {
             let _ = c.sock.shutdown(Shutdown::Both);
         }
+    }
+
+    /// The connections are ending (or have ended).
+    pub(super) fn ending(&self) -> bool {
+        lock(&self.ended).is_some()
     }
 
     /// Runs `op`, holding the request while the NAS is away for now.
@@ -382,7 +457,7 @@ fn name(cmd: u16) -> &'static str {
     }
 }
 
-fn reply_head(cookie: &[u8; 8], error: u32) -> [u8; REPLY_LEN] {
+pub(super) fn reply_head(cookie: &[u8; 8], error: u32) -> [u8; REPLY_LEN] {
     let mut h = [0u8; REPLY_LEN];
     h[0..4].copy_from_slice(&REPLY_MAGIC.to_be_bytes());
     h[4..8].copy_from_slice(&error.to_be_bytes());
@@ -442,10 +517,13 @@ fn receive(sh: &Shared, conn: usize, sock: UnixStream) {
         }
         sh.replied.in_flight.fetch_add(1, Relaxed);
         sh.conns[conn].requests.fetch_add(1, Relaxed);
-        if cmd == CMD_READ {
-            sh.reads.push(req);
-        } else {
+        if cmd != CMD_READ {
             sh.others.push(req);
+        } else if let Some(req) = match &sh.direct[conn] {
+            Some(d) => d.start(sh, req),
+            None => Some(req),
+        } {
+            sh.reads.push(req);
         }
     };
     sh.end(&why);
@@ -495,8 +573,10 @@ fn work(sh: &Shared, q: &WorkQueue<Request>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cachedisk_engine::{FixedNas, ImageParams, MemStorage, Options, Storage, Uuid};
+    use cachedisk_engine::format::IMAGE_DATA_OFFSET;
+    use cachedisk_engine::{FileStorage, FixedNas, HitEnd, ImageParams, MemStorage, Options, Storage, Uuid};
     use std::io::Write;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering::SeqCst;
 
     const SIZE: u64 = 64 << 20;
@@ -740,6 +820,260 @@ mod tests {
         assert_eq!((c, err), (1, EIO));
         assert!(t.elapsed() >= Duration::from_millis(1000), "{:?}", t.elapsed());
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        s.stop("test over");
+    }
+
+    /// A fresh directory for one test's files.
+    fn test_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cachedisk-nbd-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// `len` bytes that differ from block to block.
+    fn random(len: usize) -> Vec<u8> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut v = Vec::with_capacity(len);
+        while v.len() < len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        v.truncate(len);
+        v
+    }
+
+    /// An engine whose cache is a file in `dir` (no write log), so that reads
+    /// of cache hits can be read straight from it, on a NAS holding `data`.
+    /// Also the cache file's path.
+    fn file_engine(dir: &Path, data: &[u8]) -> (Arc<Engine>, PathBuf) {
+        let nas = Arc::new(MemStorage::new(SIZE + IMAGE_DATA_OFFSET, 4096));
+        let p = ImageParams {
+            image_uuid: Uuid::from_random([7; 16]),
+            virtual_size: None,
+            label: "t".into(),
+            discard: false,
+        };
+        cachedisk_engine::format_image(&*nas, &p).unwrap();
+        nas.write_at(IMAGE_DATA_OFFSET, data).unwrap();
+        let path = dir.join("cache");
+        let ssd = Arc::new(FileStorage::create(&path, 128 << 20, 4096).unwrap());
+        cachedisk_engine::create_cache(&*ssd, Uuid::from_random([9; 16])).unwrap();
+        let (e, _) = Engine::open_device(Arc::new(FixedNas(nas as Arc<dyn Storage>)), ssd, Options::default()).unwrap();
+        let e = Arc::new(e);
+        e.start().unwrap();
+        (e, path)
+    }
+
+    /// A server of `n` connections on `e`.
+    fn serve(e: &Arc<Engine>, n: usize, tuning: Tuning) -> (Vec<Kernel>, Server) {
+        let (mut ks, mut ours) = (Vec::new(), Vec::new());
+        for _ in 0..n {
+            let (k, o) = UnixStream::pair().unwrap();
+            ks.push(Kernel { s: k });
+            ours.push(o);
+        }
+        (ks, Server::start(e.clone(), ours, tuning).unwrap())
+    }
+
+    /// Waits for every request to be answered and counted.
+    fn settle(s: &Server) {
+        let t = Instant::now();
+        while s.in_flight() != (0, 0) && t.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(s.in_flight(), (0, 0));
+    }
+
+    /// Whether this system lets the server read the cache file through an
+    /// io_uring; some containers forbid it, and then the workers read.
+    fn direct_reads_allowed(s: &Server) -> bool {
+        if s.direct_reads().is_none() {
+            eprintln!("io_uring is not available here: the direct reads were not tested");
+            return false;
+        }
+        true
+    }
+
+    #[test]
+    fn reads_wholly_in_the_cache_are_read_straight_from_the_cache_file() {
+        const PART: u64 = 2 << 20;
+        const READ: u64 = 64 << 10;
+        let dir = test_dir("direct");
+        let data = Arc::new(random(6 << 20));
+        let (e, _) = file_engine(&dir, &data);
+        let (ks, s) = serve(&e, 3, Tuning { direct: Some(16), ..Tuning::default() });
+        if !direct_reads_allowed(&s) {
+            s.stop("test over");
+            return;
+        }
+        assert_eq!(s.direct_reads(), Some(16));
+        // Each connection reads its own part twice: the first time from the
+        // NAS (the workers fill the cache), the second from the cache file.
+        // All three at once; each reply comes on its own connection.
+        let threads: Vec<_> = ks
+            .into_iter()
+            .enumerate()
+            .map(|(c, mut k)| {
+                let data = data.clone();
+                thread::spawn(move || {
+                    for round in 0..2u64 {
+                        for i in 0..PART / READ {
+                            let cookie = ((c as u64) << 32) | (round << 16) | i;
+                            k.send(CMD_READ, 0, cookie, c as u64 * PART + i * READ, &[], READ as u32);
+                        }
+                        for _ in 0..PART / READ {
+                            let (cookie, err, d) = k.reply(READ as usize);
+                            assert_eq!((cookie >> 32, (cookie >> 16) & 0xffff, err), (c as u64, round, 0));
+                            let at = (c as u64 * PART + (cookie & 0xffff) * READ) as usize;
+                            assert!(d == data[at..at + READ as usize], "read at {at}, round {round}");
+                        }
+                    }
+                    k
+                })
+            })
+            .collect();
+        let mut ks: Vec<Kernel> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        settle(&s);
+        let t = s.stats();
+        assert!(t.direct_reads > 0, "no read was read directly");
+        assert_eq!(t.direct_reads + t.reads, 3 * 2 * PART / READ, "every read was answered once");
+        assert_eq!(t.commands, t.reads, "direct reads are not counted as commands");
+        // One read of many pieces, and one not in whole 4 KiB blocks (the
+        // workers read that).
+        let k = &mut ks[0];
+        let before = s.stats();
+        k.send(CMD_READ, 0, 7, 0, &[], 2 << 20);
+        let (c, err, d) = k.reply(2 << 20);
+        assert!((c, err) == (7, 0) && d == data[..2 << 20]);
+        k.send(CMD_READ, 0, 8, 512, &[], 1024);
+        let (c, err, d) = k.reply(1024);
+        assert!((c, err) == (8, 0) && d == data[512..1536]);
+        settle(&s);
+        let t = s.stats().since(&before);
+        assert_eq!((t.direct_reads, t.reads), (1, 1));
+        s.stop("test over");
+        let t = Instant::now();
+        e.close().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5), "a direct read was left planned");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_past_the_limit_go_to_the_workers() {
+        let dir = test_dir("direct-limit");
+        let data = random(4 << 20);
+        let (e, _) = file_engine(&dir, &data);
+        let (mut ks, s) = serve(&e, 1, Tuning { direct: Some(1), ..Tuning::default() });
+        if !direct_reads_allowed(&s) {
+            s.stop("test over");
+            return;
+        }
+        let k = &mut ks[0];
+        k.send(CMD_READ, 0, 1, 0, &[], 4 << 20);
+        assert!(k.reply(4 << 20).2 == data);
+        settle(&s);
+        let before = s.stats();
+        // Many at once, at most one of them read directly at a time.
+        for i in 0..512u64 {
+            k.send(CMD_READ, 0, i, (i * 7 % 1024) * 4096, &[], 4096);
+        }
+        for _ in 0..512 {
+            let (i, err, d) = k.reply(4096);
+            let at = ((i * 7 % 1024) * 4096) as usize;
+            assert!(err == 0 && d == data[at..at + 4096], "read {i}");
+        }
+        settle(&s);
+        let t = s.stats().since(&before);
+        assert!(t.direct_reads > 0, "no read was read directly");
+        assert_eq!(t.direct_reads + t.reads, 512);
+        s.stop("test over");
+        e.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_cache_read_is_answered_from_the_nas() {
+        let dir = test_dir("direct-fail");
+        let data = random(4 << 20);
+        let (e, path) = file_engine(&dir, &data);
+        let (mut ks, s) = serve(&e, 1, Tuning { direct: Some(16), ..Tuning::default() });
+        if !direct_reads_allowed(&s) {
+            s.stop("test over");
+            return;
+        }
+        let k = &mut ks[0];
+        k.send(CMD_READ, 0, 1, 0, &[], 1 << 20);
+        assert!(k.reply(1 << 20).2 == data[..1 << 20]);
+        settle(&s);
+        // Cut the cache file where the block at 512 KiB is: reading it fails.
+        let mut pieces = Vec::new();
+        let plan = e.plan_hits(512 << 10, 4096, &mut pieces).expect("the block is cached");
+        let cut = pieces[0].dev_off;
+        e.finish_hits(plan, HitEnd::Dropped);
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(cut).unwrap();
+        let (before, engine_before) = (s.stats(), e.stats());
+        k.send(CMD_READ, 0, 2, 512 << 10, &[], 4096);
+        let (c, err, d) = k.reply(4096);
+        assert!((c, err) == (2, 0) && d == data[512 << 10..(512 << 10) + 4096], "the NAS's data");
+        settle(&s);
+        let (t, n) = (s.stats().since(&before), e.stats().since(&engine_before));
+        assert_eq!((t.direct_reads, t.reads, t.commands), (0, 1, 1), "the workers answered it");
+        assert_eq!(n.ssd_read_errors, 1);
+        assert!(n.miss_bytes >= 4096, "read from the NAS");
+        assert_eq!(s.errors_and_holds().0, 0, "no error went to the kernel");
+        s.stop("test over");
+        e.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stop_with_direct_reads_in_flight_ends_them_all() {
+        let dir = test_dir("direct-stop");
+        let data = random(4 << 20);
+        let (e, _) = file_engine(&dir, &data);
+        let (mut ks, s) = serve(&e, 2, Tuning { direct: Some(0), ..Tuning::default() });
+        if !direct_reads_allowed(&s) {
+            s.stop("test over");
+            return;
+        }
+        assert_eq!(s.direct_reads(), Some(0));
+        ks[0].send(CMD_READ, 0, 1, 0, &[], 4 << 20);
+        assert!(ks[0].reply(4 << 20).2 == data);
+        // Far more replies than the sockets hold, none of them taken: the
+        // senders block, and reads keep starting behind them.
+        for k in &mut ks {
+            for i in 0..1024u64 {
+                k.send(CMD_READ, 0, i, (i % 64) * (64 << 10), &[], 64 << 10);
+            }
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert!(s.stats().direct_reads > 0);
+        let t = Instant::now();
+        s.stop("test over");
+        e.close().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}: a direct read was left planned", t.elapsed());
+        drop(ks);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn without_a_cache_file_every_read_goes_to_the_workers() {
+        let (e, _nas) = engine(Options::default());
+        let (mut ks, s) = serve(&e, 1, Tuning { direct: Some(16), ..Tuning::default() });
+        assert_eq!(s.direct_reads(), None);
+        let k = &mut ks[0];
+        let data = random(256 << 10);
+        k.send(CMD_WRITE, 0, 1, 0, &data, data.len() as u32);
+        assert_eq!(k.reply(0).1, 0);
+        for i in 2..4 {
+            k.send(CMD_READ, 0, i, 0, &[], data.len() as u32);
+            assert!(k.reply(data.len()).2 == data);
+        }
+        settle(&s);
+        assert_eq!((s.stats().direct_reads, s.stats().reads), (0, 2));
         s.stop("test over");
     }
 }

@@ -11,7 +11,7 @@
 
 pub mod logging;
 
-mod aio;
+pub mod aio;
 pub mod chap;
 pub mod conn;
 pub mod device;
