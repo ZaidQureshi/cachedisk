@@ -229,7 +229,8 @@ test): it fills the SSD cache, then for each setting restarts serve and
 reads all of the data once with fio from the raw device, with 1, 8 and 32
 threads, after emptying macOS's file cache. It needs root, fio and jq
 (`brew install fio jq`). On GitHub's macOS 26 runners (3 cores, a slow
-virtual disk) 32 workers were no faster than the default 8: 1 MiB
-sequential reads 1.28 times, random reads from 8 threads 0.95 times and
-from 32 threads 0.86 times (3 rounds), with the disk the limit and the
-NFS client keeping about 10 reads in flight.
+virtual disk) 32 workers were no faster than the default 8: in two runs
+of 3 rounds, 1 MiB sequential reads 1.28 and 0.69 times, random reads
+from 8 threads 0.95 and 1.03 times and from 32 threads 0.86 and 0.70
+times, with the disk the limit and the NFS client keeping about 10 reads
+in flight.

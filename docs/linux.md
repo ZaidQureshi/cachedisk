@@ -325,11 +325,15 @@ defaults suit most machines:
   between. The connection's thread hands the kernel the reads of every
   request it has taken in, in one system call, and the replies of the
   reads that end together go out in one call too. `direct_reads_max`
-  limits how many are in flight on a connection (0, no limit, by default
-  on Linux); past it reads go to the workers, as do all of them where
-  io_uring is missing or forbidden (some containers forbid it; serve says
-  so when it starts). The statistics lines count these reads as `direct
-  reads`.
+  limits how many are in flight on a connection (16 by default); past it
+  reads go to the workers, as do all of them where io_uring is missing or
+  forbidden (some containers forbid it; serve says so when it starts). A
+  read of more than 64 KiB is read directly only while at most one other
+  request is in flight: with more, the workers send large replies faster,
+  each copying its own into the socket, where one thread of the
+  connection's would copy them all. The statistics lines count these reads
+  as `direct reads`, and the large ones left to the workers as `large ones
+  to the workers with others in flight`.
 
 `nbd_connections = 4` (the default is 1) gives the kernel four sockets
 instead of one, each with its own receiving thread. Programs that read
@@ -355,16 +359,38 @@ before direct reads:
 | 1 MiB sequential, 4 jobs at queue depth 8 | 1,922 MiB/s | 5,019 MiB/s | 6,115 MiB/s | 6,499 MiB/s |
 | 1 MiB sequential through the page cache | 1,005 MiB/s | 2,316 MiB/s | 2,307 MiB/s | 2,908 MiB/s |
 
+Direct reads off and on, on the same machine in one run (averages of 3
+rounds):
+
+| Test | `direct_reads = no` | Defaults, with direct reads |
+|---|---|---|
+| 4 KiB random, queue depth 4 | 53,931 IOPS | 55,190 IOPS |
+| 4 KiB random, queue depth 32 | 251,757 IOPS | 255,627 IOPS |
+| 4 KiB random, 4 jobs at queue depth 32 | 306,089 IOPS | 390,911 IOPS |
+| 1 MiB sequential, queue depth 8 | 4,806 MiB/s | 4,605 MiB/s |
+| 1 MiB sequential, 4 jobs at queue depth 8 | 4,988 MiB/s | 4,987 MiB/s |
+| 1 MiB sequential through the page cache | 2,258 MiB/s | 3,344 MiB/s |
+
+With direct reads serve used about 30% less CPU for 4 KiB reads at queue
+depth 4 and 32 (66% of a core against 92%, 272% against 380%). An earlier
+run with no limit per connection and every large read read directly got
+330,908 IOPS from the 4 jobs and lost about 30% on 1 MiB reads (3,546 MiB/s
+at queue depth 8), hence the limit of 16 and the rule for large reads.
+
 Direct reads against the workers, on a 4-core virtual machine with the
 cache on a block device in memory (read with direct I/O), from a client
-that keeps a number of 4 KiB reads in flight on one connection (2 rounds
-of 3 seconds): about the same at queue depth 1, 3% more reads at queue
-depth 4 with 16% less CPU, 1.47 times the reads at 32 and 1.66 times at
-128; 1 MiB reads at queue depth 8, 16% more. With the old limit of 16 in
-flight per connection, queue depth 128 got only 1.1 times. This test runs
-inside serve's own tests, by hand: `BENCH_CACHE=/dev/loop0 cargo test -p
-cachedisk --release bench_cached_reads -- --ignored --nocapture` (its
-settings are in its comment).
+that keeps a number of 4 KiB reads in flight on one connection (3 rounds
+of 3 seconds): about the same at queue depth 1, 10% more reads at queue
+depth 4 with 11% less CPU, 1.36 times the reads at 32 and 1.08 times at
+128. There, with few cores, no limit (`direct_reads_max = 0`) did better
+at depth, 1.66 times at 32 and 1.63 times at 128, while on the 20-core
+machine above the limit of 16 did better (390,911 IOPS from the 4 jobs
+against 330,908 with no limit): with cores to spare, the workers add to
+the direct reads. 1 MiB reads at queue depth 8 go to the workers (the rule
+for large reads) and are as fast as before. This test runs inside serve's
+own tests, by hand: `BENCH_CACHE=/dev/loop0 cargo test -p cachedisk
+--release bench_cached_reads -- --ignored --nocapture` (its settings are
+in its comment).
 
 `scripts/speed-linux.sh` measures a machine the same way and compares
 settings side by side (`VARIANTS`, in the script's header).

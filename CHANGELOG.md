@@ -8,13 +8,16 @@
   thread, with no read worker in between; the connection's thread hands
   the kernel the reads of all the requests it has taken in with one
   system call, and the replies of reads that end together go out in one
-  call. On by default (`direct_reads`), with no limit per connection on
-  Linux (`direct_reads_max = 0`; Windows keeps 16). Where io_uring is
-  missing or forbidden the workers read, as before. Against the workers
-  on a 4-core virtual machine (cache on a block device in memory, one
-  connection): 4 KiB reads about the same at queue depth 1 to 4, with
-  less CPU, 1.47 times as many at queue depth 32 and 1.66 times at 128;
-  1 MiB reads 16% faster.
+  call. On by default (`direct_reads`), at most 16 in flight per
+  connection, as on Windows (`direct_reads_max`); a read of more than
+  64 KiB is read directly only while at most one other request is in
+  flight, since with more the workers send large replies faster. Where
+  io_uring is missing or forbidden the workers read, as before. On a
+  20-core Arm machine with an NVMe SSD (fio, averages of 3 rounds),
+  against `direct_reads = no`: 4 KiB reads from 4 jobs at queue depth 32,
+  390,911/s against 306,089; 1 MiB reads through the page cache,
+  3,344 MiB/s against 2,258; 4 KiB reads at queue depth 4 and 32, 2% more
+  with about 30% less CPU; 1 MiB reads with direct I/O about the same.
 - macOS: `scripts/speed-macos.sh` measures reads of cached data through
   the drive and compares settings. On GitHub's Macs 32 workers were no
   faster than 8, which stays the default.
