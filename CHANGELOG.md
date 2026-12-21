@@ -54,6 +54,9 @@
   holds data unless given `--yes-destroy-data`, and writes zeros where it
   wrote at the end. The iSCSI, disk and file backends pass it; whoever
   writes another backend runs it until it passes.
+- Guides: [docs/backends.md](docs/backends.md) (the backends, their
+  settings, `backend-check`, and how to write a backend) and
+  [docs/disk.md](docs/disk.md) (a drive on a disk of the same computer).
 - Messages and the status file of a drive on a disk say "disk partition"
   and "disk" where a NAS drive's say "NAS volume" and "NAS". On Linux,
   the service of a drive on a disk does not wait for the network.
