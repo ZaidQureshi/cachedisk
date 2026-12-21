@@ -868,6 +868,28 @@ mod tests {
         let (id, undo) = reach(&pick("whole:"));
         println!("whole: {}", blank_ends(id));
         assert!(picks(&view())[0].starts_with("keep:"), "it is listed as cachedisk's");
+        // Opened again while this process holds it, as the engine does after
+        // an I/O error (it keeps its last handle meanwhile): a handle on the
+        // same open file, and the partition stays this process's alone.
+        {
+            use crate::backend::Backend;
+            let (dev, _) = super::super::Disk::new(id, IoMode::Handles(1)).device(None).unwrap();
+            let a = dev.open().unwrap();
+            let b = dev.open().expect("opened again while the first handle lives");
+            b.write_at(0, &[5u8; 4096]).unwrap();
+            let mut back = vec![0u8; 4096];
+            a.read_at(0, &mut back).unwrap();
+            assert!(back.iter().all(|&x| x == 5), "both handles are on the same partition");
+            assert!(sys::open(id, IoMode::Handles(1)).is_err(), "nothing else opens it meanwhile");
+            drop(a);
+            b.read_at(0, &mut back).unwrap();
+            assert!(sys::open(id, IoMode::Handles(1)).is_err(), "the second handle holds it alone");
+            drop(b);
+            let c = dev.open().expect("opened afresh once both are gone");
+            c.write_at(0, &[0u8; 4096]).unwrap();
+            drop((c, dev));
+            assert!(sys::open(id, IoMode::Handles(1)).is_ok(), "nothing holds it any more");
+        }
         undo_all(undo, id);
 
         // Free space on the GPT left behind.

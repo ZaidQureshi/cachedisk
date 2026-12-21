@@ -4,7 +4,7 @@
 //! its disk's own partition table. A drive on macOS is set up by hand.
 
 use super::gpt::{self, Guid};
-use super::{Opened, PARTITION_TYPE};
+use super::{Held, Opened, PARTITION_TYPE};
 use crate::admin::fmt_size;
 use cachedisk_engine::align::AlignedBuf;
 use cachedisk_engine::{unix, IoMode, Storage};
@@ -80,16 +80,28 @@ fn info(id: Guid) -> Result<Info, String> {
     Ok(i)
 }
 
-pub(super) fn open(id: Guid, _io: IoMode) -> Result<Opened, String> {
+pub(super) fn open(id: Guid, io: IoMode) -> Result<Opened, String> {
+    open_with(id, io, None)
+}
+
+/// As [`open`], with the handle this process may hold on the partition
+/// still: a new handle on its open file, if it is still the partition's.
+pub(super) fn open_with(id: Guid, _io: IoMode, held: Option<&Held>) -> Result<Opened, String> {
     let i = info(id)?;
     let node = format!("/dev/r{}", i.id);
     // Exclusive from here on: nothing else reads or writes it while the
     // checks run.
     let trim = i.solid_state != Some(false);
-    let part = unix::open_partition(node.as_ref(), trim).map_err(|e| format!("cannot open {node}: {e}"))?;
     // Where the partition starts, as its driver says: compared below with
     // the whole disk's table.
-    let base = part.base.ok_or_else(|| format!("{node}: its driver does not say where it starts"))?;
+    let (storage, base, same) = match held.and_then(|h| Some((h.again(node.as_ref())?, h.base?))) {
+        Some((s, base)) => (s, base, true),
+        None => {
+            let part = unix::open_partition(node.as_ref(), trim).map_err(|e| format!("cannot open {node}: {e}"))?;
+            let base = part.base.ok_or_else(|| format!("{node}: its driver does not say where it starts"))?;
+            (part.storage, base, false)
+        }
+    };
     let whole = format!("/dev/r{}", i.whole);
     let f = File::open(&whole).map_err(|e| format!("cannot read {whole}: {e}"))?;
     let (size, sector) = unix::block_device_size(&f).map_err(|e| format!("{whole}: {e}"))?;
@@ -111,7 +123,7 @@ pub(super) fn open(id: Guid, _io: IoMode) -> Result<Opened, String> {
             e.type_guid
         ));
     }
-    if e.range(sector as u64) != (base, part.storage.size()) {
+    if e.range(sector as u64) != (base, storage.size()) {
         return Err(format!(
             "the partition table of {whole} places the partition {id} elsewhere than {node} is: refusing it"
         ));
@@ -122,17 +134,20 @@ pub(super) fn open(id: Guid, _io: IoMode) -> Result<Opened, String> {
         None => "disk",
     };
     let desc = format!(
-        "{node}, on {} ({}{kind}), {}, {}-byte sectors",
+        "{node}, on {} ({}{kind}), {}, {}-byte sectors{}",
         i.whole,
         [i.media.as_str(), i.bus.as_str()]
             .iter()
             .filter(|s| !s.is_empty())
             .map(|s| format!("{s} "))
             .collect::<String>(),
-        fmt_size(part.storage.size()),
-        part.sector
+        fmt_size(storage.size()),
+        storage.sector_size(),
+        if same { ", on the open file this process held" } else { "" }
     );
-    Ok(Opened { storage: Arc::new(part.storage), desc, rotational: i.solid_state.map(|s| !s) })
+    let file = Arc::new(storage);
+    let held = Held::new(&file, node.as_ref(), true, Some(base));
+    Ok(Opened { storage: file, desc, rotational: i.solid_state.map(|s| !s), held })
 }
 
 #[cfg(test)]

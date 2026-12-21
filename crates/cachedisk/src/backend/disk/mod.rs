@@ -38,11 +38,15 @@ use macos as sys;
 use windows as sys;
 
 use super::{Backend, BackendKind, BackendSetup, Defaults, OpenOptions, Setting, Settings, VolumeId};
+#[cfg(unix)]
+use cachedisk_engine::FileStorage;
 use cachedisk_engine::{IoMode, NasDevice, Storage};
 pub(crate) use gpt::Guid;
 use iscsi_target::info;
 use std::any::Any;
 use std::io;
+#[cfg(unix)]
+use std::sync::Weak;
 use std::sync::{Arc, Mutex};
 
 /// cachedisk's GPT partition type: 1CBECC3D-430E-450E-B7CC-65076847DD58.
@@ -129,6 +133,55 @@ pub(crate) struct Opened {
     pub desc: String,
     /// Whether the disk is a hard disk, if it says.
     pub rotational: Option<bool>,
+    /// The handle, which holds the partition for this process alone while
+    /// it lives.
+    #[cfg(unix)]
+    pub held: Option<Held>,
+}
+
+/// A handle that holds its partition for this process alone (Linux opens it
+/// exclusively, macOS locks it): another open of the partition fails while
+/// the handle lives.
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct Held {
+    file: Weak<FileStorage>,
+    /// The device it opened (`st_rdev`).
+    rdev: u64,
+    /// Linux: whether it does direct I/O.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub direct: bool,
+    /// macOS: where the partition starts, as its driver said.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub base: Option<u64>,
+}
+
+#[cfg(unix)]
+impl Held {
+    /// `file`, opened on `node`.
+    pub fn new(file: &Arc<FileStorage>, node: &std::path::Path, direct: bool, base: Option<u64>) -> Option<Held> {
+        Some(Held { file: Arc::downgrade(file), rdev: rdev(node).ok()?, direct, base })
+    }
+
+    /// Another handle on the same open file, if the handle still lives, is
+    /// on `node`'s device and answers a read. The engine keeps its last
+    /// handle while it opens the device again (after an I/O error on a disk
+    /// that stayed), and a second open of the partition would fail.
+    pub fn again(&self, node: &std::path::Path) -> Option<FileStorage> {
+        let file = self.file.upgrade()?;
+        if rdev(node).ok()? != self.rdev {
+            return None;
+        }
+        let mut first = vec![0u8; file.sector_size() as usize];
+        file.read_at(0, &mut first).ok()?;
+        file.try_clone().ok()
+    }
+}
+
+#[cfg(unix)]
+fn rdev(node: &std::path::Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(node).map(|m| m.rdev())
 }
 
 impl Disk {
@@ -173,7 +226,13 @@ impl Backend for Disk {
 
     fn device(&self, _cache_id: Option<&[u8]>) -> Result<(Arc<dyn NasDevice>, String), String> {
         let o = self.open_now()?;
-        let device = PartitionDevice { partition: self.partition, io: self.io, first: Mutex::new(Some(o.storage)) };
+        let device = PartitionDevice {
+            partition: self.partition,
+            io: self.io,
+            first: Mutex::new(Some(o.storage)),
+            #[cfg(unix)]
+            held: Mutex::new(o.held),
+        };
         Ok((Arc::new(device), o.desc))
     }
 
@@ -207,6 +266,9 @@ struct PartitionDevice {
     io: IoMode,
     /// The first open's handle, handed to the engine's first open.
     first: Mutex<Option<Arc<dyn Storage>>>,
+    /// The last handle handed to the engine.
+    #[cfg(unix)]
+    held: Mutex<Option<Held>>,
 }
 
 impl NasDevice for PartitionDevice {
@@ -214,6 +276,14 @@ impl NasDevice for PartitionDevice {
         if let Some(s) = self.first.lock().unwrap().take() {
             return Ok(s);
         }
+        #[cfg(unix)]
+        let o = {
+            let held = self.held.lock().unwrap().clone();
+            let o = sys::open_with(self.partition, self.io, held.as_ref()).map_err(io::Error::other)?;
+            self.held.lock().unwrap().clone_from(&o.held);
+            o
+        };
+        #[cfg(not(unix))]
         let o = sys::open(self.partition, self.io).map_err(io::Error::other)?;
         info!("opened the disk partition again: {}", o.desc);
         Ok(o.storage)

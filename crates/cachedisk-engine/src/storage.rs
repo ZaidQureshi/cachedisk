@@ -506,6 +506,22 @@ impl FileStorage {
         FileStorage { io, size, sector, aligned, bounce: BufPool::new(32, 16 << 20), trim, flush: FlushMode::Data }
     }
 
+    /// Another handle on the same open files, their descriptors duplicated:
+    /// what the files hold (an exclusive open, a lock) both share, and it
+    /// lasts until the last of them is closed.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        let files = match &self.io {
+            Io::Handles(h) => h.files.iter().map(File::try_clone).collect::<io::Result<Vec<File>>>()?,
+            #[cfg(windows)]
+            Io::Overlapped(_) => {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "a handle for overlapped I/O is not cloned"))
+            }
+        };
+        let mut s = Self::with_io(Io::Handles(Handles::new(files)), self.size, self.sector, self.aligned, self.trim);
+        s.flush = self.flush;
+        Ok(s)
+    }
+
     /// Makes writes durable the way `flush` says instead.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn with_flush(mut self, flush: FlushMode) -> Self {
@@ -722,7 +738,15 @@ mod tests {
         assert!(b.iter().all(|&x| x == 9));
         assert!(f.write_at(100, &b).is_err());
         f.flush().unwrap();
+        // A clone shares the open file, and outlives the first handle.
+        let c = f.try_clone().unwrap();
+        assert_eq!((c.size(), c.sector_size()), (f.size(), f.sector_size()));
         drop(f);
+        c.write_at(0, &[7u8; 4096]).unwrap();
+        c.read_at(8192, &mut b).unwrap();
+        assert!(b.iter().all(|&x| x == 9));
+        c.flush().unwrap();
+        drop(c);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

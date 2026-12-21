@@ -13,7 +13,7 @@
 
 use super::gpt::{self, Guid};
 use super::setup::{DiskView, MakeKind, Making, PartView, PickId, Table};
-use super::{Opened, PARTITION_TYPE};
+use super::{Held, Opened, PARTITION_TYPE};
 use crate::admin::fmt_size;
 use crate::backend::{contents_of, Contents, UndoStep};
 use cachedisk_engine::{unix, IoMode};
@@ -217,33 +217,49 @@ impl DiskFacts {
     }
 }
 
-pub(super) fn open(id: Guid, _io: IoMode) -> Result<Opened, String> {
+pub(super) fn open(id: Guid, io: IoMode) -> Result<Opened, String> {
+    open_with(id, io, None)
+}
+
+/// As [`open`], with the handle this process may hold on the partition
+/// still: a new handle on its open file, if it is still the partition's.
+pub(super) fn open_with(id: Guid, _io: IoMode, held: Option<&Held>) -> Result<Opened, String> {
     let p = locate(id)?;
     check(&p, id)?;
     let facts = disk_facts(&p.disk);
     // Trims go to an SSD that takes them, and not to a hard disk.
     let trim = facts.discard && facts.rotational != Some(true);
-    let part = unix::open_partition(&p.dev, trim).map_err(|e| format!("cannot open {}: {e}", p.dev.display()))?;
+    let (storage, direct, same) = match held.and_then(|h| Some((h.again(&p.dev)?, h.direct))) {
+        Some((s, direct)) => (s, direct, true),
+        None => {
+            let part =
+                unix::open_partition(&p.dev, trim).map_err(|e| format!("cannot open {}: {e}", p.dev.display()))?;
+            (part.storage, part.direct, false)
+        }
+    };
     use cachedisk_engine::Storage;
-    if part.storage.size() != p.size {
+    if storage.size() != p.size {
         return Err(format!(
             "{} opens as {} bytes, and the kernel shows {}: refusing it",
             p.dev.display(),
-            part.storage.size(),
+            storage.size(),
             p.size
         ));
     }
     let desc = format!(
-        "{}, partition {} of /dev/{} ({}), {}, {}-byte sectors{}",
+        "{}, partition {} of /dev/{} ({}), {}, {}-byte sectors{}{}",
         p.dev.display(),
         p.number,
         p.disk,
         facts.describe(),
         fmt_size(p.size),
-        part.sector,
-        if part.direct { "" } else { ", through the page cache" }
+        storage.sector_size(),
+        if direct { "" } else { ", through the page cache" },
+        if same { ", on the open file this process held" } else { "" }
     );
-    Ok(Opened { storage: Arc::new(part.storage), desc, rotational: facts.rotational })
+    let file = Arc::new(storage);
+    let held = Held::new(&file, &p.dev, direct, None);
+    Ok(Opened { storage: file, desc, rotational: facts.rotational, held })
 }
 
 // ------------------------------------------------------------- listing --

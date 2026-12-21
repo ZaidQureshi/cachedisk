@@ -28,9 +28,9 @@
   through the disk only inside the partition, which gets no drive letter
   and no volume; Linux opens it exclusively (`O_EXCL`); macOS opens its
   raw node with an exclusive lock and flushes the disk's own cache
-  (`DKIOCSYNCHRONIZE`). A disk that is pulled out and plugged in again is
-  opened again, as a NAS that comes back; until then, writes wait in the
-  write log as they do for the NAS.
+  (`DKIOCSYNCHRONIZE`). A disk that is pulled out and plugged in again,
+  or that fails requests for a while, is opened again, as a NAS that comes
+  back; until then, writes wait in the write log as they do for the NAS.
 - `cachedisk volumes disk` lists where a drive can go: free space on a
   disk, a disk to be used whole, a partition to be replaced, and the
   partitions of earlier drives, with what each would erase. It never
