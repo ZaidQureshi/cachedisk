@@ -89,7 +89,7 @@ try {
         Proof volumes $na
         Proof rw $na $ours.Offset $ours.Size
         Proof deny $na ($ntfs.Offset + 1MB)
-        Proof trim $na ($ours.Offset + 64MB) 4MB
+        Proof trim $na ($ours.Offset + 64MB) (4MB)
         Proof name $na $ours.PartitionNumber 'cachedisk proof'
         Proof layout $na
         if ((Get-Content "${letter}:\hello.txt") -eq 'neighbour') { Ok 'the neighbour is still mounted with its file after the layout change' } else { Fail 'the neighbour lost its file' }
