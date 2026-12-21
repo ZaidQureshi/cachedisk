@@ -19,8 +19,8 @@
   3,344 MiB/s against 2,258; 4 KiB reads at queue depth 4 and 32, 2% more
   with about 30% less CPU; 1 MiB reads with direct I/O about the same.
 - macOS: `scripts/speed-macos.sh` measures reads of cached data through
-  the drive and compares settings. On GitHub's Macs 32 workers were no
-  faster than 8, which stays the default.
+  the drive and compares settings. On GitHub's Macs 32 workers showed no
+  clear gain over 8, which stays the default.
 - Docs: Windows' worker loopback mode with `iscsi_connections = 4`
   (install.md, Configure). On a Windows 11 PC it made cached reads about
   a third faster than 0.4.0's defaults (4 KiB at QD8 53,731 reads/s
