@@ -1,13 +1,14 @@
 //! Setup commands: list disks, format the NAS volume, create the cache file
 //! and the loopback CHAP secret, and show what is on them.
 
-use crate::config::{Config, NasSource};
+use crate::backend::OpenOptions;
+use crate::config::Config;
 use crate::lock;
 use crate::{parse_size, value};
 use cachedisk_engine::format::{self, ImageState};
 use cachedisk_engine::{
-    create_cache_with_log, discard_cache, format_image, pending_log, release_image, FileStorage, ImageParams,
-    PendingLog, Storage, Uuid,
+    create_cache_with_log, discard_cache, format_image, pending_log, release_image, ImageParams, PendingLog, Storage,
+    Uuid,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -46,6 +47,14 @@ fn fmt_time(unix: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
+/// "NAS volume", as the start of a line: what the drive's backend calls
+/// its volume, with a capital letter.
+pub(crate) fn noun_line(cfg: &Config) -> String {
+    let n = cfg.backend.noun();
+    let mut c = n.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 pub(crate) fn random_uuid() -> Result<Uuid, String> {
     let mut b = [0u8; 16];
     iscsi_target::random::fill(&mut b).map_err(|e| format!("cannot get random bytes: {e}"))?;
@@ -69,72 +78,11 @@ pub(crate) fn parse_args(
     Config::load(Path::new(&config.ok_or("--config FILE is required")?))
 }
 
-/// Opens the NAS volume the configuration names. On Windows the disk is
-/// taken offline first if it is not already; on Linux and macOS cachedisk
-/// logs in to it, with an ISID of its own (not `serve`'s).
+/// Opens the volume the configuration names, through its backend, for a
+/// command that uses it once. `any_bus`: `--any-bus` (see
+/// [`OpenOptions`]).
 pub(crate) fn open_nas(cfg: &Config, any_bus: bool) -> Result<(Arc<dyn Storage>, String), String> {
-    match &cfg.nas {
-        NasSource::Path { path, sector } => {
-            let f = FileStorage::open(path, *sector).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-            let desc = format!("{} ({}, {}-byte sectors)", path.display(), fmt_size(f.size()), sector);
-            Ok((Arc::new(f), desc))
-        }
-        #[cfg(windows)]
-        NasSource::Serial(serial) => {
-            let (f, d) = open_serial_disk(serial, cfg.io, any_bus)?;
-            let desc = format!(
-                "disk {} ({} {}, serial {}, {}, {}-byte sectors)",
-                d.number,
-                d.vendor,
-                d.product,
-                d.serial,
-                fmt_size(d.size),
-                d.sector
-            );
-            Ok((Arc::new(f), desc))
-        }
-        #[cfg(not(windows))]
-        NasSource::Serial(serial) => {
-            let _ = any_bus;
-            crate::nas_iscsi::open_once(cfg, serial)
-        }
-    }
-}
-
-/// Finds the iSCSI disk with this serial number, takes it offline and
-/// clears Windows' read-only mark if needed, and opens it. A disk that
-/// came back after a NAS outage can be marked read-only (Windows' SAN
-/// policy for disks it finds anew).
-#[cfg(windows)]
-pub(crate) fn open_serial_disk(
-    serial: &str,
-    io: cachedisk_engine::IoMode,
-    any_bus: bool,
-) -> Result<(FileStorage, cachedisk_engine::win::DiskInfo), String> {
-    use cachedisk_engine::win;
-    let d = win::find_disk_by_serial(serial).map_err(|e| e.to_string())?;
-    if d.bus_type != win::BUS_TYPE_ISCSI && !any_bus {
-        return Err(format!(
-            "disk {} with serial {serial:?} is not an iSCSI disk (bus type {}); refusing to use it",
-            d.number, d.bus_type
-        ));
-    }
-    if d.read_only || !d.offline {
-        iscsi_target::info!(
-            "{} disk {} so that Windows leaves it alone",
-            match (d.offline, d.read_only) {
-                (false, true) => "taking offline and clearing the read-only mark of",
-                (false, false) => "taking offline",
-                (true, _) => "clearing the read-only mark of",
-            },
-            d.number
-        );
-        win::set_disk_offline_writable(d.number)
-            .map_err(|e| format!("cannot set disk {} offline and writable (run as administrator): {e}", d.number))?;
-    }
-    let f = win::open_disk(d.number, io)
-        .map_err(|e| format!("cannot open disk {} (run as administrator): {e}", d.number))?;
-    Ok((f, d))
+    cfg.backend.open(OpenOptions { any_bus })
 }
 
 pub(crate) fn open_cache(cfg: &Config) -> Result<Arc<dyn Storage>, String> {
@@ -199,9 +147,9 @@ pub fn image_format(args: &[String]) -> Result<(), String> {
         }
         Ok(true)
     })?;
-    let _lock = lock::lock_nas(&cfg)?;
+    let _lock = lock::lock_volume(&cfg)?;
     let (nas, desc) = open_nas(&cfg, any_bus)?;
-    println!("NAS volume: {desc}");
+    println!("{}: {desc}", noun_line(&cfg));
     match format::read_image(&*nas) {
         Ok(ImageState::Formatted { header, .. }) => println!(
             "It holds cachedisk volume {} ({:?}, {}). Formatting destroys it.",
@@ -239,7 +187,7 @@ pub fn image_info(args: &[String]) -> Result<(), String> {
         Ok(false)
     })?;
     let (nas, desc) = open_nas(&cfg, any_bus)?;
-    println!("NAS volume: {desc}");
+    println!("{}: {desc}", noun_line(&cfg));
     match format::read_image(&*nas).map_err(|e| format!("no valid cachedisk header: {e}"))? {
         ImageState::Blank => println!("blank (not formatted)"),
         ImageState::Formatted { header: h, copy } => {
@@ -343,7 +291,7 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
                 // The volume may be tied to the old cache's log; then no other
                 // cache could attach it.
                 let release = || -> Result<_, String> {
-                    let _nas_lock = lock::lock_nas(&cfg)?;
+                    let _nas_lock = lock::lock_volume(&cfg)?;
                     let (nas, _) = open_nas(&cfg, false)?;
                     release_image(&*nas, Some(&sb)).map_err(|e| e.to_string())
                 };
@@ -430,7 +378,7 @@ pub fn cache_discard(args: &[String]) -> Result<(), String> {
         }
         Ok(false)
     })?;
-    let _locks = (lock::lock_nas(&cfg)?, lock::lock_cache(&cfg)?);
+    let _locks = (lock::lock_volume(&cfg)?, lock::lock_cache(&cfg)?);
     let ssd = open_cache(&cfg)?;
     let (_, pending) = pending_log(&*ssd).map_err(|e| format!("no valid cache: {e}"))?;
     if pending.records > 0 {
@@ -442,7 +390,7 @@ pub fn cache_discard(args: &[String]) -> Result<(), String> {
         return Err("nothing was changed; add --yes to drop the cache's contents (and the data above)".into());
     }
     let (nas, desc) = open_nas(&cfg, false)?;
-    println!("NAS volume: {desc}");
+    println!("{}: {desc}", noun_line(&cfg));
     let r = discard_cache(&*nas, &*ssd, random_uuid()?).map_err(|e| format!("cannot discard the cache: {e}"))?;
     println!(
         "Discarded the cache's contents{}. The next serve starts with an empty cache.",
@@ -458,15 +406,10 @@ pub fn cache_discard(args: &[String]) -> Result<(), String> {
 /// mounted.
 pub fn image_grow(args: &[String]) -> Result<(), String> {
     let cfg = parse_args(args, |_, _| Ok(false))?;
-    let _lock = lock::lock_nas(&cfg)?;
-    #[cfg(windows)]
-    if let NasSource::Serial(serial) = &cfg.nas {
-        let d = cachedisk_engine::win::find_disk_by_serial(serial).map_err(|e| e.to_string())?;
-        cachedisk_engine::win::update_disk_size(d.number)
-            .map_err(|e| format!("cannot have Windows read the size of disk {} again: {e}", d.number))?;
-    }
+    let _lock = lock::lock_volume(&cfg)?;
+    cfg.backend.resized()?;
     let (nas, desc) = open_nas(&cfg, false)?;
-    println!("NAS volume: {desc}");
+    println!("{}: {desc}", noun_line(&cfg));
     let (header, copy) = match format::read_image(&*nas).map_err(|e| format!("no valid cachedisk header: {e}"))? {
         ImageState::Blank => return Err("the volume is blank (not formatted)".into()),
         ImageState::Formatted { header, copy } => (header, copy),
@@ -500,9 +443,9 @@ pub fn image_release(args: &[String]) -> Result<(), String> {
         }
         Ok(true)
     })?;
-    let _lock = lock::lock_nas(&cfg)?;
+    let _lock = lock::lock_volume(&cfg)?;
     let (nas, desc) = open_nas(&cfg, any_bus)?;
-    println!("NAS volume: {desc}");
+    println!("{}: {desc}", noun_line(&cfg));
     match format::read_image(&*nas).map_err(|e| format!("no valid cachedisk header: {e}"))? {
         ImageState::Blank => return Err("the volume is blank (not formatted)".into()),
         ImageState::Formatted { header, .. } if header.flags & format::IMAGE_DIRTY == 0 => {

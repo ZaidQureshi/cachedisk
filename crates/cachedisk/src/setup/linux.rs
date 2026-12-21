@@ -10,7 +10,8 @@
 
 use super::*;
 use crate::accounts::{self, Account};
-use crate::config::{Config, NasSource};
+use crate::backend::UndoStep;
+use crate::config::Config;
 use crate::drives::Installed;
 use crate::rootfiles::{check_root_only, must_be_root, write_atomic};
 use crate::status::{self, read_status};
@@ -446,6 +447,8 @@ pub(super) fn allow_mount(r: &NameRequest) -> Result<String, String> {
 enum Undo {
     File(PathBuf),
     Dir(PathBuf),
+    /// The backend's own step.
+    Volume(UndoStep),
     Service(PathBuf),
 }
 
@@ -457,6 +460,7 @@ fn undo(done: Vec<Undo>) {
                     println!("Deleted {}.", p.display());
                 }
             }
+            Undo::Volume(step) => step(),
             Undo::Dir(p) => {
                 if fs::remove_dir(&p).is_ok() {
                     println!("Deleted the folder {}.", p.display());
@@ -493,8 +497,8 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
         return Err(format!("there is a drive called {} already", r.name));
     }
     let configs = configs_of(&installed);
-    let uses = |c: &&Config| matches!(&c.nas, NasSource::Serial(s) if s.eq_ignore_ascii_case(&r.serial));
-    if let Some(c) = configs.iter().find(uses) {
+    let id = r.volume.id();
+    if let Some(c) = configs.iter().find(|c| c.backend.id().same(&id)) {
         return Err(format!("the drive {} uses this volume already", c.name));
     }
     // The cache goes on one of the file systems local-disks lists.
@@ -530,18 +534,17 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
     }
     let cache_dir = cache_folder(&disk.root);
     let cache_path = cache_dir.join(format!("{}-cache.bin", r.name));
-    let nas_secret = dir.join(format!("{}-nas-chap.txt", r.name));
-    if let Some(f) = [&cache_path, &nas_secret].into_iter().find(|f| f.exists()) {
+    let volume = r.volume.settings(dir, &r.name);
+    let volume_files: Vec<&Path> = volume.files.iter().map(|(f, _)| f.as_path()).collect();
+    if let Some(f) = [cache_path.as_path()].into_iter().chain(volume_files.iter().copied()).find(|f| f.exists()) {
         return Err(format!("{} exists already", f.display()));
     }
     let mut text = format!(
         "# Written by cachedisk setup. cachedisk --help lists every setting.\nname = {}\nnames = cachedisk\n\
-         frontend = nbd\nnas_serial = {}\nnas_target = {}\nnas_portal = {}\n",
-        r.name, r.serial, r.target, r.portal
+         frontend = nbd\n",
+        r.name
     );
-    if let Some((user, _)) = &r.chap {
-        text += &format!("nas_chap_user = {user}\nnas_chap_secret_file = {}\n", nas_secret.display());
-    }
+    text += &volume.lines;
     text +=
         &format!("cache_path = {}\ncache_size = {}\nlog_size = {}\n", cache_path.display(), r.cache_size, r.log_size);
     // The account that asked mounts the drive without a password.
@@ -551,11 +554,11 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
         None => {}
     }
     let cfg = Config::parse(&text, &conf).map_err(|e| format!("the request makes no valid settings: {e}"))?;
-    let secret_named = cfg.nas_login.as_ref().and_then(|l| l.chap.as_ref()).map(|(_, f)| f.clone());
-    if cfg.cache_path != cache_path || secret_named != r.chap.as_ref().map(|_| nas_secret.clone()) {
+    if cfg.cache_path != cache_path || cfg.backend.files() != volume_files {
         return Err("the drive's files cannot be named in its settings (a # in a folder's name?)".into());
     }
-    let login = cfg.nas_login.clone().ok_or("the settings have no NAS login")?;
+
+    r.volume.start()?;
 
     step("Writing the drive's settings");
     if make_dir(dir, 0o755)? {
@@ -565,9 +568,9 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
     if make_dir(&cache_dir, 0o700)? {
         done.push(Undo::Dir(cache_dir.clone()));
     }
-    if let Some((_, secret)) = &r.chap {
-        write_new(&nas_secret, secret.as_bytes(), 0o600)?;
-        done.push(Undo::File(nas_secret.clone()));
+    for (file, secret) in &volume.files {
+        write_new(file, secret.as_bytes(), 0o600)?;
+        done.push(Undo::File(file.clone()));
     }
     write_new(&conf, text.as_bytes(), 0o644)?;
     done.push(Undo::File(conf.clone()));
@@ -579,9 +582,14 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
         done.push(Undo::Dir(d.clone()));
     }
 
-    step(&format!("Logging in to {} on the NAS", login.target));
+    // The backend's steps (iSCSI: the login to the NAS, which opening the
+    // volume makes here), each undone with the rest if a later step fails.
+    let mut steps = Vec::new();
+    let reached = r.volume.reach(&mut steps);
+    done.extend(steps.into_iter().map(Undo::Volume));
+    reached?;
     let (nas, desc) = crate::admin::open_nas(&cfg, false)?;
-    println!("The NAS volume: {desc}.");
+    println!("The {}: {desc}.", cfg.backend.noun());
     // What the volume holds, looked at here (not as the request says).
     let state = format::read_image(&*nas);
     drop(nas);
@@ -639,6 +647,8 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
     }
     done.push(Undo::Service(conf.clone()));
     systemd::command(&with_conf(&conf, &["install", "--start"]))?;
+    // The service keeps the volume ready from now on.
+    done.retain(|u| !matches!(u, Undo::Volume(_)));
 
     // What the drive holds: a new drive's first MiB is zeros.
     let dev = served_device(&cfg)?;
@@ -720,7 +730,7 @@ fn files_of(c: &Config) -> Vec<PathBuf> {
     let mut v = vec![c.cache_path.clone(), c.status_path.clone(), c.log_path.clone(), c.file.clone()];
     v.push(PathBuf::from(crate::control::channel_name(c)));
     v.extend(c.chap_secret_file.clone());
-    v.extend(c.nas_login.as_ref().and_then(|l| l.chap.as_ref()).map(|(_, f)| f.clone()));
+    v.extend(c.backend.files());
     v
 }
 
@@ -757,6 +767,13 @@ pub(super) fn remove(r: &RemoveRequest) -> Result<String, String> {
     crate::serve::detach(&with_conf(&conf, &[]))?;
     step("Removing the drive's service");
     systemd::command(&with_conf(&conf, &["uninstall"]))?;
+    // The backend lets go of the volume (the iSCSI login ended with the
+    // service).
+    if let Some(setup) = cfg.backend.kind().setup() {
+        let others: Vec<_> =
+            configs_of(&installed).into_iter().filter(|c| c.name != cfg.name).map(|c| c.backend).collect();
+        setup.release(&*cfg.backend, &others);
+    }
     step(if r.delete_cache { "Deleting the drive's cache and settings" } else { "Deleting the drive's settings" });
     for f in files_of(&cfg) {
         if !r.delete_cache && f == cfg.cache_path {

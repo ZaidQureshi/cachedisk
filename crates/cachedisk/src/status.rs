@@ -9,7 +9,7 @@
 //! only).
 
 use crate::admin::{fmt_size, parse_args};
-use crate::config::{Config, NasSource};
+use crate::config::Config;
 use crate::json::{self, obj};
 use cachedisk_engine::format::LINE_SIZE;
 use cachedisk_engine::{LinkState, LinkStatus, Stats};
@@ -123,10 +123,12 @@ pub struct StatusFile {
     /// administrators can read the configuration.
     config: PathBuf,
     cache_path: PathBuf,
-    /// The NAS volume (no secrets), so that the app can tell which volumes
-    /// are in use here.
-    nas_serial: Option<String>,
-    nas_target: Option<String>,
+    /// The volume (no secrets), so that the app can tell which volumes are
+    /// in use here: the backend's name, the volume's ID within it, and the
+    /// backend's own settings ([`crate::backend::Backend::facts`]).
+    backend: &'static str,
+    volume: String,
+    facts: Vec<(&'static str, String)>,
     state: State,
     since: SystemTime,
     /// Written back bytes over time (for the rate over the last 10 s), and
@@ -150,11 +152,9 @@ impl StatusFile {
             name: cfg.name.clone(),
             config: std::path::absolute(&cfg.file).unwrap_or_else(|_| cfg.file.clone()),
             cache_path: std::path::absolute(&cfg.cache_path).unwrap_or_else(|_| cfg.cache_path.clone()),
-            nas_serial: match &cfg.nas {
-                NasSource::Serial(s) => Some(s.clone()),
-                NasSource::Path { .. } => None,
-            },
-            nas_target: cfg.nas_login.as_ref().map(|l| l.target.clone()),
+            backend: cfg.backend.kind().name(),
+            volume: cfg.backend.id().value,
+            facts: cfg.backend.facts(),
             state: State::Starting,
             since: SystemTime::now(),
             wb: VecDeque::new(),
@@ -260,11 +260,10 @@ impl StatusFile {
         kv("updated_unix", &unix(now).to_string());
         kv("config", &self.config.to_string_lossy());
         kv("cache_path", &self.cache_path.to_string_lossy());
-        if let Some(serial) = &self.nas_serial {
-            kv("nas_serial", serial);
-        }
-        if let Some(target) = &self.nas_target {
-            kv("nas_target", target);
+        kv("backend", self.backend);
+        kv("volume", &self.volume);
+        for (k, v) in &self.facts {
+            kv(k, v);
         }
         if let Some(l) = link {
             let nas = match l.state {

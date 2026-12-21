@@ -482,7 +482,7 @@ pub fn bench_nas(args: &[String]) -> Result<(), String> {
     if !(1..=3600).contains(&seconds) {
         return Err("--seconds must be between 1 and 3600".into());
     }
-    let _lock = crate::lock::lock_nas(&cfg)?;
+    let _lock = crate::lock::lock_volume(&cfg)?;
     let (nas, desc) = crate::admin::open_nas(&cfg, false)?;
     // The virtual disk starts 1 MiB in.
     let end = span.map_or(nas.size(), |s| (s + (1 << 20)).min(nas.size())) / block * block;

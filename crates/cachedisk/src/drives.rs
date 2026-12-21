@@ -6,7 +6,7 @@
 //! still says what the drive is doing and where its cache is.
 
 use crate::admin::fmt_size;
-use crate::config::{Config, NasSource};
+use crate::config::Config;
 use crate::json::{self, obj, Json};
 use crate::status::{age, read_status};
 use std::collections::BTreeMap;
@@ -300,13 +300,10 @@ fn volumes(drive: &str) -> Vec<Volume> {
 /// The settings the app shows (no secrets: those are in files of their
 /// own).
 fn settings(c: &Config) -> Json {
-    let mut o = obj().add("name", c.name.as_str());
-    o = match &c.nas {
-        NasSource::Serial(s) => o.add("nas_serial", s.as_str()),
-        NasSource::Path { path, .. } => o.add("nas_path", path.as_path()),
-    };
-    if let Some(l) = &c.nas_login {
-        o = o.add("nas_target", l.target.as_str()).add("nas_portal", format!("{}:{}", l.address, l.port));
+    let mut o =
+        obj().add("name", c.name.as_str()).add("backend", c.backend.kind().name()).add("volume", c.backend.id().value);
+    for (k, v) in c.backend.facts() {
+        o = o.add(k, v);
     }
     o.add("cache_path", c.cache_path.as_path())
         .add("cache_size_bytes", c.cache_size)

@@ -1,5 +1,6 @@
 //! The cache engine as the iSCSI target's block device: a 512e disk with
-//! 4 KiB physical sectors and 64 KiB unmap granules. Reads that are wholly
+//! 4 KiB physical sectors, and the unmap granule of the drive's backend
+//! (64 KiB for a NAS volume). Reads that are wholly
 //! in the read cache can be served by the target itself, straight from the
 //! cache file ([`DirectRead`], with `direct_reads = yes`).
 
@@ -12,11 +13,11 @@ use std::sync::Arc;
 
 const LOGICAL: u64 = 512;
 
-/// The NAS volume's block size (the zvol's volblocksize): a TRIM of whole
-/// blocks frees them on the NAS, a TRIM of part of one only zeroes it.
-const UNMAP_GRANULE: u64 = 64 << 10;
-
-pub struct EngineDevice(pub Arc<Engine>);
+/// The engine, and the volume's unmap granule in bytes (the backend's
+/// [`crate::backend::Defaults::trim_granule`]): a NAS volume's block size
+/// (the zvol's volblocksize), where a TRIM of whole blocks frees them on the
+/// NAS and a TRIM of part of one only zeroes it.
+pub struct EngineDevice(pub Arc<Engine>, pub u32);
 
 /// Gives an engine fault the sense data the initiator should see: NOT
 /// READY while the NAS is away (Windows retries), NOT READY that it does
@@ -61,7 +62,7 @@ impl BlockDevice for EngineDevice {
     }
 
     fn optimal_unmap_blocks(&self) -> u32 {
-        (UNMAP_GRANULE / LOGICAL) as u32
+        (u64::from(self.1) / LOGICAL).max(1) as u32
     }
 
     fn direct(&self) -> Option<&dyn DirectRead> {
