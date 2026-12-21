@@ -188,17 +188,19 @@ pub struct Config {
     /// and on Windows how many the service opens for the drive. 1, the
     /// default, keeps the one connection Windows makes.
     pub iscsi_connections: u32,
-    /// iSCSI: reads that are wholly in the read cache are read from the
-    /// cache file by the connection's own threads, with asynchronous I/O,
-    /// instead of by a worker. On by default on Windows (off elsewhere):
-    /// with the send gap, 12% more 4 KiB reads at QD1 on G:, 32% more at
-    /// QD8 and 26% more at QD32.
+    /// iSCSI and NBD: reads that are wholly in the read cache are read from
+    /// the cache file by the connection's own threads, with asynchronous
+    /// I/O, instead of by a worker. On by default on Windows and Linux
+    /// (macOS's NFS server has none): with the send gap, 12% more 4 KiB
+    /// reads at QD1 on G:, 32% more at QD8 and 26% more at QD32.
     pub direct_reads: bool,
     /// The most direct reads in flight on one connection; more reads go
     /// to the read workers, which read in parallel (0: no limit). One
     /// thread starts every direct read of a connection, which capped 4
     /// threads x QD32 at about 164k reads/s on G:; 16, the default, gave
-    /// 211k and never acts at QD16 or less.
+    /// 211k and never acts at QD16 or less. On Linux (20 Arm cores, NVMe)
+    /// 4 jobs x QD32 went from 306k reads/s without direct reads to 331k
+    /// with no limit and 391k with 16.
     pub direct_reads_max: usize,
     /// Linux and macOS: the accounts that may mount and unmount the drive,
     /// and prefetch into it, without a password (`cachedisk service
@@ -288,7 +290,9 @@ impl Config {
         // 2.6 times as fast, 1 MiB reads 1.9 times.
         let mut cpu_latency_us = CpuWake::Auto;
         let mut iscsi_connections = 1u32;
-        let mut direct_reads = cfg!(windows);
+        // Direct reads need asynchronous reads of the cache file: Windows'
+        // overlapped I/O, Linux's io_uring. macOS's NFS server has none.
+        let mut direct_reads = cfg!(any(windows, target_os = "linux"));
         let mut direct_reads_max = 16usize;
         let mut mount_users = Vec::new();
 
@@ -770,7 +774,7 @@ mod tests {
         for bad in ["0", "9", "two"] {
             assert!(parse(&format!("{base}iscsi_connections = {bad}")).is_err(), "{bad}");
         }
-        assert_eq!(c.direct_reads, cfg!(windows), "direct reads are on by default on Windows");
+        assert_eq!(c.direct_reads, cfg!(any(windows, target_os = "linux")), "on by default on Windows and Linux");
         assert!(parse(&format!("{base}direct_reads = yes")).unwrap().direct_reads);
         assert!(!parse(&format!("{base}direct_reads = no")).unwrap().direct_reads);
         assert!(parse(&format!("{base}direct_reads = maybe")).unwrap_err().contains("yes or no"));
