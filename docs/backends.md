@@ -9,6 +9,7 @@ whichever backend a drive has.
 | --- | --- | --- | --- |
 | `iscsi` | a volume a NAS shares over iSCSI, such as a TrueNAS zvol | the app or `cachedisk setup` on Windows and Linux; by hand on macOS | [install.md](install.md), [linux.md](linux.md), [macos.md](macos.md) |
 | `disk` | a partition of another disk of the same computer: a big hard disk, a second SSD, a USB disk | `cachedisk setup` on Windows and Linux; by hand on macOS | [disk.md](disk.md) |
+| `nbd` | an export of an NBD server (nbdkit, qemu-nbd, nbd-server): any storage such a server can serve | `cachedisk setup` on Windows and Linux; by hand on macOS | [nbd.md](nbd.md) |
 | `file` | a file (or on Linux and macOS a device): for tests | by hand | below |
 
 ## Settings
@@ -35,6 +36,10 @@ disk: Disk partition
   A partition of cachedisk's own type on a disk in this computer: a big, slow disk made fast by the SSD cache
   settings: disk_partition (needed)
   volumes: cachedisk volumes disk
+nbd: NBD export
+  An export of an NBD server (nbdkit, qemu-nbd, nbd-server and others): any storage served over the Network Block Device protocol
+  settings: nbd_address (needed), nbd_export, nbd_settle
+  volumes: cachedisk volumes nbd --nbd-address TEXT [--nbd-export TEXT]
 file: File
   A file, or on Linux and macOS a device, holds the volume: for tests, and for any disk the system already shows
   settings: nas_path (needed), nas_sector
@@ -57,9 +62,9 @@ after which such requests fail at once).
 | Command | What it does |
 | --- | --- |
 | `cachedisk backends [--json]` | Lists the backends, their settings and what setup asks for each. |
-| `cachedisk volumes BACKEND [--json]` | Lists the volumes a drive could be set up on, with what each holds and what setting a drive up there would erase. `volumes iscsi --nas-portal ADDRESS` asks a NAS, as `nas-find` does; `volumes disk` looks at the disks of this computer. |
+| `cachedisk volumes BACKEND [--json]` | Lists the volumes a drive could be set up on, with what each holds and what setting a drive up there would erase. `volumes iscsi --nas-portal ADDRESS` asks a NAS, as `nas-find` does; `volumes disk` looks at the disks of this computer; `volumes nbd --nbd-address ADDRESS` asks an NBD server for its exports. |
 | `cachedisk backend-check -c CONFIG` | Tests the volume a settings file names against what \$disk needs of a volume (below). |
-| `cachedisk setup` | Sets a drive up from a request: `backend = disk` and the `disk_pick` that `volumes disk` showed, or the iSCSI keys as before. |
+| `cachedisk setup` | Sets a drive up from a request: `backend = disk` and the `disk_pick` that `volumes disk` showed, `backend = nbd` with `nbd_address` and `nbd_export`, or the iSCSI keys as before. |
 
 ## Checking a volume: backend-check
 
@@ -97,12 +102,15 @@ for itself alone.
 
 ## Writing a backend
 
-A backend is compiled into the program; \$disk loads no plugins. One is a
-module in [`crates/cachedisk/src/backend`](../crates/cachedisk/src/backend)
-and one line in the list `KINDS` in its `mod.rs`. Pull requests with a new
-backend are welcome. [`disk`](../crates/cachedisk/src/backend/disk) and
+Storage that an NBD server can serve needs no code at all: the `nbd`
+backend reaches it ([nbd.md](nbd.md)). For anything else, a backend is
+compiled into the program; \$disk loads no plugins. One is a module in
+[`crates/cachedisk/src/backend`](../crates/cachedisk/src/backend) and one
+line in the list `KINDS` in its `mod.rs`. Pull requests with a new backend
+are welcome. [`disk`](../crates/cachedisk/src/backend/disk) and
 [`file.rs`](../crates/cachedisk/src/backend/file.rs) are the ones to read
-first.
+first, and [`nbd`](../crates/cachedisk/src/backend/nbd) for a volume
+reached over a network.
 
 ### What to write
 

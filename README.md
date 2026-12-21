@@ -191,7 +191,8 @@ Only TrueNAS has been tested as the NAS.
 
 The NAS volume is one backend of several: a drive's data can also live in
 a partition of another disk of the same computer, a big hard disk behind
-a small SSD ([docs/disk.md](docs/disk.md)).
+a small SSD ([docs/disk.md](docs/disk.md)), or on an export of any NBD
+server, such as nbdkit or qemu-nbd ([docs/nbd.md](docs/nbd.md)).
 [docs/backends.md](docs/backends.md) lists the backends and shows how to
 write another.
 
