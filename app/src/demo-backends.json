@@ -1,0 +1,81 @@
+{
+ "backends": [
+  {
+   "name": "iscsi",
+   "title": "NAS volume (TrueNAS or another iSCSI NAS)",
+   "about": "A volume a NAS offers over iSCSI, such as a zvol shared by TrueNAS",
+   "setup": {
+    "questions": [
+     {
+      "key": "nas_portal",
+      "option": "nas-portal",
+      "title": "NAS address",
+      "about": "The NAS's address or host name, and its iSCSI port if not 3260",
+      "answer": "text",
+      "needed": true,
+      "with": null
+     },
+     {
+      "key": "nas_chap_user",
+      "option": "nas-chap-user",
+      "title": "CHAP user name",
+      "about": "If the NAS target asks for CHAP: the user name set on it",
+      "answer": "text",
+      "needed": false,
+      "with": null
+     },
+     {
+      "key": "nas_chap_secret",
+      "option": "nas-chap-secret",
+      "title": "CHAP secret",
+      "about": "The CHAP secret set on the NAS target, 12 to 16 characters",
+      "answer": "secret",
+      "needed": false,
+      "with": "nas_chap_user"
+     }
+    ]
+   }
+  },
+  {
+   "name": "disk",
+   "title": "Disk partition",
+   "about": "A partition of cachedisk's own type on a disk in this computer: a big, slow disk made fast by the SSD cache",
+   "setup": {
+    "questions": []
+   }
+  },
+  {
+   "name": "nbd",
+   "title": "NBD export",
+   "about": "An export of an NBD server (nbdkit, qemu-nbd, nbd-server and others): any storage served over the Network Block Device protocol",
+   "setup": {
+    "questions": [
+     {
+      "key": "nbd_address",
+      "option": "nbd-address",
+      "title": "NBD server",
+      "about": "The server's address or host name, and its port if not 10809 (on Linux and macOS also unix:/path/to/socket)",
+      "answer": "text",
+      "needed": true,
+      "with": null
+     },
+     {
+      "key": "nbd_export",
+      "option": "nbd-export",
+      "title": "Export name",
+      "about": "If the server does not list its exports: the name of the one to use (none: its default export)",
+      "answer": "text",
+      "needed": false,
+      "with": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "file",
+   "title": "File",
+   "about": "A file, or on Linux and macOS a device, holds the volume: for tests, and for any disk the system already shows",
+   "setup": null
+  }
+ ]
+}

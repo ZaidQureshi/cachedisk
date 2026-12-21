@@ -24,7 +24,7 @@
 use super::gpt::{self, Guid};
 use super::PARTITION_TYPE;
 use crate::admin::fmt_size;
-use crate::backend::{Candidate, Contents, VolumeId};
+use crate::backend::{drive_name_from, Candidate, Contents, VolumeId};
 use std::fmt;
 
 const MIB: u64 = 1 << 20;
@@ -289,11 +289,25 @@ pub(super) fn candidates(d: &DiskView) -> Vec<Candidate> {
     out
 }
 
+/// What setup's command line names a pick by, as the picked one's
+/// [`named`](crate::backend::Pick::named) does.
+#[cfg(any(windows, target_os = "linux"))]
+fn named_by(pick: &PickId) -> String {
+    super::sys::shown(pick)
+}
+
+/// macOS sets no drive up on a disk; its tests name a pick by its text.
+#[cfg(not(any(windows, target_os = "linux")))]
+fn named_by(pick: &PickId) -> String {
+    pick.to_string()
+}
+
 fn candidate(d: &DiskView, pick: PickId, title: String, detail: String, size: u64) -> Candidate {
     Candidate {
         pick: vec![("disk_pick", pick.to_string())],
         title,
         detail,
+        named: named_by(&pick),
         size: Some(size),
         sector: Some(d.sector),
         contents: Ok(Contents::Blank),
@@ -302,6 +316,7 @@ fn candidate(d: &DiskView, pick: PickId, title: String, detail: String, size: u6
         blocked: None,
         volume: None,
         in_use_by: None,
+        name: None,
     }
 }
 
@@ -316,6 +331,8 @@ fn keep(d: &DiskView, p: &PartView, id: Guid) -> Candidate {
             .or_else(|| p.busy.as_ref().map(|b| format!("it is {b}")))
             .or_else(|| too_small(p.size)),
         volume: Some(VolumeId { backend: super::KIND_NAME, value: id.to_string() }),
+        // The drive it was made for: its name is "cachedisk NAME".
+        name: p.name.strip_prefix("cachedisk ").and_then(drive_name_from),
         ..candidate(d, pick, p.shown.clone(), detail, p.size)
     }
 }
@@ -771,6 +788,9 @@ mod tests {
             Some(VolumeId { backend: "disk", value: "00000000-0000-4000-8000-000000000002".into() })
         );
         assert_eq!((keep.erases.as_deref(), keep.blocked.as_deref()), (None, None));
+        // The drive it was made for gives its name; the others have none.
+        assert_eq!(keep.name.as_deref(), Some("media"));
+        assert!(c[1..].iter().all(|c| c.name.is_none()));
         assert!(
             keep.detail.starts_with("cachedisk's partition named \"cachedisk media\", on /dev/sdb"),
             "{}",

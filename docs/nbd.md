@@ -106,9 +106,13 @@ comes back with what was flushed. See [backends.md](backends.md).
 
 ## 4. Set the drive up
 
-On Linux, with a request like the one in "Set a drive up with one
-command" in [linux.md](linux.md), in which these lines name the volume in
-place of the NAS's:
+On Windows and Linux the app does it: in Add a drive, pick **NBD
+export**, give the server's address (and the export's name if the server
+does not list its exports), then **Find volumes**.
+
+From the command line on Linux, with a request like the one in "Set a
+drive up with one command" in [linux.md](linux.md), in which these lines
+name the volume in place of the NAS's:
 
 ```
 backend = nbd

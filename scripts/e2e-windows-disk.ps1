@@ -268,7 +268,8 @@ try {
         mount_at   = $L1
     }
     $t = [Diagnostics.Stopwatch]::StartNew()
-    $r = Invoke-Cachedisk 'setup' @('setup') (Request $req)
+    # Named on the command line as the app names it (volumes' named).
+    $r = Invoke-Cachedisk 'setup' @('setup', $Name, $free.named) (Request $req)
     $ok = $r.Code -eq 0 -and (Outcome $r) -eq "done: the drive $Name is set up and mounted at $L1"
     Result $ok 'setup makes a drive on the free space' ("{0} ({1:n0} s)" -f (Outcome $r), $t.Elapsed.TotalSeconds)
     if (-not $ok) { throw 'setup failed' }
@@ -345,7 +346,7 @@ try {
         foreach ($k in $req.Keys) { $again[$k] = $req[$k] }
         $again.disk_pick = $keep.pick.disk_pick
         $again.format = 'no'
-        $r = Invoke-Cachedisk 'setup-keep' @('setup') (Request $again)
+        $r = Invoke-Cachedisk 'setup-keep' @('setup', $Name, $keep.named) (Request $again)
         Result ($r.Code -eq 0 -and $r.Out -match 'keeping what it holds' -and (Outcome $r) -match '^done: ') 'setup again keeps what the partition holds' (Outcome $r)
         $null = Wait-Until { Test-Path "$L1\w" } 60
         $bad = @()

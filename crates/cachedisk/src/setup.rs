@@ -396,7 +396,8 @@ pub(crate) fn step(text: &str) {
 /// A request, and what its command line names after the command.
 pub(crate) struct Request {
     pub text: String,
-    /// The drive's name, and for setup the NAS volume's target.
+    /// The drive's name, and for setup the volume (as `volumes` names it:
+    /// the iSCSI target, the disk or partition, the NBD export's URI).
     pub named: Vec<String>,
 }
 
@@ -412,7 +413,7 @@ impl Request {
         if self.named.len() < want && through_pkexec() {
             return Err(format!(
                 "through pkexec, name the drive{} after the command, as the password prompt shows them",
-                if target.is_some() { " and the NAS volume's target" } else { "" }
+                if target.is_some() { " and the volume (as cachedisk volumes names it)" } else { "" }
             ));
         }
         if let Some(n) = self.named.first().filter(|n| !n.eq_ignore_ascii_case(name)) {

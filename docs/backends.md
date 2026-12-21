@@ -8,8 +8,8 @@ whichever backend a drive has.
 | Backend | The volume | Set up with | Guide |
 | --- | --- | --- | --- |
 | `iscsi` | a volume a NAS shares over iSCSI, such as a TrueNAS zvol | the app or `cachedisk setup` on Windows and Linux; by hand on macOS | [install.md](install.md), [linux.md](linux.md), [macos.md](macos.md) |
-| `disk` | a partition of another disk of the same computer: a big hard disk, a second SSD, a USB disk | `cachedisk setup` on Windows and Linux; by hand on macOS | [disk.md](disk.md) |
-| `nbd` | an export of an NBD server (nbdkit, qemu-nbd, nbd-server): any storage such a server can serve | `cachedisk setup` on Windows and Linux; by hand on macOS | [nbd.md](nbd.md) |
+| `disk` | a partition of another disk of the same computer: a big hard disk, a second SSD, a USB disk | the app or `cachedisk setup` on Windows and Linux; by hand on macOS | [disk.md](disk.md) |
+| `nbd` | an export of an NBD server (nbdkit, qemu-nbd, nbd-server): any storage such a server can serve | the app or `cachedisk setup` on Windows and Linux; by hand on macOS | [nbd.md](nbd.md) |
 | `file` | a file (or on Linux and macOS a device): for tests | by hand | below |
 
 ## Settings
@@ -131,12 +131,15 @@ reached over a network.
   "disk"). Optional: `defaults` (a hard disk wants larger reads),
   `needs_network` (false: the Linux service does not wait for the
   network), `bring_up` (acts while a service waits for its volume at
-  boot), `files` (secrets of the drive's own, which `remove` deletes) and
-  `facts` (what `drives --json` and the status file show).
+  boot), `files` (secrets of the drive's own, which `remove` deletes),
+  `describe` (the volume in a few words for people, such as a target and
+  its portal; the ID if not given) and `facts` (what `drives --json` and
+  the status file show).
 - **`BackendSetup`** and **`Pick`**, if `setup` and `volumes` should know
   the backend: the questions to ask, `find` (the volumes, each with what
-  it holds, what setting a drive up there would erase, a warning, or why
-  it cannot hold a drive), `request` (the volume a setup request picks),
+  it holds, what setting a drive up there would erase, a warning, why it
+  cannot hold a drive, and a name to suggest for a drive on it), `request`
+  (the volume a setup request picks),
   and the pick's steps: the settings lines, and `reach`, which makes the
   volume ready (a login, a new partition) and records how to undo it if a
   later step fails.

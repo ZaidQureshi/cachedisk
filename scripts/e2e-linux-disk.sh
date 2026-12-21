@@ -161,13 +161,14 @@ sdebug_disk() {
   done
   return 1
 }
-# The disk picks that volumes disk lists, one per line: pick, then the
-# reason it is blocked (or -), tab-separated.
+# The disk picks that volumes disk lists, one per line: pick, the reason
+# it is blocked (or -), what it holds, and what setup's command line names
+# it by, tab-separated.
 picks() {
   "$BIN" volumes disk --json 2>> "$LOG" | python3 -c '
 import json, sys
 for v in json.load(sys.stdin)["volumes"]:
-    print(v["pick"]["disk_pick"] + "\t" + (v["blocked"] or "-") + "\t" + json.dumps(v["contents"]))'
+    print("\t".join([v["pick"]["disk_pick"], v["blocked"] or "-", json.dumps(v["contents"]), v["named"]]))'
 }
 # The request for setup, with the lines given.
 request() {
@@ -347,9 +348,11 @@ for p in "${PART1%%	*}" "${WHOLE%%	*}"; do
   fi
 done
 
-# setup: a new partition in the free space.
+# setup: a new partition in the free space, named on the command line as
+# the app names it (from volumes' named), as the password prompt shows it.
+FREE_NAMED=$(awk -F'\t' -v p="$FREE" '$1 == p { print $4 }' "$OUT/picks.txt")
 request "disk_pick = $FREE" "format = yes" > "$OUT/request.txt"
-"$BIN" setup < "$OUT/request.txt" > "$OUT/setup.txt" 2>&1
+"$BIN" setup "$NAME" "$FREE_NAMED" < "$OUT/request.txt" > "$OUT/setup.txt" 2>&1
 rc=$?
 GUID=$(sed -n 's/^ *disk_partition *= *//p' "$CONF" 2> /dev/null | tr -d ' ')
 if [ $rc = 0 ] && grep -qx "done: the drive $NAME is set up and mounted at $MNT" "$OUT/setup.txt" &&

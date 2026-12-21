@@ -230,9 +230,11 @@ from nasdisk" in the guide for your system.
 
 ## Using it
 
-On Windows and Linux, the app walks you through adding a drive: the NAS,
-the volume, where the cache goes and how big, the drive letter (or on
-Linux the folder and file system), and a review before anything changes. Everything it does is also a command, and every
+On Windows and Linux, the app walks you through adding a drive: where it
+is kept (a NAS volume, a partition of another disk, an NBD export) and
+which volume, where the cache goes and how big, the drive letter (or on
+Linux the folder and file system), and a review before anything changes.
+Everything it does is also a command, and every
 drive is one configuration file:
 
 ```

@@ -163,6 +163,13 @@ pub(crate) trait Backend: Send + Sync + fmt::Debug {
     /// The volume's ID.
     fn id(&self) -> VolumeId;
 
+    /// The volume in a few words, for lists (`drives`, the status file, the
+    /// app): "iqn.2005-10.org.freenas.ctl:games at nas.lan:3260". Its ID by
+    /// default.
+    fn describe(&self) -> String {
+        self.id().value
+    }
+
     /// What messages call the volume: "NAS volume" ("waiting for the NAS
     /// volume").
     fn noun(&self) -> &'static str;
@@ -403,6 +410,9 @@ pub(crate) struct Candidate {
     /// What a list shows: a title, and a line of details.
     pub title: String,
     pub detail: String,
+    /// What setup's command line names it by, after the drive, as the
+    /// password prompt shows it ([`Pick::named`] once it is picked).
+    pub named: String,
     /// Its size in bytes, and bytes per sector, if known.
     pub size: Option<u64>,
     pub sector: Option<u32>,
@@ -419,6 +429,22 @@ pub(crate) struct Candidate {
     pub volume: Option<VolumeId>,
     /// The drive set up here that uses it (`volumes` fills it in).
     pub in_use_by: Option<String>,
+    /// A name to suggest for a drive on it, if the backend has one: the
+    /// volume's own name, as a drive name ([`drive_name_from`]).
+    pub name: Option<String>,
+}
+
+/// A drive name made from a volume's own name ("Media", "cachedisk-games"):
+/// in lower case, without the "cachedisk-" (or "nasdisk-") that
+/// scripts/setup-drive.ps1 names volumes with; `None` when what is left is
+/// not a drive name.
+pub(crate) fn drive_name_from(volume_name: &str) -> Option<String> {
+    let n = volume_name.trim().to_ascii_lowercase();
+    let n = match n.strip_prefix("cachedisk-").or_else(|| n.strip_prefix("nasdisk-")) {
+        Some(rest) if !rest.is_empty() => rest.to_string(),
+        _ => n,
+    };
+    crate::setup::drive_name(&n).ok()
 }
 
 impl Found {
@@ -443,7 +469,8 @@ impl Found {
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) trait Pick: fmt::Debug {
     /// What the command line names after the drive, as the password prompt
-    /// shows it (iSCSI: the NAS volume's target).
+    /// shows it (iSCSI: the NAS volume's target; disk: `/dev/sdb1`, `disk 2,
+    /// partition 3`; NBD: the export's URI).
     fn named(&self) -> &str;
 
     /// The volume's ID: setup refuses one that another drive uses.
@@ -628,6 +655,16 @@ mod tests {
         assert!(a.same(&VolumeId { backend: "iscsi", value: "6589cfc000000a1b".into() }));
         assert!(!a.same(&VolumeId { backend: "file", value: "6589cfc000000a1b".into() }));
         assert_eq!(a.to_string(), "6589CFC000000A1B");
+    }
+
+    #[test]
+    fn drive_names_from_volume_names() {
+        assert_eq!(drive_name_from("Media").as_deref(), Some("media"));
+        assert_eq!(drive_name_from("cachedisk-games").as_deref(), Some("games"));
+        assert_eq!(drive_name_from("nasdisk-scratch").as_deref(), Some("scratch"));
+        for not_a_name in ["", "cachedisk-", "my media", "a.b", "-x", &"x".repeat(33)] {
+            assert_eq!(drive_name_from(not_a_name), None, "{not_a_name:?}");
+        }
     }
 
     #[test]

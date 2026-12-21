@@ -6,11 +6,13 @@
 //! picks the answers up as they come.
 
 use crate::backend::{
-    Backend, CacheChange, Contents, FileSystem, Install, NasAddress, NasVolume, Plan, Platform, PrefetchTarget,
+    asked, missing, setup_command, Answers, Backend, CacheChange, FileSystem, Install, Plan, Platform, PrefetchTarget,
     TrayState,
 };
 use crate::icon;
-use crate::model::{DriveInfo, DriveList, Game, GameLine, GameNote, GameShare, LocalDisk, Status};
+use crate::model::{
+    BackendKind, Candidate, DriveInfo, DriveList, Game, GameLine, GameNote, GameShare, LocalDisk, Status, VolumeList,
+};
 use crate::theme;
 use crate::view::{self, drive_view, Bar, DriveView, Health};
 use eframe::egui::{
@@ -35,7 +37,10 @@ enum Job {
     Unmount(DriveInfo),
     /// Stop asking for administrator permission to mount and unmount it.
     AllowMount(DriveInfo),
-    FindVolumes(NasAddress),
+    /// The kinds of place a drive can be kept on (`cachedisk backends`).
+    Backends,
+    /// What a backend finds with these answers (`cachedisk volumes`).
+    FindVolumes(Box<BackendKind>, Answers),
     SetUp(Box<Plan>),
     /// Remove the drive; and its cache?
     Remove(Box<DriveInfo>, bool),
@@ -70,8 +75,8 @@ enum Reply {
         drive: String,
         result: Result<String, String>,
     },
-    /// The NAS's volumes, and this computer's iSCSI name.
-    Volumes(Result<Vec<NasVolume>, String>, Option<String>),
+    Backends(Result<Vec<BackendKind>, String>),
+    Volumes(Result<VolumeList, String>),
     SetUp(Result<String, String>),
     Removed {
         drive: String,
@@ -128,10 +133,8 @@ fn run_job(b: &dyn Backend, job: Job, progress: &dyn Fn(&str), send: &dyn Fn(Rep
         Job::Mount(d) => Reply::Changed { result: b.mount(&d), drive: d.name },
         Job::Unmount(d) => Reply::Changed { result: b.unmount(&d), drive: d.name },
         Job::AllowMount(d) => Reply::Changed { result: b.allow_mount(&d), drive: d.name },
-        Job::FindVolumes(nas) => {
-            let found = b.find_volumes(&nas);
-            Reply::Volumes(found, b.initiator_name())
-        }
+        Job::Backends => Reply::Backends(b.backends()),
+        Job::FindVolumes(kind, answers) => Reply::Volumes(b.find_volumes(&kind, &answers)),
         Job::SetUp(plan) => Reply::SetUp(b.set_up(&plan, progress)),
         Job::Remove(d, delete_cache) => Reply::Removed { result: b.remove(&d, delete_cache, progress), drive: d.name },
         Job::ResizeCache(d, change) => Reply::Resized { result: b.resize_cache(&d, &change, progress), drive: d.name },
@@ -218,12 +221,19 @@ enum Action {
 /// The Add a drive steps' answers.
 struct Wizard {
     step: usize,
-    host: String,
-    port: String,
-    chap_user: String,
-    chap_secret: String,
+    /// The kinds of place cachedisk can keep a drive on, once it has said.
+    backends: Option<Result<Vec<BackendKind>, String>>,
+    /// The one picked, by name.
+    backend: Option<String>,
+    /// The answers typed to the backends' questions, by key (each backend
+    /// has keys of its own).
+    answers: Answers,
     finding: bool,
-    volumes: Option<Result<Vec<NasVolume>, String>>,
+    /// The search under way: its backend, and its answers in the order of
+    /// the questions.
+    searching: Option<(BackendKind, Vec<(String, String)>)>,
+    /// What the last search found.
+    found: Option<Found>,
     volume: Option<usize>,
     erase_ok: bool,
     cache_disk: Option<usize>,
@@ -239,8 +249,6 @@ struct Wizard {
     file_system: Option<FileSystem>,
     /// The folder last checked, and what is wrong with it (Linux, macOS).
     folder_check: Option<(String, Result<(), String>)>,
-    /// This computer's iSCSI name, as the look for volumes said.
-    initiator: Option<String>,
     at_startup: bool,
     setting_up: bool,
     error: Option<String>,
@@ -250,12 +258,12 @@ impl Default for Wizard {
     fn default() -> Wizard {
         Wizard {
             step: 0,
-            host: String::new(),
-            port: "3260".into(),
-            chap_user: String::new(),
-            chap_secret: String::new(),
+            backends: None,
+            backend: None,
+            answers: Answers::new(),
             finding: false,
-            volumes: None,
+            searching: None,
+            found: None,
             volume: None,
             erase_ok: false,
             cache_disk: None,
@@ -268,7 +276,6 @@ impl Default for Wizard {
             label: String::new(),
             file_system: None,
             folder_check: None,
-            initiator: None,
             at_startup: true,
             setting_up: false,
             error: None,
@@ -276,7 +283,22 @@ impl Default for Wizard {
     }
 }
 
-const STEPS: [&str; 5] = ["NAS", "Volume", "Cache", "Drive", "Review"];
+/// What a search for volumes found, with the backend and the answers it was
+/// made with: a plan names the volume by them.
+#[derive(Clone)]
+struct Found {
+    kind: BackendKind,
+    answers: Vec<(String, String)>,
+    list: VolumeList,
+}
+
+impl Found {
+    fn get(&self, i: Option<usize>) -> Option<&Candidate> {
+        self.list.volumes.get(i?)
+    }
+}
+
+const STEPS: [&str; 5] = ["Source", "Volume", "Cache", "Drive", "Review"];
 
 /// Remove, asked for on the Manage screen.
 struct Removal {
@@ -589,21 +611,29 @@ impl App {
                     self.drives_pending = false;
                     self.refresh();
                 }
-                Reply::Volumes(r, initiator) => {
+                Reply::Backends(r) => {
+                    let w = &mut self.wizard;
+                    // The first one setup sets drives up on, to start with.
+                    if let (Ok(kinds), None) = (&r, &w.backend) {
+                        w.backend = kinds.iter().find(|k| k.setup.is_some()).map(|k| k.name.clone());
+                    }
+                    w.backends = Some(r);
+                }
+                Reply::Volumes(r) => {
                     let w = &mut self.wizard;
                     w.finding = false;
-                    w.initiator = initiator.or(w.initiator.take());
-                    match r {
-                        Ok(mut v) => {
-                            for x in v.iter_mut() {
-                                x.in_use_by = used_by(&self.drives, x);
-                            }
+                    match (r, w.searching.take()) {
+                        (Ok(list), Some((kind, answers))) => {
                             w.error = None;
-                            w.volume = v.iter().position(|x| x.usable() && x.contents == Contents::Blank);
-                            w.volumes = Some(Ok(v));
+                            // A blank one to start with: nothing to erase.
+                            w.volume = list.volumes.iter().position(|v| v.usable() && v.is_blank());
+                            w.erase_ok = false;
+                            w.cache_sized_for = None;
+                            w.found = Some(Found { kind, answers, list });
                             w.step = 1;
                         }
-                        Err(e) => w.error = Some(e),
+                        (Err(e), _) => w.error = Some(e),
+                        (Ok(_), None) => {}
                     }
                 }
                 Reply::InstallState(i) => self.install = i,
@@ -882,6 +912,7 @@ impl App {
         self.wizard = Wizard { file_system: self.file_systems.first().copied(), ..Wizard::default() };
         self.screen = Screen::Add;
         self.local_disks = None;
+        self.worker.send(Job::Backends);
         self.worker.send(Job::LocalDisks);
     }
 
@@ -947,8 +978,8 @@ impl App {
                 card(ui, theme, |ui| {
                     ui.label(RichText::new("No drives yet").family(theme::semibold()).size(17.0));
                     ui.label(
-                        "A drive is a volume on your NAS that this computer uses like a disk of its own, with a \
-                         cache on its SSD that makes it fast.",
+                        "A drive is a volume, on a NAS or another disk, that this computer uses like a disk of its \
+                         own, with a cache on its SSD that makes it fast.",
                     );
                     ui.add_space(4.0);
                     if primary(ui, theme, "Add a drive").clicked() {
@@ -1144,13 +1175,11 @@ impl App {
                         None => "Unknown".into(),
                     },
                 );
-                if let Some(s) = settings {
-                    if let (Some(t), Some(p)) = (&s.nas_target, &s.nas_portal) {
-                        row("NAS volume", format!("{t} at {p}"));
-                    }
+                if let Some((noun, about)) = d.volume() {
+                    row(&capitalized(&noun), about);
                 }
                 if let Some(n) = &v.nas {
-                    row("NAS", n.clone());
+                    row("Connection", n.clone());
                 }
                 if let Some(p) = st.and_then(|s| s.cache_path.clone()).or(settings.and_then(|s| s.cache_path.clone())) {
                     row("Cache file", p);
@@ -1163,12 +1192,13 @@ impl App {
                         row(
                             "Write log",
                             if size == 0 {
-                                "None: writes go straight to the NAS".into()
+                                format!("None: writes go straight to the {}", d.place())
                             } else {
                                 format!(
-                                    "{}, {} not yet on the NAS",
+                                    "{}, {} not yet on the {}",
                                     view::size(size),
-                                    view::size(s.log_unsent.unwrap_or(0))
+                                    view::size(s.log_unsent.unwrap_or(0)),
+                                    d.place()
                                 )
                             },
                         );
@@ -1344,14 +1374,15 @@ impl App {
                     }
                 });
             });
-            ui.label(
-                "Prefetch copies a game or a folder from the NAS to the SSD cache ahead of time, so that it reads \
-                 at the SSD's speed from the start.",
-            );
+            ui.label(format!(
+                "Prefetch copies a game or a folder from the {} to the SSD cache ahead of time, so that it reads at \
+                 the SSD's speed from the start.",
+                d.place()
+            ));
 
             if let Some(p) = &job {
                 ui.add_space(6.0);
-                let v = view::prefetch_view(p);
+                let v = view::prefetch_view(p, d.place());
                 let text = RichText::new(&v.text);
                 match p.state.as_str() {
                     "failed" => ui.colored_label(danger, text),
@@ -1573,11 +1604,12 @@ impl App {
         let mut cancel = false;
         card(ui, theme, |ui| {
             ui.label(RichText::new(format!("Remove {}?", d.name)).family(theme::semibold()).size(16.0));
-            ui.label(
-                "$disk first writes everything the cache holds back to the NAS, then takes the drive off this \
-                 computer. The volume on the NAS keeps everything it holds: it can be set up again, here or on \
+            ui.label(format!(
+                "$disk first writes everything the cache holds back to the {place}, then takes the drive off this \
+                 computer. The volume on the {place} keeps everything it holds: it can be set up again, here or on \
                  another computer.",
-            );
+                place = d.place()
+            ));
             ui.add_space(4.0);
             let cache = match cache_now(d) {
                 Some(c) => format!(" ({} on {})", view::size(c.size), view::cache_place(&c.path)),
@@ -1626,9 +1658,11 @@ impl App {
         let mut cancel = false;
         card(ui, theme, |ui| {
             ui.label(RichText::new(format!("Resize the cache of {}", d.name)).family(theme::semibold()).size(16.0));
-            let mut text = "$disk first writes everything the cache holds back to the NAS, then makes a new, empty \
-                            cache, which fills again as the drive is used."
-                .to_string();
+            let mut text = format!(
+                "$disk first writes everything the cache holds back to the {}, then makes a new, empty cache, which \
+                 fills again as the drive is used.",
+                d.place()
+            );
             if d.service_state == "running" {
                 text += " The drive is unmounted for a moment and mounted again: programs must close their files \
                          on it first.";
@@ -1697,7 +1731,7 @@ impl App {
                         if r.fast_writes {
                             write_log_control(ui, theme, !r.running, size, &mut r.log);
                         }
-                        let safest = "Safest: every write waits for the NAS";
+                        let safest = format!("Safest: every write waits for the {}", d.place());
                         if ui.add_enabled(!r.running, RadioButton::new(!r.fast_writes, safest)).clicked() {
                             r.fast_writes = false;
                         }
@@ -1765,11 +1799,17 @@ impl App {
         let mut cancel = false;
         card(ui, theme, |ui| {
             ui.label(RichText::new(format!("Grow {}", d.name)).family(theme::semibold()).size(16.0));
-            ui.label(
-                "First make the drive's volume bigger on the NAS (on TrueNAS, edit the zvol under Datasets and give \
-                 it a bigger size). Then Grow makes the drive and its file system fill the volume. What the drive \
-                 holds stays, and so does its cache.",
-            );
+            let first = match d.backend() {
+                // A drive set up before backends is an iSCSI one too.
+                Some("iscsi") | None => "First make the drive's volume bigger on the NAS (on TrueNAS, edit the zvol \
+                                         under Datasets and give it a bigger size)."
+                    .to_string(),
+                _ => format!("First make the drive's volume bigger on the {}.", d.place()),
+            };
+            ui.label(format!(
+                "{first} Then Grow makes the drive and its file system fill the volume. What the drive holds stays, \
+                 and so does its cache."
+            ));
             if d.service_state == "running" {
                 ui.label(
                     "The drive is unmounted for a moment and mounted again: programs must close their files on it \
@@ -1936,8 +1976,8 @@ impl App {
                 ui.add_space(4.0);
                 note_frame(ui, theme::danger(theme), |ui| {
                     ui.label(format!(
-                        "Remove the drives first: {}. Removing a drive writes everything its cache holds back to the \
-                         NAS, and its volume there keeps all it holds.",
+                        "Remove the drives first: {}. Removing a drive writes everything its cache holds back to its \
+                         volume, which keeps all it holds.",
                         list_names(&names)
                     ));
                 });
@@ -2007,7 +2047,7 @@ impl App {
             });
             ui.vertical(|ui| {
                 card(ui, theme, |ui| match self.wizard.step {
-                    0 => self.step_nas(ui, theme),
+                    0 => self.step_source(ui, theme),
                     1 => self.step_volume(ui, theme),
                     2 => self.step_cache(ui, theme),
                     3 => self.step_drive(ui, theme),
@@ -2026,41 +2066,79 @@ impl App {
         ui.add_space(6.0);
     }
 
-    fn step_nas(&mut self, ui: &mut Ui, theme: Theme) {
-        Self::step_heading(ui, "Which NAS?", "$disk asks the NAS which volumes it offers over iSCSI.", theme);
+    /// Where the drive is kept: one card per kind of place cachedisk can set
+    /// a drive up on, then the questions of the one picked.
+    fn step_source(&mut self, ui: &mut Ui, theme: Theme) {
+        Self::step_heading(
+            ui,
+            "Where is the drive kept?",
+            "Everything on the drive is kept on a volume there; the cache on this computer's SSD makes it fast.",
+            theme,
+        );
         let w = &mut self.wizard;
-        labelled_text(ui, theme, "NAS address (name or IP address)", &mut w.host, false);
-        labelled_text(ui, theme, "Port", &mut w.port, false);
+        let kinds = match &w.backends {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Asking $disk where it can keep drives\u{2026}");
+                });
+                return;
+            }
+            Some(Err(e)) => {
+                ui.colored_label(theme::danger(theme), format!("$disk cannot say where it can keep drives: {e}"));
+                return;
+            }
+            Some(Ok(k)) => k.clone(),
+        };
+        // Those set up by hand only (a file) are left out.
+        for k in kinds.iter().filter(|k| k.setup.is_some()) {
+            let picked = w.backend.as_deref() == Some(k.name.as_str());
+            if choice_card(ui, theme, picked, !w.finding, &k.title, &k.about) && !picked {
+                w.backend = Some(k.name.clone());
+                w.error = None;
+            }
+        }
+        let Some(kind) = kinds.iter().find(|k| k.setup.is_some() && w.backend.as_deref() == Some(k.name.as_str()))
+        else {
+            return;
+        };
         ui.add_space(4.0);
-        ui.label(RichText::new("Sign-in, if the NAS asks for one (CHAP)").family(theme::semibold()));
-        labelled_text(ui, theme, "User name", &mut w.chap_user, false);
-        labelled_text(ui, theme, "Secret", &mut w.chap_secret, true);
+        for q in kind.setup.iter().flat_map(|s| &s.questions) {
+            // One that goes with another (a secret with its user name) waits
+            // for that one's answer.
+            if q.with.as_ref().is_some_and(|with| !w.answers.get(with).is_some_and(|a| !a.trim().is_empty())) {
+                continue;
+            }
+            let answer = w.answers.entry(q.key.clone()).or_default();
+            labelled_text(ui, theme, &q.title, answer, q.secret());
+            if !q.about.is_empty() {
+                ui.label(RichText::new(&q.about).color(theme::weak(theme)).small());
+            }
+            ui.add_space(2.0);
+        }
         if let Some(e) = &w.error {
             ui.colored_label(theme::danger(theme), capitalized(e));
         }
-        // What Windows and TrueNAS take.
-        let chap_ok = w.chap_user.trim().is_empty() || (12..=16).contains(&w.chap_secret.chars().count());
-        if !chap_ok && !w.chap_secret.is_empty() {
-            ui.colored_label(theme::danger(theme), "The secret must be 12 to 16 characters.");
-        }
-        let port = w.port.trim().parse::<u16>().ok().filter(|p| *p > 0);
-        let ready = !w.host.trim().is_empty() && port.is_some() && chap_ok && !w.finding;
+        let ready = missing(kind, &w.answers).is_none() && !w.finding;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui.add_enabled(ready, primary_button(theme, "Find volumes")).clicked() {
                 w.finding = true;
                 w.error = None;
-                let nas = NasAddress {
-                    host: w.host.trim().to_string(),
-                    port: port.unwrap_or(3260),
-                    chap_user: w.chap_user.trim().to_string(),
-                    chap_secret: w.chap_secret.clone(),
-                };
-                self.worker.send(Job::FindVolumes(nas));
+                let given = asked(kind, &w.answers).into_iter().map(|(q, v)| (q.key.clone(), v)).collect();
+                w.searching = Some((kind.clone(), given));
+                // Only this backend's answers go with the search.
+                let answers = kind
+                    .setup
+                    .iter()
+                    .flat_map(|s| &s.questions)
+                    .filter_map(|q| w.answers.get(&q.key).map(|v| (q.key.clone(), v.clone())))
+                    .collect();
+                self.worker.send(Job::FindVolumes(Box::new(kind.clone()), answers));
             }
             if w.finding {
                 ui.spinner();
-                ui.label("Asking the NAS\u{2026}");
+                ui.label("Looking for volumes\u{2026}");
             }
         });
     }
@@ -2074,32 +2152,48 @@ impl App {
         );
         let may_erase = self.may_erase;
         let w = &mut self.wizard;
-        let volumes = match &w.volumes {
-            Some(Ok(v)) => v.clone(),
-            _ => Vec::new(),
+        let Some(found) = w.found.clone() else {
+            ui.label("Nothing has been looked for yet.");
+            return;
         };
-        if volumes.is_empty() {
-            ui.label("The NAS offers no volumes to this computer. Make one on the NAS (a zvol shared over iSCSI).");
+        // What the search was: where it asked. (The iSCSI name this
+        // computer logs in as comes below the volumes, with a Copy button.)
+        let about: Vec<_> = found.list.about.iter().filter(|(k, _)| k != "initiator").collect();
+        if !about.is_empty() {
+            egui::Grid::new("found-about").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                for (k, v) in about {
+                    ui.label(RichText::new(capitalized(&k.replace('_', " "))).color(theme::weak(theme)));
+                    ui.label(RichText::new(v).color(theme::weak(theme)));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(6.0);
         }
-        for (i, v) in volumes.iter().enumerate() {
-            let what = match (&v.in_use_by, &v.contents) {
-                (Some(d), _) => format!("used by the drive {d} on this computer"),
-                (None, Contents::Blank) => "blank".to_string(),
-                (None, Contents::Cachedisk(label)) if label.is_empty() => "already a $disk drive".to_string(),
-                (None, Contents::Cachedisk(label)) => format!("already a $disk drive (\"{label}\")"),
-                (None, Contents::Other(x)) => format!("holds other data ({x}), which would be erased"),
-                (None, Contents::Unknown(why)) => format!("cannot be used: {why}"),
-            };
-            let size = if v.size > 0 { format!("{}, ", view::size(v.size)) } else { String::new() };
-            let text = format!("{}: {size}{what}", v.short_name());
-            if ui.add_enabled(v.usable(), egui::RadioButton::new(w.volume == Some(i), text)).clicked() {
+        let volumes = &found.list.volumes;
+        if volumes.is_empty() {
+            ui.label(format!("{} offers nothing to set a drive up on.", found.kind.title));
+        }
+        // A warning every volume has is said once, above them.
+        let common = common_warnings(volumes);
+        for warning in &common {
+            let text = RichText::new(capitalized(warning)).small();
+            ui.colored_label(theme::health(theme, Health::Waiting), text);
+        }
+        if !common.is_empty() {
+            ui.add_space(6.0);
+        }
+        // Those that can be picked first, then the others, with why not.
+        let (open, closed): (Vec<usize>, Vec<usize>) = (0..volumes.len()).partition(|&i| volumes[i].usable());
+        for i in open.into_iter().chain(closed) {
+            if volume_choice(ui, theme, &volumes[i], &common, w.volume == Some(i)) {
                 w.volume = Some(i);
                 w.erase_ok = false;
             }
         }
-        if let Some(iqn) = w.initiator.clone() {
-            // What to let in on a NAS that lets only some computers in.
-            let refused = volumes.is_empty() || volumes.iter().any(|v| matches!(v.contents, Contents::Unknown(_)));
+        // A NAS that lets only some computers in needs this computer's
+        // iSCSI name: say it, with a way to copy it.
+        if let Some((_, iqn)) = found.list.about.iter().find(|(k, _)| k == "initiator") {
+            let refused = volumes.is_empty() || volumes.iter().any(|v| v.contents.is_none());
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 let text = if refused {
@@ -2116,31 +2210,33 @@ impl App {
                 }
             });
         }
-        let chosen = w.volume.and_then(|i| volumes.get(i)).filter(|v| v.usable());
-        let erases = chosen.is_some_and(|v| matches!(v.contents, Contents::Other(_)));
-        if erases && may_erase {
+        let chosen = found.get(w.volume).filter(|v| v.usable());
+        // A $disk volume is kept: nothing is erased.
+        let erases = chosen.filter(|v| !v.is_cachedisk()).and_then(|v| v.erases.as_ref());
+        if let Some(e) = erases {
             ui.add_space(4.0);
-            ui.checkbox(&mut w.erase_ok, RichText::new("Erase everything on this volume").color(theme::danger(theme)));
-        } else if erases {
-            // Linux, run from the release archive: polkit's generic
-            // password prompt would not say that setup erases.
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "This $disk was not installed from its packages, so the password prompt could not say that \
-                     setting up erases this volume. Install the cachedisk and cachedisk-app packages, or erase it \
-                     in a terminal with sudo cachedisk setup-erase (see INSTALL.md).",
-                )
-                .color(theme::danger(theme)),
-            );
+            if may_erase {
+                ui.checkbox(&mut w.erase_ok, RichText::new(format!("Erase {e}")).color(theme::danger(theme)));
+            } else {
+                // Linux, run from the release archive: polkit's generic
+                // password prompt would not say that setup erases.
+                ui.label(
+                    RichText::new(format!(
+                        "This $disk was not installed from its packages, so the password prompt could not say that \
+                         setting up erases {e}. Install the cachedisk and cachedisk-app packages, or erase it in a \
+                         terminal with sudo cachedisk setup-erase (see INSTALL.md)."
+                    ))
+                    .color(theme::danger(theme)),
+                );
+            }
         }
-        let ok = chosen.is_some() && (!erases || (may_erase && w.erase_ok));
+        let ok = chosen.is_some() && (erases.is_none() || (may_erase && w.erase_ok));
         match next_back(ui, theme, ok, true) {
             Some(true) => {
                 if let Some(v) = chosen {
-                    w.name = suggested_name(v);
+                    w.name = suggested_name(v, &found.kind.name, &self.drives);
                     w.label = match &v.contents {
-                        Contents::Cachedisk(l) => l.clone(),
+                        Some(c) if v.is_cachedisk() => c.label.clone(),
                         _ => capitalized(&w.name),
                     };
                 }
@@ -2173,12 +2269,9 @@ impl App {
             }
             Some(Ok(d)) => d.clone(),
         };
-        // The volume's size, where the NAS told it: a cache need not be
+        // The volume's size, where the backend told it: a cache need not be
         // bigger than what holds all of it.
-        let volume_size = match &w.volumes {
-            Some(Ok(v)) => w.volume.and_then(|i| v.get(i)).map(|v| v.size).filter(|&s| s > 0),
-            _ => None,
-        };
+        let volume_size = w.found.as_ref().and_then(|f| f.get(w.volume)?.size_bytes).filter(|&s| s > 0);
         let (fast, log) = (w.fast_writes, w.log);
         let whole = volume_size.map(|s| whole_volume_cache_gib(s, |cache| if fast { log.bytes(cache) } else { 0 }));
         if w.cache_disk.is_none() {
@@ -2226,7 +2319,7 @@ impl App {
             if w.fast_writes && max >= MIN_CACHE_GIB {
                 write_log_control(ui, theme, true, w.cache_gib * GIB, &mut w.log);
             }
-            if ui.radio(!w.fast_writes, "Safest: every write waits for the NAS").clicked() {
+            if ui.radio(!w.fast_writes, "Safest: every write waits until the volume has it").clicked() {
                 w.fast_writes = false;
             }
         }
@@ -2290,10 +2383,7 @@ impl App {
                 _ => {}
             }
         }
-        let formats = w.volume.and_then(|i| match &w.volumes {
-            Some(Ok(v)) => v.get(i).map(|v| !matches!(v.contents, Contents::Cachedisk(_))),
-            _ => None,
-        });
+        let formats = w.found.as_ref().and_then(|f| f.get(w.volume)).map(|v| !v.is_cachedisk());
         let fs = w.file_system.unwrap_or(if self.windows { FileSystem::Ntfs } else { FileSystem::Ext4 });
         if formats == Some(true) && !self.windows {
             ui.add_space(2.0);
@@ -2351,10 +2441,8 @@ impl App {
     /// The plan the steps add up to, if they are complete.
     fn plan(&self) -> Option<Plan> {
         let w = &self.wizard;
-        let volume = match &w.volumes {
-            Some(Ok(v)) => v.get(w.volume?)?.clone(),
-            _ => return None,
-        };
+        let found = w.found.as_ref()?;
+        let volume = found.get(w.volume)?.clone();
         let disk = match &self.local_disks {
             Some(Ok(d)) => d.get(w.cache_disk?)?.clone(),
             _ => return None,
@@ -2362,13 +2450,9 @@ impl App {
         let cache_size = w.cache_gib * GIB;
         Some(Plan {
             name: w.name.trim().to_string(),
-            nas: NasAddress {
-                host: w.host.trim().to_string(),
-                port: w.port.trim().parse().unwrap_or(3260),
-                chap_user: w.chap_user.trim().to_string(),
-                chap_secret: w.chap_secret.clone(),
-            },
-            format: !matches!(volume.contents, Contents::Cachedisk(_)),
+            backend: found.kind.name.clone(),
+            answers: found.answers.clone(),
+            format: !volume.is_cachedisk(),
             volume,
             cache_root: disk.root,
             cache_size,
@@ -2392,39 +2476,60 @@ impl App {
                 ui.label(v);
                 ui.end_row();
             };
-            row("NAS", format!("{}:{}", plan.nas.host, plan.nas.port));
-            row("Volume", format!("{}, {}", plan.volume.short_name(), view::size(plan.volume.size)));
+            if let Some(f) = &self.wizard.found {
+                row("Kept on", f.kind.title.clone());
+                // What was asked, but for secrets.
+                for (q, v) in asked(&f.kind, &self.wizard.answers).into_iter().filter(|(q, _)| !q.secret()) {
+                    row(&q.title, v);
+                }
+            }
+            row(
+                "Volume",
+                match plan.volume.size_bytes {
+                    Some(b) if b > 0 => format!("{}, {}", plan.volume.title, view::size(b)),
+                    _ => plan.volume.title.clone(),
+                },
+            );
             row("Cache", format!("{} on {}", view::size(plan.cache_size), view::short_place(&plan.cache_root)));
             row(
                 "Writes",
                 if plan.write_log > 0 {
                     format!("Fast, with a write log of {} in the cache", view::size(plan.write_log))
                 } else {
-                    "Safest: each write waits for the NAS".into()
+                    "Safest: each write waits until the volume has it".into()
                 },
             );
             row("Drive", format!("{} at {}", plan.name, plan.mount_at));
             row("Mounts at startup", if plan.at_startup { "Yes".into() } else { "No".into() });
         });
         ui.add_space(6.0);
-        if plan.format {
-            let new = if self.windows { "a new".to_string() } else { format!("a new {}", plan.file_system.name()) };
-            ui.colored_label(
-                theme::danger(theme),
-                format!(
-                    "Set up erases the volume {} and makes {new} file system on it, labelled \"{}\".",
-                    plan.volume.short_name(),
-                    plan.label
-                ),
-            );
-            if self.platform == Platform::Linux && matches!(plan.volume.contents, Contents::Other(_)) {
-                ui.label(
-                    RichText::new("The password prompt asks to erase everything on the volume.")
-                        .color(theme::weak(theme)),
+        // On Linux, the file system it makes is named.
+        let fs = if self.windows { String::new() } else { format!("{} ", plan.file_system.name()) };
+        match (&plan.volume.erases, plan.format) {
+            (Some(e), true) => {
+                ui.colored_label(
+                    theme::danger(theme),
+                    format!(
+                        "On {}, set up erases {e}, then makes a new {fs}file system labelled \"{}\".",
+                        plan.volume.title, plan.label
+                    ),
                 );
+                if setup_command(&plan, self.platform) == "setup-erase" {
+                    ui.label(
+                        RichText::new("The password prompt asks to erase everything on the volume.")
+                            .color(theme::weak(theme)),
+                    );
+                }
             }
-        } else {
-            ui.label("The volume is already a $disk drive: what it holds stays.");
+            (None, true) => {
+                ui.label(format!(
+                    "Set up makes a new $disk volume on {}, then a new {fs}file system labelled \"{}\".",
+                    plan.volume.title, plan.label
+                ));
+            }
+            (_, false) => {
+                ui.label(format!("{} is already a $disk drive: what it holds stays.", plan.volume.title));
+            }
         }
         let w = &mut self.wizard;
         steps(ui, theme, &self.progress, w.setting_up, w.error.is_some());
@@ -2452,17 +2557,6 @@ impl App {
             self.worker.send(Job::SetUp(Box::new(plan)));
         }
     }
-}
-
-/// The drive here that already uses a NAS volume: the one with its serial
-/// number, or, where the NAS showed no serial (it asks for a sign-in), the
-/// one with its target's name.
-fn used_by(drives: &[DriveInfo], v: &NasVolume) -> Option<String> {
-    let uses = |d: &&DriveInfo| match (v.serial.as_str(), d.nas_serial()) {
-        ("", _) | (_, None) => d.nas_target() == Some(v.target.as_str()),
-        (serial, Some(s)) => s.eq_ignore_ascii_case(serial),
-    };
-    drives.iter().find(uses).map(|d| d.name.clone())
 }
 
 /// The smallest cache the steps offer.
@@ -2498,15 +2592,19 @@ fn whole_volume_cache_gib(size: u64, log_for: impl Fn(u64) -> u64) -> u64 {
     }
 }
 
-/// The name a drive on a volume gets at first: the volume's name in lower
-/// case, without the "cachedisk-" its NAS target may start with (as
-/// scripts/setup-drive.ps1 names them; "nasdisk-" before the rename).
-fn suggested_name(v: &NasVolume) -> String {
-    let name = v.short_name().to_ascii_lowercase();
-    match name.strip_prefix("cachedisk-").or_else(|| name.strip_prefix("nasdisk-")) {
-        Some(rest) if !rest.is_empty() => rest.to_string(),
-        _ => name,
-    }
+/// The name a drive on a volume gets at first: the one its backend
+/// suggests (the volume's own name), else the label of the $disk volume it
+/// is, else the backend's name; with a number after it when a drive here has
+/// that name already.
+fn suggested_name(v: &Candidate, backend: &str, drives: &[DriveInfo]) -> String {
+    let label = v.contents.as_ref().filter(|_| v.is_cachedisk()).map(|c| c.label.to_ascii_lowercase());
+    let base = [v.name.clone(), label, Some(backend.to_ascii_lowercase())]
+        .into_iter()
+        .flatten()
+        .find(|n| valid_name(n))
+        .unwrap_or_else(|| "drive".into());
+    let free = |n: &String| valid_name(n) && !drives.iter().any(|d| d.name == *n);
+    std::iter::once(base.clone()).chain((2..100).map(|i| format!("{base}{i}"))).find(free).unwrap_or(base)
 }
 
 /// The write log for fast writes: a sixteenth of the cache, 1 to 64 GiB.
@@ -2565,7 +2663,7 @@ fn write_log_control(ui: &mut Ui, theme: Theme, enabled: bool, cache: u64, log: 
             let mut gib = ((now + GIB / 2) / GIB).clamp(1, max);
             let slider = Slider::new(&mut gib, 1..=max).suffix(" GiB").logarithmic(true);
             let r = ui.add_enabled(enabled, slider).labelled_by(label.id).on_hover_text(
-                "Writes wait here until the NAS has them. Once it is full, writes go at the NAS's speed.",
+                "Writes wait here until the volume has them. Once it is full, writes go at the volume's speed.",
             );
             if r.changed() {
                 *log = LogSize::Chosen(gib * GIB);
@@ -2580,7 +2678,7 @@ fn write_log_control(ui: &mut Ui, theme: Theme, enabled: bool, cache: u64, log: 
         let now = log.bytes(cache);
         ui.label(
             RichText::new(format!(
-                "{} for writes waiting for the NAS, {} for cached reads.",
+                "{} for writes waiting for the volume, {} for cached reads.",
                 view::size(now),
                 view::size(cache.saturating_sub(now))
             ))
@@ -2857,6 +2955,10 @@ fn drive_card(ui: &mut Ui, theme: Theme, v: &DriveView, name: &str, busy: bool) 
                 }
             });
         });
+        // What holds the drive, then how it is reached.
+        if let Some(s) = &v.source {
+            ui.label(RichText::new(s).color(theme::weak(theme)).small());
+        }
         if let Some(n) = &v.nas {
             ui.label(RichText::new(n).color(theme::weak(theme)));
         }
@@ -2901,6 +3003,95 @@ fn labelled_text(ui: &mut Ui, theme: Theme, label: &str, value: &mut String, pas
     ui.add(TextEdit::singleline(value).id(id).password(password).frame(frame).desired_width(320.0)).labelled_by(l.id);
 }
 
+/// A choice drawn as a card: a radio button with its title, and a line on
+/// what it is. True when it was clicked.
+fn choice_card(ui: &mut Ui, theme: Theme, picked: bool, enabled: bool, title: &str, about: &str) -> bool {
+    let (fill, border) = theme::field(theme);
+    let stroke = if picked { Stroke::new(1.5, theme::accent(theme)) } else { Stroke::new(1.0, border) };
+    let mut clicked = false;
+    Frame::new().fill(fill).stroke(stroke).corner_radius(8).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let title = RichText::new(title).family(theme::semibold());
+        clicked = ui.add_enabled(enabled, RadioButton::new(picked, title)).clicked();
+        // Under the title, and wrapped to the card.
+        Frame::new().inner_margin(Margin { left: 22, right: 0, top: 0, bottom: 0 }).show(ui, |ui| {
+            ui.label(RichText::new(about).color(theme::weak(theme)));
+        });
+    });
+    ui.add_space(4.0);
+    clicked
+}
+
+/// What a volume holds, or why it cannot be used, in a few words.
+fn volume_state(v: &Candidate) -> String {
+    let state = match (&v.in_use_by, &v.blocked, &v.contents) {
+        (Some(d), _, _) => format!("used by the drive {d} on this computer"),
+        (None, Some(_), _) => "cannot be used".to_string(),
+        (None, None, Some(c)) if c.kind == "blank" => "blank".to_string(),
+        (None, None, Some(c)) if c.kind == "cachedisk" && c.label.is_empty() => "already a $disk drive".to_string(),
+        (None, None, Some(c)) if c.kind == "cachedisk" => format!("already a $disk drive (\"{}\")", c.label),
+        (None, None, Some(c)) if c.what.is_empty() => "holds other data".to_string(),
+        (None, None, Some(c)) => format!("holds other data ({})", c.what),
+        (None, None, None) => "what it holds is not known".to_string(),
+    };
+    match v.size_bytes {
+        Some(b) if b > 0 => format!("{}, {state}", view::size(b)),
+        _ => state,
+    }
+}
+
+/// The warnings that every one of two or more volumes has.
+fn common_warnings(volumes: &[Candidate]) -> Vec<String> {
+    match volumes {
+        [first, rest @ ..] if !rest.is_empty() => {
+            first.warnings.iter().filter(|w| rest.iter().all(|v| v.warnings.contains(w))).cloned().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A volume on the Volume step: a radio button with its title, then its
+/// size and what it holds; its details; what picking it erases; reasons to
+/// think twice (but those said above all of them); and why it cannot be
+/// picked. True when it was clicked.
+fn volume_choice(ui: &mut Ui, theme: Theme, v: &Candidate, said: &[String], picked: bool) -> bool {
+    let mut clicked = false;
+    ui.horizontal_wrapped(|ui| {
+        clicked = ui.add_enabled(v.usable(), RadioButton::new(picked, &v.title)).clicked();
+        ui.label(RichText::new(volume_state(v)).color(theme::weak(theme)));
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(22.0);
+        ui.vertical(|ui| {
+            let weak = theme::weak(theme);
+            if !v.detail.is_empty() {
+                ui.label(RichText::new(&v.detail).color(weak).small());
+            }
+            match (&v.blocked, &v.in_use_by) {
+                (Some(why), None) => {
+                    ui.label(RichText::new(format!("Cannot be used: {why}")).color(weak).small());
+                }
+                (None, None) => {
+                    if let (Some(e), false) = (&v.erases, v.is_cachedisk()) {
+                        let text = RichText::new(format!("Setting a drive up here erases {e}")).small();
+                        ui.colored_label(theme::danger(theme), text);
+                    }
+                    if let (None, Some(why)) = (&v.contents, &v.contents_error) {
+                        ui.label(RichText::new(format!("What it holds is not known: {why}")).color(weak).small());
+                    }
+                    for warning in v.warnings.iter().filter(|w| !said.contains(w)) {
+                        let text = RichText::new(capitalized(warning)).small();
+                        ui.colored_label(theme::health(theme, Health::Waiting), text);
+                    }
+                }
+                _ => {}
+            }
+        });
+    });
+    ui.add_space(4.0);
+    clicked
+}
+
 /// Back and Next; `Some(true)` for Next, `Some(false)` for Back.
 fn next_back(ui: &mut Ui, theme: Theme, next_ok: bool, has_back: bool) -> Option<bool> {
     let mut out = None;
@@ -2942,39 +3133,64 @@ fn capitalized(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Settings;
+    use crate::model::FoundContents;
 
-    fn volume(target: &str, size: u64, serial: &str) -> NasVolume {
-        NasVolume { target: target.into(), size, serial: serial.into(), contents: Contents::Blank, in_use_by: None }
-    }
-
-    fn drive(name: &str, target: &str, serial: Option<&str>) -> DriveInfo {
-        let settings =
-            Settings { nas_target: Some(target.into()), nas_serial: serial.map(Into::into), ..Settings::default() };
-        DriveInfo { name: name.into(), settings: Some(settings), ..DriveInfo::default() }
-    }
-
-    #[test]
-    fn a_volume_is_used_by_the_drive_with_its_serial_or_target() {
-        let games = "iqn.2005-10.org.freenas.ctl:cachedisk-games";
-        let drives = [drive("games", games, Some("093D9290AD13C59")), drive("other", "iqn.x:other", None)];
-        assert_eq!(used_by(&drives, &volume(games, 1 << 40, "093d9290ad13c59")), Some("games".into()));
-        // The NAS showed no serial (it asks for a sign-in): the name tells.
-        assert_eq!(used_by(&drives, &volume(games, 0, "")), Some("games".into()));
-        // A new volume behind the same name is not the drive's.
-        assert_eq!(used_by(&drives, &volume(games, 1 << 40, "1234")), None);
-        // A drive whose serial is not known: the name tells.
-        assert_eq!(used_by(&drives, &volume("iqn.x:other", 1 << 30, "77")), Some("other".into()));
-        assert_eq!(used_by(&drives, &volume("iqn.x:new", 1 << 30, "")), None);
+    fn candidate(name: Option<&str>, kind: &str, label: &str) -> Candidate {
+        let contents = FoundContents { kind: kind.into(), label: label.into(), ..FoundContents::default() };
+        Candidate { name: name.map(Into::into), contents: Some(contents), ..Candidate::default() }
     }
 
     #[test]
     fn a_drive_is_named_after_its_volume() {
-        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:cachedisk-apptest", 0, "")), "apptest");
-        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:Games", 0, "")), "games");
-        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:cachedisk-", 0, "")), "cachedisk-");
-        assert_eq!(suggested_name(&volume("iqn.2005-10.org.freenas.ctl:nasdisk-games", 0, "")), "games");
-        assert_eq!(capitalized(&suggested_name(&volume("iqn.x:cachedisk-apptest", 0, ""))), "Apptest");
+        let none: [DriveInfo; 0] = [];
+        let blank = |name| candidate(name, "blank", "");
+        assert_eq!(suggested_name(&blank(Some("apptest")), "iscsi", &none), "apptest");
+        assert_eq!(capitalized(&suggested_name(&blank(Some("apptest")), "iscsi", &none)), "Apptest");
+        // A $disk volume: its label.
+        assert_eq!(suggested_name(&candidate(None, "cachedisk", "Games"), "disk", &none), "games");
+        // Neither: the backend's name, with a number where a drive has it.
+        assert_eq!(suggested_name(&blank(None), "disk", &none), "disk");
+        let taken = ["disk", "disk2"].map(|n| DriveInfo { name: n.into(), ..DriveInfo::default() });
+        assert_eq!(suggested_name(&blank(None), "disk", &taken), "disk3");
+        // A label that is no drive name is passed over.
+        assert_eq!(suggested_name(&candidate(None, "cachedisk", "My games"), "nbd", &none), "nbd");
+    }
+
+    #[test]
+    fn a_warning_all_volumes_have_is_said_once() {
+        let warned =
+            |w: &[&str]| Candidate { warnings: w.iter().map(|w| w.to_string()).collect(), ..Candidate::default() };
+        let open = "not encrypted";
+        assert_eq!(common_warnings(&[warned(&[open]), warned(&["removable", open])]), [open]);
+        assert!(common_warnings(&[warned(&[open]), warned(&[])]).is_empty());
+        // One volume keeps its own.
+        assert!(common_warnings(&[warned(&[open])]).is_empty());
+        assert!(common_warnings(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_volume_says_what_it_holds() {
+        let sized = |c: Candidate| Candidate { size_bytes: Some(4 << 40), ..c };
+        assert_eq!(volume_state(&sized(candidate(None, "blank", ""))), "4 TiB, blank");
+        assert_eq!(volume_state(&candidate(None, "cachedisk", "Games")), "already a $disk drive (\"Games\")");
+        let other = Candidate {
+            contents: Some(FoundContents {
+                kind: "other".into(),
+                what: "an NTFS file system".into(),
+                ..Default::default()
+            }),
+            ..Candidate::default()
+        };
+        assert_eq!(volume_state(&other), "holds other data (an NTFS file system)");
+        let used =
+            Candidate { in_use_by: Some("games".into()), blocked: Some("the drive games uses it".into()), ..other };
+        assert_eq!(volume_state(&used), "used by the drive games on this computer");
+        let locked =
+            Candidate { blocked: Some("login refused".into()), contents_error: Some("x".into()), ..Default::default() };
+        assert_eq!(volume_state(&locked), "cannot be used");
+        let unread =
+            Candidate { contents_error: Some("only an administrator can read it".into()), ..Default::default() };
+        assert_eq!(volume_state(&unread), "what it holds is not known");
     }
 
     #[test]

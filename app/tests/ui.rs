@@ -6,8 +6,8 @@
 //! differently.
 
 use cachedisk_app::app::Screen;
-use cachedisk_app::backend::{Backend, CacheChange, Demo, Install, NasAddress, NasVolume, Plan, Platform, TrayState};
-use cachedisk_app::model::{DriveInfo, DriveList, LocalDisk, Status};
+use cachedisk_app::backend::{Answers, Backend, CacheChange, Demo, Install, Plan, Platform, TrayState};
+use cachedisk_app::model::{BackendKind, DriveInfo, DriveList, LocalDisk, Status, VolumeList};
 use cachedisk_app::{theme, App};
 use eframe::egui::{self, accesskit, accesskit::Role, Theme};
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -63,7 +63,9 @@ fn the_drives_screen_shows_each_drive() {
         "Cache on",
         "96% of reads came from the SSD in the last minute",
         "Not yet on the NAS: 1.2 GiB, being sent at 310 MiB/s",
-        "Everything is on the NAS",
+        "Everything is on the disk",
+        "NAS volume iqn.2005-10.org.freenas.ctl:games at nas.local:3260",
+        "Disk partition 3F0E9C1A-5B2D-4C8E-9F7A-1B2C3D4E5F60",
         "Mount at startup is off",
         "Demo: these drives are made up",
     ] {
@@ -113,37 +115,50 @@ fn manage_shows_what_the_drive_is_made_of() {
     assert!(has(&h, "Add a drive"));
 }
 
+const MEDIA: &str = "iqn.2005-10.org.freenas.ctl:media";
+
 #[test]
 fn add_a_drive_in_five_steps() {
     let mut h = harness();
     h.run();
     h.get_by_label("Add a drive").click();
     h.run();
-    assert!(has(&h, "Which NAS?"));
+    assert!(has(&h, "Where is the drive kept?"));
+    // Each backend that sets drives up, the first one picked; not a file,
+    // which is set up by hand.
+    for title in ["NAS volume (TrueNAS or another iSCSI NAS)", "Disk partition", "NBD export"] {
+        assert!(has(&h, title), "{title:?} is missing");
+    }
+    assert!(!has(&h, "for tests, and for any disk"));
+    assert!(has(&h, "CHAP user name"));
+    // The CHAP secret is asked for once there is a CHAP user name.
+    assert!(h.query_by_label("CHAP secret").is_none());
     // Find volumes waits for an address.
     assert!(h.get_by_label("Find volumes").accesskit_node().is_disabled());
-    let address = "NAS address (name or IP address)";
-    h.get_by_role_and_label(Role::TextInput, address).focus();
-    h.run();
-    h.get_by_role_and_label(Role::TextInput, address).type_text("nas.local");
-    h.run();
-    snapshot(&mut h, "add-nas");
+    type_into(&mut h, "NAS address", "nas.local");
+    snapshot(&mut h, "add-source");
     h.get_by_label("Find volumes").click();
     h.run();
 
     assert!(has(&h, "Which volume?"));
+    // Where the search looked.
+    assert!(has(&h, "nas.local:3260"));
+    // The blank volume is picked.
+    assert_eq!(h.get_by_label(MEDIA).accesskit_node().toggled(), Some(accesskit::Toggled::True));
     // The volume the games drive uses cannot be picked again.
-    assert!(has(&h, "games: 8 TiB, used by the drive games on this computer"));
-    assert!(h.get_by_label_contains("games: 8 TiB").accesskit_node().is_disabled());
+    assert!(has(&h, "8 TiB, used by the drive games on this computer"));
+    assert!(h.get_by_label("iqn.2005-10.org.freenas.ctl:games").accesskit_node().is_disabled());
     // A volume that holds other data needs the erase box ticked.
-    h.get_by_label_contains("backup: 2 TiB").click();
+    h.get_by_label("iqn.2005-10.org.freenas.ctl:backup").click();
     h.run();
+    assert!(has(&h, "Setting a drive up here erases what it holds (an NTFS file system)"));
     assert!(h.get_by_label("Next").accesskit_node().is_disabled());
-    h.get_by_label("Erase everything on this volume").click();
+    h.get_by_label("Erase what it holds (an NTFS file system)").click();
     h.run();
     assert!(!h.get_by_label("Next").accesskit_node().is_disabled());
-    h.get_by_label_contains("media: 4 TiB, blank").click();
+    h.get_by_label(MEDIA).click();
     h.run();
+    snapshot(&mut h, "add-volume");
     h.get_by_label("Next").click();
     h.run();
 
@@ -162,13 +177,147 @@ fn add_a_drive_in_five_steps() {
     h.run();
 
     assert!(has(&h, "Review"));
-    assert!(has(&h, "Set up erases the volume media"));
-    assert!(has(&h, "media at M:"));
+    for text in [
+        "NAS volume (TrueNAS or another iSCSI NAS)",
+        "nas.local",
+        "iqn.2005-10.org.freenas.ctl:media, 4 TiB",
+        "Set up makes a new $disk volume on iqn.2005-10.org.freenas.ctl:media, then a new file system labelled \"Media\".",
+        "media at M:",
+    ] {
+        assert!(has(&h, text), "{text:?} is missing");
+    }
     snapshot(&mut h, "add-review");
     h.get_by_label("Set up").click();
     h.run();
     assert!(has(&h, "Done: the drive media is set up and mounted at M:."));
     assert_eq!(h.query_all_by_label("Mounted").count(), 2);
+    // The new drive says what holds it.
+    assert!(has(&h, "NAS volume iqn.2005-10.org.freenas.ctl:media at nas.local:3260"));
+}
+
+/// Types over what the text box labelled `label` holds (a password box
+/// too).
+fn type_into(h: &mut Harness<'_, App>, label: &str, text: &str) {
+    let secret = h.query_by_role_and_label(Role::PasswordInput, label).is_some();
+    let role = if secret { Role::PasswordInput } else { Role::TextInput };
+    h.get_by_role_and_label(role, label).focus();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(role, label).type_text(text);
+    h.run();
+}
+
+#[test]
+fn a_chap_secret_goes_with_a_chap_user_name() {
+    let mut h = harness();
+    h.run();
+    h.get_by_label("Add a drive").click();
+    h.run();
+    type_into(&mut h, "NAS address", "nas.local");
+    type_into(&mut h, "CHAP user name", "cachedisk");
+    // Now the secret too.
+    assert!(h.get_by_label("Find volumes").accesskit_node().is_disabled());
+    type_into(&mut h, "CHAP secret", "a-chap-secret-1");
+    // Below the window's edge now: scrolled to first.
+    h.get_by_label("Find volumes").scroll_to_me();
+    h.run();
+    h.get_by_label("Find volumes").click();
+    h.run();
+    assert!(has(&h, "Which volume?"));
+    for _ in 0..3 {
+        h.get_by_label("Next").click();
+        h.run();
+    }
+    // The review names the user but never shows the secret.
+    assert!(has(&h, "CHAP user name"));
+    assert!(!has(&h, "a-chap-secret-1"));
+}
+
+#[test]
+fn add_a_drive_on_a_disk_of_this_computer() {
+    let mut h = harness();
+    h.run();
+    h.get_by_label("Add a drive").click();
+    h.run();
+    h.get_by_label("Disk partition").click();
+    h.run();
+    // Nothing to ask: the disks are this computer's.
+    assert!(h.query_by_label("NAS address").is_none());
+    h.get_by_label("Find volumes").click();
+    h.run();
+    assert!(has(&h, "Which volume?"));
+    // The disk the computer runs from is never offered.
+    assert!(h.get_by_label("disk 0 (the whole disk)").accesskit_node().is_disabled());
+    assert!(has(&h, "Cannot be used: disk 0 is the disk this computer runs from"));
+    // The free space is picked: nothing is erased.
+    let free = "disk 1 (free space from 1.5 TiB)";
+    assert_eq!(h.get_by_label(free).accesskit_node().toggled(), Some(accesskit::Toggled::True));
+    assert!(has(&h, "a new partition in free space; nothing is erased"));
+    // The old backup partition, replaced, erases what it holds.
+    h.get_by_label("disk 1, partition 1").click();
+    h.run();
+    assert!(has(&h, "Setting a drive up here erases the partition disk 1, partition 1 and what it holds"));
+    assert!(h.get_by_label("Next").accesskit_node().is_disabled());
+    // A USB disk is away while it is unplugged.
+    assert!(has(&h, "A removable disk: the drive is away while it is unplugged"));
+    h.get_by_label(free).click();
+    h.run();
+    snapshot(&mut h, "add-volume-disk");
+    for _ in 0..3 {
+        h.get_by_label("Next").click();
+        h.run();
+    }
+    assert!(has(&h, "Review"));
+    // A name, though free space has none: the backend's; D: is the SSD's.
+    assert!(has(&h, "disk at H:"));
+    assert!(has(&h, "Set up makes a new $disk volume on disk 1 (free space from 1.5 TiB)"));
+    h.get_by_label("Set up").click();
+    h.run();
+    assert!(has(&h, "Done: the drive disk is set up and mounted at H:."));
+    assert!(has(&h, "Waiting for the disk") || has(&h, "Disk connected"));
+}
+
+#[test]
+fn add_a_drive_on_an_nbd_server() {
+    let mut h = harness();
+    h.run();
+    h.get_by_label("Add a drive").click();
+    h.run();
+    h.get_by_label("NBD export").click();
+    h.run();
+    assert!(h.get_by_label("Find volumes").accesskit_node().is_disabled());
+    type_into(&mut h, "NBD server", "nbd.lan");
+    h.get_by_label("Find volumes").click();
+    h.run();
+    assert!(has(&h, "Which volume?"));
+    // Over the network, NBD is neither private nor signed in.
+    assert!(has(&h, "NBD has no login and is not encrypted"));
+    assert!(has(&h, "nbd://nbd.lan:10809/vm-images"));
+    for _ in 0..3 {
+        h.get_by_label("Next").click();
+        h.run();
+    }
+    assert!(has(&h, "vm-images at V:"));
+    h.get_by_label("Set up").click();
+    h.run();
+    assert!(has(&h, "Done: the drive vm-images is set up and mounted at V:."));
+    assert!(has(&h, "NBD export vm-images at nbd.lan:10809"));
+}
+
+#[test]
+fn a_search_that_fails_says_why() {
+    let mut h = harness();
+    h.run();
+    h.get_by_label("Add a drive").click();
+    h.run();
+    type_into(&mut h, "NAS address", "nowhere.invalid");
+    h.get_by_label("Find volumes").click();
+    h.run();
+    // Still on the first step, to fix the address.
+    assert!(has(&h, "Where is the drive kept?"));
+    assert!(has(&h, "Cannot find nowhere.invalid: no such name"));
+    assert!(!h.get_by_label("Find volumes").accesskit_node().is_disabled());
 }
 
 /// The demo, but setting up fails at the login to the NAS.
@@ -193,8 +342,11 @@ impl Backend for LoginFails {
     fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
         self.0.allow_mount(d)
     }
-    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
-        self.0.find_volumes(nas)
+    fn backends(&self) -> Result<Vec<BackendKind>, String> {
+        self.0.backends()
+    }
+    fn find_volumes(&self, kind: &BackendKind, answers: &Answers) -> Result<VolumeList, String> {
+        self.0.find_volumes(kind, answers)
     }
     fn set_up(&self, _: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
         progress("Checking the request");
@@ -271,8 +423,11 @@ impl Backend for FromNasdisk {
     fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
         self.demo.allow_mount(d)
     }
-    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
-        self.demo.find_volumes(nas)
+    fn backends(&self) -> Result<Vec<BackendKind>, String> {
+        self.demo.backends()
+    }
+    fn find_volumes(&self, kind: &BackendKind, answers: &Answers) -> Result<VolumeList, String> {
+        self.demo.find_volumes(kind, answers)
     }
     fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
         self.demo.set_up(plan, progress)
@@ -407,7 +562,7 @@ fn resize_a_cache() {
     // Onto C:, without a write log.
     h.get_by_label_contains("C: NVMe SSD").click();
     h.run();
-    h.get_by_label("Safest: every write waits for the NAS").click();
+    h.get_by_label("Safest: every write waits for the disk").click();
     h.run();
     assert!(has(&h, "300 GiB on C:, without a write log"));
     h.get_by_label("Resize the cache").click();
@@ -426,12 +581,12 @@ fn resize_with_another_write_log() {
     h.run();
     h.get_by_label("Resize the cache\u{2026}").click();
     h.run();
-    assert!(has(&h, "8 GiB for writes waiting for the NAS, 192 GiB for cached reads."));
+    assert!(has(&h, "8 GiB for writes waiting for the volume, 192 GiB for cached reads."));
     // Only the write log changes: that is a change too.
     h.get_by_role_and_label(Role::Slider, "Write log").set_value_accesskit(24.0);
     h.run();
     assert!(has(&h, "200 GiB on D:, with a write log of 24 GiB"));
-    assert!(has(&h, "24 GiB for writes waiting for the NAS, 176 GiB for cached reads."));
+    assert!(has(&h, "24 GiB for writes waiting for the volume, 176 GiB for cached reads."));
     assert!(!h.get_by_label("Resize the cache").accesskit_node().is_disabled());
     h.get_by_label("Use 12 GiB (suggested)").click();
     h.run();
@@ -448,27 +603,23 @@ fn add_a_drive_with_a_bigger_write_log() {
     h.run();
     h.get_by_label("Add a drive").click();
     h.run();
-    let address = "NAS address (name or IP address)";
-    h.get_by_role_and_label(Role::TextInput, address).focus();
-    h.run();
-    h.get_by_role_and_label(Role::TextInput, address).type_text("nas.local");
-    h.run();
+    type_into(&mut h, "NAS address", "nas.local");
     h.get_by_label("Find volumes").click();
     h.run();
-    h.get_by_label_contains("media: 4 TiB, blank").click();
+    h.get_by_label(MEDIA).click();
     h.run();
     h.get_by_label("Next").click();
     h.run();
     // 204 GiB on C:: a write log of 12 GiB is suggested, and follows the cache.
-    assert!(has(&h, "12 GiB for writes waiting for the NAS, 192 GiB for cached reads."));
+    assert!(has(&h, "12 GiB for writes waiting for the volume, 192 GiB for cached reads."));
     h.get_by_role_and_label(Role::Slider, "Cache size").set_value_accesskit(512.0);
     h.run();
-    assert!(has(&h, "32 GiB for writes waiting for the NAS, 480 GiB for cached reads."));
+    assert!(has(&h, "32 GiB for writes waiting for the volume, 480 GiB for cached reads."));
     h.get_by_role_and_label(Role::Slider, "Write log").set_value_accesskit(100.0);
     h.run();
-    assert!(has(&h, "100 GiB for writes waiting for the NAS, 412 GiB for cached reads."));
+    assert!(has(&h, "100 GiB for writes waiting for the volume, 412 GiB for cached reads."));
     // Safest writes have no write log, and no slider for it.
-    h.get_by_label("Safest: every write waits for the NAS").click();
+    h.get_by_label("Safest: every write waits until the volume has it").click();
     h.run();
     assert!(h.query_by_label("Write log").is_none());
     h.get_by_label("Fast: a write is done once the SSD has it (recommended)").click();
@@ -540,14 +691,10 @@ fn to_the_drive_step(h: &mut Harness<'_, App>) {
     h.run();
     h.get_by_label("Add a drive").click();
     h.run();
-    let address = "NAS address (name or IP address)";
-    h.get_by_role_and_label(Role::TextInput, address).focus();
-    h.run();
-    h.get_by_role_and_label(Role::TextInput, address).type_text("nas.local");
-    h.run();
+    type_into(h, "NAS address", "nas.local");
     h.get_by_label("Find volumes").click();
     h.run();
-    h.get_by_label_contains("media: 4 TiB, blank").click();
+    h.get_by_label(MEDIA).click();
     h.run();
     h.get_by_label("Next").click();
     h.run();
@@ -559,16 +706,6 @@ fn to_the_drive_step(h: &mut Harness<'_, App>) {
 /// The Linux demo, as the screenshots of the Linux screens show it.
 fn linux() -> Harness<'static, App> {
     harness_with(Arc::new(Demo::at(NOW, Platform::Linux)), Theme::Light)
-}
-
-/// Types over what a text field holds.
-fn type_into(h: &mut Harness<'_, App>, label: &str, text: &str) {
-    h.get_by_role_and_label(Role::TextInput, label).focus();
-    h.run();
-    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-    h.run();
-    h.get_by_role_and_label(Role::TextInput, label).type_text(text);
-    h.run();
 }
 
 #[test]
@@ -628,7 +765,11 @@ fn linux_makes_ext4_or_xfs_with_a_label_that_fits() {
     type_into(&mut h, "Label", "Media");
     h.get_by_label("Next").click();
     h.run();
-    assert!(has(&h, "Set up erases the volume media and makes a new XFS file system on it, labelled \"Media\"."));
+    assert!(has(
+        &h,
+        "Set up makes a new $disk volume on iqn.2005-10.org.freenas.ctl:media, then a new XFS file system labelled \
+         \"Media\"."
+    ));
     snapshot(&mut h, "linux-add-review");
     h.get_by_label("Set up").click();
     h.run();
@@ -644,7 +785,7 @@ fn the_volume_step_shows_this_computers_iscsi_name() {
     h.run();
     h.get_by_label("Add a drive").click();
     h.run();
-    type_into(&mut h, "NAS address (name or IP address)", "nas.local");
+    type_into(&mut h, "NAS address", "nas.local");
     h.get_by_label("Find volumes").click();
     h.run();
     assert!(has(&h, "This computer logs in to the NAS as iqn.2026-12.local.cachedisk.client:desktop"));
@@ -675,8 +816,11 @@ impl Backend for FromTheArchive {
     fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
         self.0.allow_mount(d)
     }
-    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
-        self.0.find_volumes(nas)
+    fn backends(&self) -> Result<Vec<BackendKind>, String> {
+        self.0.backends()
+    }
+    fn find_volumes(&self, kind: &BackendKind, answers: &Answers) -> Result<VolumeList, String> {
+        self.0.find_volumes(kind, answers)
     }
     fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
         self.0.set_up(plan, progress)
@@ -704,20 +848,16 @@ fn linux_from_the_archive_leaves_erasing_to_a_terminal() {
     h.run();
     h.get_by_label("Add a drive").click();
     h.run();
-    let address = "NAS address (name or IP address)";
-    h.get_by_role_and_label(Role::TextInput, address).focus();
-    h.run();
-    h.get_by_role_and_label(Role::TextInput, address).type_text("nas.local");
-    h.run();
+    type_into(&mut h, "NAS address", "nas.local");
     h.get_by_label("Find volumes").click();
     h.run();
-    h.get_by_label_contains("backup: 2 TiB").click();
+    h.get_by_label("iqn.2005-10.org.freenas.ctl:backup").click();
     h.run();
     assert!(has(&h, "erase it in a terminal with sudo cachedisk setup-erase"));
-    assert_eq!(h.query_all_by_label("Erase everything on this volume").count(), 0);
+    assert_eq!(h.query_all_by_label("Erase what it holds (an NTFS file system)").count(), 0);
     assert!(h.get_by_label("Next").accesskit_node().is_disabled());
     // A blank volume needs no erasing.
-    h.get_by_label_contains("media: 4 TiB, blank").click();
+    h.get_by_label(MEDIA).click();
     h.run();
     assert!(!h.get_by_label("Next").accesskit_node().is_disabled());
 }
@@ -772,7 +912,10 @@ impl Backend for Broken {
     fn allow_mount(&self, _: &DriveInfo) -> Result<String, String> {
         Err("no".into())
     }
-    fn find_volumes(&self, _: &NasAddress) -> Result<Vec<NasVolume>, String> {
+    fn backends(&self) -> Result<Vec<BackendKind>, String> {
+        Err("cannot run cachedisk: not found".into())
+    }
+    fn find_volumes(&self, _: &BackendKind, _: &Answers) -> Result<VolumeList, String> {
         Err("no".into())
     }
     fn set_up(&self, _: &Plan, _: &dyn Fn(&str)) -> Result<String, String> {
@@ -851,8 +994,11 @@ impl Backend for Unzipped {
     fn allow_mount(&self, d: &DriveInfo) -> Result<String, String> {
         self.demo.allow_mount(d)
     }
-    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
-        self.demo.find_volumes(nas)
+    fn backends(&self) -> Result<Vec<BackendKind>, String> {
+        self.demo.backends()
+    }
+    fn find_volumes(&self, kind: &BackendKind, answers: &Answers) -> Result<VolumeList, String> {
+        self.demo.find_volumes(kind, answers)
     }
     fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
         self.demo.set_up(plan, progress)
@@ -1186,7 +1332,9 @@ fn prefetch_a_folder_of_the_drive() {
     // Cancel closes it too.
     h.get_by_label("Prefetch a folder\u{2026}").click();
     h.run();
-    // The folder list's, below the job's.
+    // The folder list's, below the job's (and below the window's edge).
+    h.query_all_by_role_and_label(Role::Button, "Cancel").last().unwrap().scroll_to_me();
+    h.run();
     h.query_all_by_role_and_label(Role::Button, "Cancel").last().unwrap().click();
     h.run();
     assert!(h.query_by_label("Prefetch this folder").is_none());

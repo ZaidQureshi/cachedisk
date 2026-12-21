@@ -97,6 +97,10 @@ request.
 
 ## 2. Set the drive up
 
+On Windows and Linux the app does it: in Add a drive, pick **Disk
+partition**, then **Find volumes**, and pick one of what step 1 lists.
+The rest of this section does the same from the command line.
+
 ### Linux
 
 Write the request to a file, with the `disk_pick` from step 1:
