@@ -414,16 +414,13 @@ impl Served {
                 tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
                 tc.send_chunk = cfg.tcp_send_chunk;
                 tc.send_gap = (cfg.tcp_send_gap_us > 0).then(|| Duration::from_micros(cfg.tcp_send_gap_us.into()));
-                tc.send_quiet =
-                    (cfg.tcp_send_quiet_us > 0).then(|| Duration::from_micros(cfg.tcp_send_quiet_us.into()));
-                tc.send_quiet_most = Duration::from_micros(cfg.tcp_send_quiet_most_us.into());
                 tc.prefs.max_connections = cfg.iscsi_connections;
                 tc.direct_reads = cfg.direct_reads;
                 tc.direct_max = cfg.direct_reads_max;
                 let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
                 let listener = bind(cfg.listen)?;
                 info!(
-                    "serving {} (serial {}) on {}{}{}{}{}",
+                    "serving {} (serial {}) on {}{}{}{}",
                     cfg.iqn,
                     serial,
                     cfg.listen,
@@ -435,14 +432,6 @@ impl Served {
                     },
                     match target.config.send_gap {
                         Some(g) => format!(", {} us between sends", g.as_micros()),
-                        None => String::new(),
-                    },
-                    match target.config.send_quiet {
-                        Some(q) => format!(
-                            ", sends wait for {} us without commands ({} us at most)",
-                            q.as_micros(),
-                            target.config.send_quiet_most.as_micros()
-                        ),
                         None => String::new(),
                     }
                 );

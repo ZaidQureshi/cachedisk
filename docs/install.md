@@ -195,17 +195,6 @@ other gaps against your installed build. With several connections per
 session, each connection counts the gap from its own sends; with four,
 the test PC still stalled at QD32, with or without a gap.
 
-**Waiting for the initiator to stop sending (`tcp_send_quiet_us`).**
-Off by default, and still being measured. With `tcp_send_quiet_us = N`,
-a batch of responses also waits until no command or other PDU has
-arrived from the initiator for N microseconds, while more responses join
-it, so that it does not land while the initiator is still sending its
-next commands; a batch waits `tcp_send_quiet_most_us` (500) at the
-longest. A batch of 256 KiB or more, or one with anything but SCSI
-responses (an R2T, a NOP-In), goes at once. The statistics lines count
-the waits as `waits for the initiator to stop sending`, and those that
-reached the limit as `cut short`.
-
 ## 5. Prepare the volume and the cache
 
 ```

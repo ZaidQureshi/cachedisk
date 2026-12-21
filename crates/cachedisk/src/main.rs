@@ -227,10 +227,7 @@ Windows, auto elsewhere; auto lets the system size it, or 64K to 64M),
 tcp_send_gap_us (60 on Windows, 0 elsewhere; up to 1000: the least time
 between two sends of responses, while more responses join the next one,
 as Windows' initiator can stall when responses arrive while it sends its
-next commands), tcp_send_quiet_us (0: off; up to 1000: before a send of
-responses, wait until the initiator has sent nothing for that many
-microseconds, for tcp_send_quiet_most_us at the longest: 500, 1 to
-10000), tcp_coalesce_us (0, but 100 on Windows with
+next commands), tcp_coalesce_us (0, but 100 on Windows with
 tcp_send_gap_us = 0; up to 10000: wait that many microseconds for the
 responses of the commands running and send them together, as Windows'
 initiator stalls when responses arrive microseconds apart),

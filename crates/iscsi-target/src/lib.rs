@@ -90,16 +90,6 @@ pub struct TargetConfig {
     /// while the initiator is sending its next commands can hold its
     /// connection up for 8 to 32 ms.
     pub send_gap: Option<std::time::Duration>,
-    /// Before a send of SCSI responses, wait until no PDU has arrived from
-    /// the initiator for this long, spinning while the responses that
-    /// become ready join the batch, for `send_quiet_most` at the longest:
-    /// with Windows' loopback, responses that land while the initiator is
-    /// still sending its next commands can hold the connection up for a
-    /// timer tick. A batch of 256 KiB or more, or one holding anything but
-    /// SCSI responses, goes at once.
-    pub send_quiet: Option<std::time::Duration>,
-    /// The longest a batch waits for `send_quiet`.
-    pub send_quiet_most: std::time::Duration,
     /// Serve the reads the device lets the target serve itself
     /// ([`BlockDevice::direct`]) straight from its file: the connection's
     /// threads read it with asynchronous I/O, with no worker in between.
@@ -132,8 +122,6 @@ impl TargetConfig {
             send_chunk: 256 * 1024,
             coalesce: None,
             send_gap: None,
-            send_quiet: None,
-            send_quiet_most: std::time::Duration::from_micros(500),
             direct_reads: false,
             direct_max: 0,
         }
