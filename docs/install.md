@@ -155,9 +155,12 @@ every read from the SSD (DiskSpd, one thread; averages of 3 rounds):
 | 1 MiB sequential, 8 in flight | 4,430 MiB/s | 2,940 | 3,390 |
 
 With 32 small reads in flight, some reads also stalled for 10 to 12 ms.
-So leave it at 1 unless your own measurements say otherwise. The
-variants `conn2` and `conn4` of `scripts/speed-variants.ps1` measure
-them against your installed build.
+Those runs used Windows' inline loopback handling, the test PC's
+default; with it, leave the setting at 1 unless your own measurements
+say otherwise. With Windows' worker loopback mode, 4 connections are
+faster: see **Windows' worker loopback mode** below. The variants
+`conn2` and `conn4` of `scripts/speed-variants.ps1` measure them against
+your installed build.
 
 **Direct reads (`direct_reads`).** A read whose data is all in the SSD
 cache, in whole 4 KiB blocks and none of it waiting in the write log, is
@@ -192,8 +195,57 @@ coalescing, 8 workers) and beat them everywhere but 4 KiB at QD4 (4%
 lower, within the spread from one restart to the next). The variants
 `gap30`, `gap60` and `gap100` of `scripts/speed-variants.ps1` measure
 other gaps against your installed build. With several connections per
-session, each connection counts the gap from its own sends; with four,
-the test PC still stalled at QD32, with or without a gap.
+session, each connection counts the gap from its own sends; with four
+and inline loopback, the test PC still stalled at QD32, with or without
+a gap. In worker loopback mode with four connections, the 60 us gap was
+a little faster overall than no gap.
+
+**Windows' worker loopback mode, with four connections.** Windows does
+the TCP work of connections inside the PC (loopback) either in the
+threads of the programs at both ends ("inline", the test PC's default)
+or on worker threads of its own ("worker"); `netsh` calls this the
+loopback execution mode. Microsoft says inline favors latency and worker
+favors throughput, and advises leaving these settings at their defaults
+on general-purpose PCs ([TCP/IP performance known
+issues](https://learn.microsoft.com/en-us/troubleshoot/windows-server/networking/tcpip-performance-known-issues)).
+For the drive, worker mode with 8 worker threads and
+`iscsi_connections = 4` was about a third faster on a Windows 11 test PC
+(DiskSpd, one thread unless noted, every read from the SSD, 0.4.0's
+defaults otherwise; averages of 2 rounds, alternating):
+
+| | inline, 1 connection | worker mode, 4 connections | change |
+|---|---|---|---|
+| 4 KiB random, QD1 | 8,600 reads/s | 8,549 | -1% |
+| 4 KiB random, QD4 | 23,660 reads/s | 33,044 | +40% |
+| 4 KiB random, QD8 | 39,062 reads/s | 53,731 | +38% |
+| 4 KiB random, QD32 | 94,759 reads/s | 127,039 | +34% |
+| 4 KiB random, 4 threads at QD32 | 212,262 reads/s | 336,313 | +58% |
+| 64 KiB random, QD8 | 1,675 MiB/s | 2,469 | +47% |
+| 1 MiB sequential, QD8 | 4,660 MiB/s | 6,355 | +36% |
+
+The slowest reads (p99) were faster too, for example 1.0 ms against
+4.3 ms from 4 threads at QD32. The cost is CPU time: at QD32, 28% of the
+test PC's 32 logical processors (8% inline), from 4 threads at QD32 42%
+(19%), and 4 to 14% at lower depths. The two settings go together: in
+worker mode with one connection, 1 MiB reads fell below 1,000 MiB/s.
+16 worker threads were no faster than 8, and 8 connections were faster
+at QD8 and for 1 MiB reads but slower at QD1 and QD32. The mode applies
+to every program's IPv4 loopback connections, not only the drive's
+(which uses 127.0.0.1). To switch, from PowerShell as administrator:
+
+```
+netsh int ipv4 show global       # note the loopback values, to go back to them
+netsh int ipv4 set global loopbackexecutionmode=worker
+netsh int ipv4 set global loopbackworkercount=8
+```
+
+netsh ignores the worker count outside worker mode, so set it after the
+mode; both stay set across restarts. Then add `iscsi_connections = 4` to
+the drive's configuration and restart the drive (`stop`, then
+`service start`, as under [Upgrading](#upgrading); `stop` names any
+program that still has the drive open). To go back, set
+`loopbackexecutionmode` to the value you noted (`inline` on the test
+PC), remove `iscsi_connections`, and restart the drive.
 
 ## 5. Prepare the volume and the cache
 

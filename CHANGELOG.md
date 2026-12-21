@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Docs: Windows' worker loopback mode with `iscsi_connections = 4`
+  (install.md, Configure). On a Windows 11 PC it made cached reads about
+  a third faster than 0.4.0's defaults (4 KiB at QD8 53,731 reads/s
+  against 39,062; 1 MiB at QD8 6,355 MiB/s against 4,660), at a higher
+  CPU cost for deep queues. It is a Windows-wide setting for IPv4
+  loopback; the guide shows how to switch and how to go back.
+
 ## 0.4.0
 
 Faster cached reads on Windows: with the new defaults, 4 KiB reads at
