@@ -26,6 +26,11 @@ on:
         description: 'Seconds measured per test'
         required: false
         default: '3'
+      ram:
+        description: 'Cache and local file in RAM (/dev/shm), so that the runner disk does not cap every result'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -53,7 +58,12 @@ jobs:
           # connections and direct reads.
           OTHER_VARIANTS: ${{ inputs.variants }}
           VARIANTS: ${{ inputs.variants || 'base:workers = 8, reply_batching = no, nbd_send_buffer = auto, cpu_latency_us = off, direct_reads = no; new:nbd_connections = 2, direct_reads = yes' }}
+          ON_RAM: ${{ inputs.ram }}
         run: |
+          if [ "$ON_RAM" = true ]; then
+            sudo mkdir -p /dev/shm/speed && sudo chown "$(id -u):$(id -g)" /dev/shm/speed
+            ln -s /dev/shm/speed "$RUNNER_TEMP/speed"
+          fi
           scripts/speed-linux-docker.sh "$RUNNER_TEMP/speed" | tee "$RUNNER_TEMP/speed.log"
           tail -n 1 "$RUNNER_TEMP/speed.log" | grep -q 'exit code 0$'
           test ! -e "$RUNNER_TEMP/speed/cache.bin" && test ! -e "$RUNNER_TEMP/speed/local.bin"
