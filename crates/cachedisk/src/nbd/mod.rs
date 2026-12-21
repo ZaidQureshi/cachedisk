@@ -18,6 +18,7 @@
 //! mapper, LVM, RAID, swap) or open in a process: the kernel would fail the
 //! file system's I/O once the device goes.
 
+mod direct;
 mod netlink;
 mod qos;
 pub(crate) mod server;
@@ -236,6 +237,7 @@ impl Nbd {
             batching: cfg.reply_batching,
             send_buffer: cfg.nbd_send_buffer,
             qos,
+            direct: cfg.direct_reads.then_some(cfg.direct_reads_max),
         };
         let server = Server::start(engine, ours, tuning).map_err(|e| format!("cannot start the NBD threads: {e}"))?;
         let fds: Vec<RawFd> = kernel.iter().map(AsRawFd::as_raw_fd).collect();
@@ -340,6 +342,12 @@ impl Nbd {
 
     pub(crate) fn stats(&self) -> TargetStats {
         self.server.as_ref().map(Server::stats).unwrap_or_default()
+    }
+
+    /// The most direct reads in flight on each connection (0: no limit),
+    /// when reads of cache hits go straight to the cache file.
+    pub(crate) fn direct_reads(&self) -> Option<usize> {
+        self.server.as_ref().and_then(Server::direct_reads)
     }
 
     /// Why the kernel's connection ended, when it was not our detach: the

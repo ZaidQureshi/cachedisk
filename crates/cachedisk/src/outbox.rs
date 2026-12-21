@@ -227,6 +227,44 @@ impl Outbox {
         self.send_rounds(vec![r])
     }
 
+    /// Sends several replies that one thread has at once (the direct reads
+    /// that one look at the io_uring found ended): in one call when nobody
+    /// is sending, as the sending thread; otherwise each as [`Outbox::send`]
+    /// would. An error is the first one met; every reply is dealt with
+    /// either way, as `send` deals with one.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn send_all(&self, mut rs: Vec<Reply>) -> io::Result<()> {
+        if rs.len() <= 1 {
+            return rs.pop().map_or(Ok(()), |r| self.send(r));
+        }
+        let mut st = self.lock();
+        if st.failed.is_none() && !st.sending {
+            if !self.batching {
+                // Together, holding the lock while sending, as each in turn.
+                let res = self.write(&rs);
+                if let Err(e) = &res {
+                    st.failed = Some((e.kind(), e.to_string()));
+                }
+                drop(st);
+                self.finish(rs);
+                return res;
+            }
+            st.sending = true;
+            drop(st);
+            return self.send_rounds(rs);
+        }
+        drop(st);
+        let mut res = Ok(());
+        for r in rs {
+            if let Err(e) = self.send(r) {
+                if res.is_ok() {
+                    res = Err(e);
+                }
+            }
+        }
+        res
+    }
+
     /// As the sending thread: sends `batch`, then whatever was queued
     /// meanwhile, until the queue is empty or a thread with a large reply
     /// waits for its turn.
@@ -586,6 +624,69 @@ mod tests {
         // one after.
         assert_eq!(count.replied.load(Relaxed), 3);
         assert_eq!(count.recycled.load(Relaxed), 7);
+    }
+
+    #[test]
+    fn replies_sent_together_go_out_in_one_round() {
+        for batching in [false, true] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let count = Arc::new(Count::default());
+            let out = Outbox::new(ours, batching, count.clone());
+            let reader = thread::spawn(move || read_replies(theirs, 12));
+            let lens = [0, 3, 4096, 65_537, 300_001, 4096];
+            out.send_all((0..6u64).map(|i| reply(i, lens[i as usize])).collect()).unwrap();
+            out.send_all(vec![reply(6, 4096)]).unwrap();
+            out.send_all(Vec::new()).unwrap();
+            out.send_all((7..12u64).map(|i| reply(i, 4096)).collect()).unwrap();
+            assert_eq!(reader.join().unwrap(), (0..12).collect::<Vec<_>>(), "batching {batching}");
+            // One round for each call with replies in it.
+            assert_eq!(out.counts(), (12, 3), "batching {batching}");
+            assert_eq!(count.replied.load(Relaxed), 12);
+            assert_eq!(count.recycled.load(Relaxed), 11, "the reply with no data has no buffer");
+        }
+    }
+
+    #[test]
+    fn replies_sent_together_while_another_thread_sends_queue_or_wait_like_the_others() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let count = Arc::new(Count::default());
+        let out = Arc::new(Outbox::new(ours, true, count.clone()));
+        // Nobody reads yet: the big reply's thread keeps sending.
+        let big = {
+            let out = out.clone();
+            thread::spawn(move || out.send(reply(0, 16 << 20)).unwrap())
+        };
+        thread::sleep(Duration::from_millis(100));
+        // The small ones queue; the large one waits for its turn, so the
+        // call returns only once the reader has taken the big reply.
+        let together = {
+            let out = out.clone();
+            thread::spawn(move || out.send_all(vec![reply(1, 4096), reply(2, 1 << 20), reply(3, 4096)]).unwrap())
+        };
+        thread::sleep(Duration::from_millis(100));
+        assert!(!together.is_finished(), "the large reply waits for its turn");
+        assert_eq!(out.lock().queue.len(), 1, "the first small reply queued");
+        let mut ids = read_replies(theirs, 4);
+        big.join().unwrap();
+        together.join().unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![0, 1, 2, 3]);
+        assert_eq!(count.replied.load(Relaxed), 4);
+        assert_eq!(count.recycled.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn replies_sent_together_on_a_failed_connection_are_all_dropped() {
+        for batching in [false, true] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let count = Arc::new(Count::default());
+            let out = Outbox::new(ours, batching, count.clone());
+            drop(theirs);
+            assert!(out.send_all(vec![reply(1, 4096), reply(2, 0), reply(3, 1 << 20)]).is_err());
+            assert!(out.send_all(vec![reply(4, 4096), reply(5, 4096).uncounted()]).is_err());
+            assert_eq!(count.replied.load(Relaxed), 4, "batching {batching}");
+            assert_eq!(count.recycled.load(Relaxed), 4, "batching {batching}");
+        }
     }
 
     #[cfg(target_os = "linux")]
