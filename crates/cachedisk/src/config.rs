@@ -95,7 +95,9 @@ pub struct Config {
     /// one file descriptor serves any number of threads elsewhere).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub io: IoMode,
-    pub fetch_unit: u32,
+    /// Bytes fetched for a read the cache misses; `None`: what suits the
+    /// volume (its backend says, once it is open).
+    pub fetch_unit: Option<u32>,
     /// Seconds between statistics lines; 0 turns them off.
     pub stats_interval: u64,
     pub warm_start: bool,
@@ -465,6 +467,13 @@ impl Config {
                 k
             }
             None => {
+                // Backends newer than the line are always named by it.
+                if let Some((n, owner, key, _)) = volume.iter().find(|(_, owner, ..)| !backend::is_legacy(*owner)) {
+                    return Err(format!(
+                        "line {n}: {key} belongs to the {0} backend: name it with backend = {0}",
+                        owner.name()
+                    ));
+                }
                 let k = backend::legacy_kind(|key| volume.iter().any(|(_, _, k, _)| *k == key))?;
                 // Such files were read the same way: a key of the other kind
                 // (nas_sector beside nas_serial) was checked, then not used.
@@ -512,7 +521,6 @@ impl Config {
         // The last line of a key wins, as for every setting.
         let values: BTreeMap<&'static str, String> = volume.into_iter().map(|(_, _, k, v)| (k, v)).collect();
         let backend = kind.configure(&Settings::new(values, dir, names, io))?;
-        let fetch_unit = fetch_unit.unwrap_or(backend.defaults().fetch_unit);
         // Beside the configuration file by default.
         let beside = |ext: &str| file.with_file_name(format!("{name}.{ext}"));
         let status_path = status_path.unwrap_or_else(|| beside("status"));
@@ -657,7 +665,7 @@ mod tests {
         assert_eq!(c.allowed_pids, Some(vec![4, 8]));
         assert_eq!(c.allowed_services, if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { vec![] });
         assert_eq!(c.io, IoMode::Overlapped);
-        assert_eq!(c.fetch_unit, 128 << 10);
+        assert_eq!(c.fetch_unit, Some(128 << 10));
         assert!(!c.warm_start && c.cache_writes);
         assert_eq!(c.listen.to_string(), "127.0.0.1:3260");
         assert_eq!(c.frontend, Frontend::native());
@@ -868,7 +876,20 @@ mod tests {
         let c = parse("backend = file\nnas_path = /tmp/n\ncache_path = x").unwrap();
         assert_eq!(nas(&c), NasSource::Path { path: "/tmp/n".into(), sector: 4096 });
         let e = parse("backend = floppy\nnas_serial = a\ncache_path = x").unwrap_err();
-        assert_eq!(e, "line 1: backend must be iscsi or file, not \"floppy\"");
+        assert_eq!(e, "line 1: backend must be iscsi, disk or file, not \"floppy\"");
+        // The disk backend, named; its key without the name is a mistake.
+        let c = parse("backend = disk\ndisk_partition = 3f2504e0-4f89-41d3-9a0c-0305e82c3301\ncache_path = x").unwrap();
+        assert_eq!(c.backend.id().to_string(), "3F2504E0-4F89-41D3-9A0C-0305E82C3301");
+        assert_eq!(
+            parse("backend = disk\ncache_path = x").unwrap_err(),
+            "set disk_partition (the disk backend needs it)"
+        );
+        let e = parse("disk_partition = 3f2504e0-4f89-41d3-9a0c-0305e82c3301\ncache_path = x").unwrap_err();
+        assert_eq!(e, "line 1: disk_partition belongs to the disk backend: name it with backend = disk");
+        let e = parse("nas_serial = a\ndisk_partition = 3f2504e0-4f89-41d3-9a0c-0305e82c3301\ncache_path = x");
+        assert!(e.unwrap_err().contains("name it with backend = disk"));
+        let e = parse("backend = disk\ndisk_partition = sdb2\ncache_path = x").unwrap_err();
+        assert!(e.starts_with("line 2: disk_partition must be a GUID"), "{e}");
         // A key of another backend is a mistake once the backend is named.
         let e = parse("backend = file\nnas_path = n\ncache_path = x\nnas_target = t").unwrap_err();
         assert_eq!(e, "line 4: nas_target belongs to the iscsi backend, and this drive's backend is file");
@@ -910,7 +931,8 @@ mod tests {
             })
         );
         assert_eq!(c.backend.files(), [dir.join("media-nas-chap.txt")]);
-        assert_eq!((c.fetch_unit, c.nas_wait, c.nas_fail_fast), (64 << 10, 15, 120));
+        assert_eq!((c.fetch_unit, c.nas_wait, c.nas_fail_fast), (None, 15, 120));
+        assert_eq!(c.backend.defaults().fetch_unit, 64 << 10);
         // The NBD frontend is Linux's alone, so only Linux reads its layout.
         #[cfg(target_os = "linux")]
         {

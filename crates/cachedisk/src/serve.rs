@@ -299,9 +299,11 @@ fn attach_locked(
     info!("cache: {} ({})", cfg.cache_path.display(), fmt_size(ssd.size()));
     #[cfg(windows)]
     info!("I/O to the NAS disk and the cache file: {}", cfg.io);
+    // Asked once the volume is open: what suits it can depend on what it
+    // is (a hard disk).
     let defaults = cfg.backend.defaults();
     let mut opts = Options {
-        fetch_unit: cfg.fetch_unit,
+        fetch_unit: cfg.fetch_unit.unwrap_or(defaults.fetch_unit),
         warm_start: cfg.warm_start,
         cache_writes: cfg.cache_writes,
         nas_wait: Duration::from_secs(cfg.nas_wait),

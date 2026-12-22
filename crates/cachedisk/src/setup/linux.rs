@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::accounts::{self, Account};
-use crate::backend::UndoStep;
+use crate::backend::{Reach, UndoStep};
 use crate::config::Config;
 use crate::drives::Installed;
 use crate::rootfiles::{check_root_only, must_be_root, write_atomic};
@@ -584,8 +584,20 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
 
     // The backend's steps (iSCSI: the login to the NAS, which opening the
     // volume makes here), each undone with the rest if a later step fails.
+    // Plain setup through pkexec erases nothing that holds data: its
+    // password prompt does not say that it would.
+    let may_erase = erase_command || !accounts::through_pkexec();
     let mut steps = Vec::new();
-    let reached = r.volume.reach(&mut steps);
+    // The new drive's cache folder and the other drives' caches stay.
+    let protected: Vec<PathBuf> =
+        [cache_dir.clone()].into_iter().chain(configs.iter().map(|c| c.cache_path.clone())).collect();
+    let how = Reach {
+        drive: &r.name,
+        may_erase: may_erase && r.format && r.erase_other_data,
+        protected: &protected,
+        confirm: &|_| Ok(()),
+    };
+    let reached = r.volume.reach(&how, &mut steps);
     done.extend(steps.into_iter().map(Undo::Volume));
     reached?;
     let (nas, desc) = crate::admin::open_nas(&cfg, false)?;
@@ -593,9 +605,6 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
     // What the volume holds, looked at here (not as the request says).
     let state = format::read_image(&*nas);
     drop(nas);
-    // Plain setup through pkexec erases nothing that holds data: its
-    // password prompt does not say that it would.
-    let may_erase = erase_command || !accounts::through_pkexec();
     let erase_needs = "erasing it needs cachedisk setup-erase";
     let new_volume = match state {
         Ok(ImageState::Formatted { header, .. }) if !r.format => {

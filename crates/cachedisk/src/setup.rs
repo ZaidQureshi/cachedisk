@@ -620,7 +620,7 @@ mod imp {
 #[cfg(windows)]
 pub(crate) mod imp {
     use super::*;
-    use crate::backend::UndoStep;
+    use crate::backend::{Reach, UndoStep};
     use crate::config::Config;
     use crate::drives::Installed;
     use crate::status::read_status;
@@ -885,6 +885,12 @@ pub(crate) mod imp {
         installed.iter().filter_map(|i| i.config.as_deref()).filter_map(|c| Config::load(c).ok()).collect()
     }
 
+    /// What a backend's steps must leave where it is: the new drive's
+    /// cache folder, and the other drives' caches.
+    fn protected(cache_dir: &Path, configs: &[Config]) -> Vec<PathBuf> {
+        [cache_dir.to_path_buf()].into_iter().chain(configs.iter().map(|c| c.cache_path.clone())).collect()
+    }
+
     /// The first loopback port from 3260 that no drive's settings name and
     /// nothing listens on.
     fn free_port(configs: &[Config]) -> Result<u16, String> {
@@ -1023,10 +1029,14 @@ pub(crate) mod imp {
             ["-c", &conf.display().to_string()].iter().chain(extra).map(|s| s.to_string()).collect()
         };
 
-        // The backend's steps (the login to the NAS), each undone with the
-        // rest if a later step fails.
+        // The backend's steps (the login to the NAS, the disk partition),
+        // each undone with the rest if a later step fails.
         let mut steps = Vec::new();
-        let reached = r.volume.reach(&mut steps);
+        let ask = |text: &str| confirm("Asking you before data is erased", text);
+        let protected = protected(&cache_dir, &configs);
+        let how =
+            Reach { drive: &r.name, may_erase: r.format && r.erase_other_data, protected: &protected, confirm: &ask };
+        let reached = r.volume.reach(&how, &mut steps);
         done.extend(steps.into_iter().map(Undo::Volume));
         reached?;
 
@@ -1592,7 +1602,7 @@ name = ignored after end
         assert_eq!(id, crate::backend::VolumeId { backend: "iscsi", value: "6589cfc000000a1b".into() });
         assert_eq!(with("backend = iSCSI").unwrap().volume.id(), id);
         assert!(with("backend = file").unwrap_err().contains("cannot set a drive up on the file backend"));
-        assert!(with("backend = floppy").unwrap_err().contains("backend must be iscsi or file"));
+        assert!(with("backend = floppy").unwrap_err().contains("backend must be iscsi, disk or file"));
     }
 
     #[test]

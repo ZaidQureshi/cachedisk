@@ -12,9 +12,9 @@
 //! on standard input, never on the command line.
 
 use crate::admin::fmt_size;
-use crate::backend::{what_is, Contents};
+use crate::backend::{contents_of, Contents};
 use crate::json::{obj, Json};
-use cachedisk_engine::format::{self, ImageHeader, ImageState, HEADER_SIZE, IMAGE_HEADER_OFFSETS};
+
 use iscsi_initiator::{discover, Disk, DiskInfo, LoginError, LoginOptions, Session};
 use std::io::BufRead;
 use std::sync::Arc;
@@ -108,20 +108,8 @@ fn probe(o: &LoginOptions) -> Result<(DiskInfo, Contents), String> {
         return Ok((info, Contents::Other(format!("too small ({})", fmt_size(size)))));
     }
     let first = read(0, 1 << 20)?;
-    let copies = [IMAGE_HEADER_OFFSETS[0], IMAGE_HEADER_OFFSETS[1]]
-        .map(|at| ImageHeader::decode(&first[at as usize..at as usize + HEADER_SIZE]));
-    if copies.iter().any(|c| c.is_ok()) {
-        if let Ok(ImageState::Formatted { header, .. }) = format::pick_image(copies) {
-            return Ok((info, Contents::Cachedisk(header)));
-        }
-    }
-    // A GPT keeps a copy of itself in the last sectors.
     let last = read((size - (1 << 20)) / info.block_size as u64 * info.block_size as u64, 1 << 20)?;
-    let contents = if first.iter().chain(last.iter()).all(|&b| b == 0) {
-        Contents::Blank
-    } else {
-        Contents::Other(what_is(&first, info.block_size as usize))
-    };
+    let contents = contents_of(&first, &last, info.block_size as usize);
     Ok((info, contents))
 }
 
@@ -220,6 +208,7 @@ fn read_secret() -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::what_is;
     use crate::ramdisk::RamDisk;
     use cachedisk_engine::{ImageParams, MemStorage, Storage, Uuid};
     use iscsi_target::chap::ChapCredentials;

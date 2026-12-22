@@ -214,6 +214,30 @@ fn look(inst: Installed) -> Drive {
     Drive { installed: inst, config, status_path, status, volumes, mount_without_admin }
 }
 
+/// The volume each drive set up here uses: its name and volume ID, from its
+/// settings, or where those are for administrators only (Windows) from its
+/// status file, which every account may read.
+pub(crate) fn volumes_in_use() -> Vec<(String, crate::backend::VolumeId)> {
+    let Ok(all) = installed() else { return Vec::new() };
+    all.into_iter()
+        .filter_map(|inst| {
+            let config = match &inst.config {
+                Some(f) => Config::load(f),
+                None => Err(String::new()),
+            };
+            let id = match &config {
+                Ok(c) => c.backend.id(),
+                Err(_) => {
+                    let st = read_status(&status_path(&inst, &config)?).ok()?;
+                    let backend = crate::backend::kind(st.get("backend")?)?.name();
+                    crate::backend::VolumeId { backend, value: st.get("volume")?.clone() }
+                }
+            };
+            Some((inst.name, id))
+        })
+        .collect()
+}
+
 /// A drive being served, and where its file systems are mounted (for
 /// `cachedisk games` and `cachedisk prefetch --game`).
 pub(crate) struct Served {
