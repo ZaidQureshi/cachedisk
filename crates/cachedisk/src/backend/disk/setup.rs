@@ -342,9 +342,9 @@ fn whole(d: &DiskView, fp: &str) -> Candidate {
         (Table::None, _, None) => Ok(Contents::Blank),
         (Table::None, _, Some(what)) => Ok(Contents::Other(what.clone())),
         (Table::Unknown, 0, _) => Err("only an administrator can read it".to_string()),
-        (Table::Unknown, n, _) => Ok(Contents::Other(format!("{n} partition(s)"))),
+        (Table::Unknown, n, _) => Ok(Contents::Other(partitions(n))),
         (_, 0, _) => Ok(Contents::Other(format!("{table}, empty"))),
-        (_, n, _) => Ok(Contents::Other(format!("{table} with {n} partition(s)"))),
+        (_, n, _) => Ok(Contents::Other(format!("{table} with {}", partitions(n)))),
     };
     let erases = if !d.parts.is_empty() {
         let list: Vec<String> = d.parts.iter().map(|p| format!("{} ({})", p.shown, short(&p.contents))).collect();
@@ -364,6 +364,15 @@ fn whole(d: &DiskView, fp: &str) -> Candidate {
         .or_else(|| d.busy.as_ref().map(|b| format!("it is {b}")))
         .or_else(|| too_small(len));
     Candidate { contents, erases, blocked, ..candidate(d, pick, title, detail, len) }
+}
+
+/// "1 partition", "3 partitions".
+fn partitions(n: usize) -> String {
+    if n == 1 {
+        "1 partition".into()
+    } else {
+        format!("{n} partitions")
+    }
 }
 
 fn replace(d: &DiskView, fp: &str, p: &PartView) -> Candidate {
@@ -709,7 +718,7 @@ mod tests {
                  (ext4))"
             )
         );
-        assert_eq!(whole.contents, Ok(Contents::Other("a GPT partition table with 3 partition(s)".into())));
+        assert_eq!(whole.contents, Ok(Contents::Other("a GPT partition table with 3 partitions".into())));
         assert_eq!(c[5].erases.as_deref(), Some("the partition /dev/sdb1 and what it holds (a file system (ext4))"));
         assert_eq!(c[5].blocked, None);
         assert_eq!(c[6].blocked.as_deref(), Some("it is too small: a drive needs at least 1.0 GiB"));
@@ -754,10 +763,7 @@ mod tests {
         let p = picks(&d);
         assert_eq!(p.len(), 1);
         assert!(p[0].starts_with("whole:"));
-        assert_eq!(
-            candidates(&d)[0].contents,
-            Ok(Contents::Other("an MBR partition table with 1 partition(s)".into()))
-        );
+        assert_eq!(candidates(&d)[0].contents, Ok(Contents::Other("an MBR partition table with 1 partition".into())));
         // Too small for a drive.
         let mut d = disk(Vec::new());
         d.table = Table::None;
