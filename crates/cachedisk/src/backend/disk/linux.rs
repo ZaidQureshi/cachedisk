@@ -681,18 +681,52 @@ fn run(program: &Path, args: &[&str], input: &str) -> Result<String, String> {
     }
 }
 
-/// sfdisk, and the options every change of a table takes: `--lock` (where
-/// sfdisk has it) keeps udev from reading the disk while it changes.
-fn sfdisk() -> Result<(PathBuf, Vec<&'static str>), String> {
-    let p = tool("sfdisk").ok_or("sfdisk is not installed (the util-linux or fdisk package has it)")?;
-    let help = Command::new(&p).arg("--help").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    let lock = help.is_ok_and(|h| h.contains("--lock"));
-    Ok((p, if lock { vec!["--lock"] } else { Vec::new() }))
+/// sfdisk, and what this one takes: `--lock` keeps udev off the disk while
+/// its table changes, and `--no-tell-kernel` leaves telling the kernel to
+/// partx, one partition at a time (sfdisk would have the kernel read the
+/// whole table again, which fails while another partition of the disk is
+/// in use, and where the kernel may not read it, drops the partitions).
+struct Sfdisk {
+    program: PathBuf,
+    lock: bool,
+    no_tell: bool,
 }
 
-fn partx(args: &[&str]) -> Result<(), String> {
+impl Sfdisk {
+    fn find() -> Result<Sfdisk, String> {
+        let program = tool("sfdisk").ok_or("sfdisk is not installed (the util-linux or fdisk package has it)")?;
+        let help = Command::new(&program).arg("--help").output();
+        let help = help.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        Ok(Sfdisk { lock: help.contains("--lock"), no_tell: help.contains("--no-tell-kernel"), program })
+    }
+
+    /// Runs sfdisk on a disk whose other partitions may be in use, telling
+    /// the kernel nothing ([`tell_kernel`] does).
+    fn quietly(&self, args: &[&str], input: &str) -> Result<String, String> {
+        let mut all: Vec<&str> = Vec::new();
+        if self.lock {
+            all.push("--lock");
+        }
+        all.push("--no-reread");
+        if self.no_tell {
+            all.push("--no-tell-kernel");
+        }
+        all.extend_from_slice(args);
+        run(&self.program, &all, input)
+    }
+}
+
+/// Tells the kernel of one partition that was added or deleted, unless it
+/// knows already (an sfdisk without `--no-tell-kernel` told it).
+fn tell_kernel(disk: &str, number: u32, added: bool) -> Result<(), String> {
+    let shown = block(&part_name(disk, number)).join("partition").exists();
+    if shown == added {
+        return Ok(());
+    }
     let p = tool("partx").ok_or("partx is not installed (the util-linux package has it)")?;
-    run(&p, args, "").map(|_| ())
+    let n = number.to_string();
+    let dev = format!("/dev/{disk}");
+    run(&p, &[if added { "--add" } else { "--delete" }, "--nr", &n, &dev], "").map(|_| ())
 }
 
 /// Lets udev catch up, so that /dev/disk/by-partuuid names the new
@@ -720,7 +754,7 @@ fn not_held(dev: &str) -> Result<(), String> {
 /// Makes cachedisk's partition, as `m` says. Each change goes into `undo`
 /// as it is made: the partition is deleted again if setup fails later.
 pub(super) fn make(m: &Making, undo: &mut Vec<UndoStep>) -> Result<(), String> {
-    let (sfdisk, lock) = sfdisk()?;
+    let sfdisk = Sfdisk::find()?;
     let disk = format!("/dev/{}", m.disk.key);
     let s = m.disk.sector as u64;
     let id = m.id;
@@ -730,21 +764,22 @@ pub(super) fn make(m: &Making, undo: &mut Vec<UndoStep>) -> Result<(), String> {
         m.len / s,
         m.name.replace('"', "")
     );
-    let with = |args: &[&'static str]| -> Vec<&str> { lock.iter().chain(args).copied().collect() };
     match m.kind {
         MakeKind::Whole => {
+            // Nothing on the disk is in use: the kernel reads the new table
+            // when sfdisk is done, and where it may not (in a container,
+            // say), partx tells it partition by partition.
             not_held(&disk)?;
-            let mut args = with(&["--wipe", "always", "--wipe-partitions", "always"]);
-            args.push(&disk);
-            run(&sfdisk, &args, &format!("label: gpt\n{line}"))?;
+            let mut args: Vec<&str> = if sfdisk.lock { vec!["--lock"] } else { Vec::new() };
+            args.extend(["--wipe", "always", "--wipe-partitions", "always", disk.as_str()]);
+            run(&sfdisk.program, &args, &format!("label: gpt\n{line}"))?;
             undo.push(Box::new(move || delete(id)));
-            // sfdisk had the kernel read the table again; where it may not
-            // (in a container, say), partx tells it partition by partition.
-            partx(&["--update", &disk])?;
+            let partx = tool("partx").ok_or("partx is not installed (the util-linux package has it)")?;
+            run(&partx, &["--update", &disk], "")?;
             settle(None);
         }
         MakeKind::Free => {
-            // The disk may have mounted partitions: the kernel cannot read
+            // The disk may have partitions in use: the kernel cannot read
             // its table again, so it is told of the new partition alone.
             let t = read_table(&m.disk.key)?;
             let (first, last) = (m.start / s, (m.start + m.len) / s - 1);
@@ -754,9 +789,7 @@ pub(super) fn make(m: &Making, undo: &mut Vec<UndoStep>) -> Result<(), String> {
             if let Some(e) = t.entries.iter().find(|e| e.first <= last && first <= e.last) {
                 return Err(format!("partition {} of {disk} is where the free space was", e.index + 1));
             }
-            let mut args = with(&["--no-reread", "--append"]);
-            args.push(&disk);
-            run(&sfdisk, &args, &line)?;
+            sfdisk.quietly(&["--append", &disk], &line)?;
             undo.push(Box::new(move || delete(id)));
             let n = read_table(&m.disk.key)?
                 .entries
@@ -764,7 +797,7 @@ pub(super) fn make(m: &Making, undo: &mut Vec<UndoStep>) -> Result<(), String> {
                 .find(|e| e.id == id)
                 .map(|e| e.index + 1)
                 .ok_or_else(|| format!("sfdisk made no partition {id} on {disk}"))?;
-            partx(&["--add", "--nr", &n.to_string(), &disk])?;
+            tell_kernel(&m.disk.key, n, true)?;
             settle(None);
         }
         MakeKind::Replace { number } => {
@@ -773,13 +806,12 @@ pub(super) fn make(m: &Making, undo: &mut Vec<UndoStep>) -> Result<(), String> {
             let n = number.to_string();
             let name = m.name.replace('"', "");
             // Its GUID first: from then on, undoing finds it by that GUID
-            // (and deletes it once its type is cachedisk's).
+            // (and deletes it once its type is cachedisk's). The kernel
+            // keeps the partition: its place does not change.
             for (option, value) in
                 [("--part-uuid", id.to_string()), ("--part-type", PARTITION_TYPE.to_string()), ("--part-label", name)]
             {
-                let mut args = with(&["--no-reread", option]);
-                args.extend([disk.as_str(), n.as_str(), value.as_str()]);
-                run(&sfdisk, &args, "")?;
+                sfdisk.quietly(&[option, &disk, &n, &value], "")?;
                 if option == "--part-uuid" {
                     undo.push(Box::new(move || delete(id)));
                 }
@@ -813,13 +845,9 @@ fn shows(disk: &str, id: Guid) -> Result<(), String> {
 /// found by its GUID, and left alone unless it is of cachedisk's type.
 fn delete(id: Guid) {
     let result = locate(id).and_then(|p| check(&p, id).map(|_| p)).and_then(|p| {
-        let (sfdisk, lock) = sfdisk()?;
         let disk = format!("/dev/{}", p.disk);
-        let n = p.number.to_string();
-        let mut args: Vec<&str> = lock;
-        args.extend(["--no-reread", "--delete", disk.as_str(), n.as_str()]);
-        run(&sfdisk, &args, "")?;
-        partx(&["--delete", "--nr", &n, &disk])?;
+        Sfdisk::find()?.quietly(&["--delete", &disk, &p.number.to_string()], "")?;
+        tell_kernel(&p.disk, p.number, false)?;
         settle(None);
         Ok(p)
     });

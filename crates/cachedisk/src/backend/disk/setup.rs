@@ -858,7 +858,12 @@ mod tests {
             .spawn()
             .unwrap();
         use std::io::Write;
-        child.stdin.take().unwrap().write_all(b"start=2048, size=2097152, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4\n").unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"start=2048, size=2097152, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4\n")
+            .unwrap();
         assert!(child.wait().unwrap().success());
         // Where the kernel may not read a table again (a container).
         assert!(std::process::Command::new("partx").args(["--update", &dev]).status().unwrap().success());
