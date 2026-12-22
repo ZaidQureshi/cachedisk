@@ -406,8 +406,9 @@ check "crash verify" "every file reads back intact" verify "$MNT/c"
 
 # pull: the disk leaves the system during a copy and comes back.
 pull() {
-  local t0 down up
+  local t0 t down up
   t0=$(date +%s)
+  t=$(date '+%Y-%m-%d %H:%M:%S')
   echo 1 > "/sys/block/$DISK/device/delete"
   wait_for 30 sh -c "grep -q '^nas = down' '$STATUS'" && down=$(status_of nas)
   sleep 5
@@ -420,6 +421,16 @@ pull() {
   else
     result FAIL "pull" "down: ${down:-never seen}; up again: ${up:-no}; now: $(status_of nas)"
   fi
+  # What the drive said meanwhile names the disk, not a NAS. Under
+  # systemd its log is the journal.
+  case "${down:-}" in
+    *NAS*) result FAIL "pull wording" "the status said \"$down\"" ;;
+    *) if wait_for 10 journal_has "$t" ' disk link down: '; then
+         result PASS "pull wording" "the status and the drive's journal name the disk"
+       else
+         result FAIL "pull wording" "no \"disk link down\" in the journal of $UNIT"
+       fi ;;
+  esac
 }
 if [ -n "$SDEBUG" ]; then
   if copy_during p pull; then result PASS "pull copy" "the copy finished"; else

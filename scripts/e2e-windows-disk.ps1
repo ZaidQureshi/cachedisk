@@ -320,6 +320,9 @@ try {
     }
     $err = Copy-During 'p' $pull
     Result ($script:PullDown -and $script:PullUp) 'the drive waits while its disk is away, and carries on when it is back' "away: '$script:PullDown'; back as disk $script:PullDisk; up again: $script:PullUp after $script:PullSecs s"
+    # What the drive said meanwhile names the disk, not a NAS.
+    $said = Get-Content -LiteralPath (Join-Path $ProgramData "$Name.log") -Raw -ErrorAction SilentlyContinue
+    Result ($script:PullDown -notmatch 'NAS' -and $said -match ' disk link down: ') 'the status and the drive''s log name the disk, not a NAS' "away: '$script:PullDown'"
     Result (-not $err) 'the copy while the disk was away finishes' $err
     $empty = Wait-Until { (Get-Status 'log_used_bytes') -eq '0' } 120
     Result $empty 'everything is written back to the partition' "write log: $(Get-Status 'log')"

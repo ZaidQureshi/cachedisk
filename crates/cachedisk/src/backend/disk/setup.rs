@@ -413,7 +413,9 @@ mod imp {
     use cachedisk_engine::align::AlignedBuf;
     use cachedisk_engine::IoMode;
     use std::collections::BTreeMap;
+    use std::io;
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     pub(in super::super) struct Setup;
 
@@ -535,17 +537,45 @@ mod imp {
 
     /// Zeros a new partition's first and last MiB, where a partition table,
     /// a file system or a cachedisk header would be: setup then finds it
-    /// blank, whatever the disk held there before.
+    /// blank, whatever the disk held there before. A disk that says it is
+    /// not ready is asked again for up to [`READY_WAIT`].
     fn clear_ends(id: Guid) -> Result<(), String> {
         let o = sys::open(id, IoMode::Handles(1))?;
         let s = &*o.storage;
         let (size, sector) = (s.size(), s.sector_size() as u64);
         let zeros = AlignedBuf::zeroed(MIB as usize);
+        let until = Instant::now() + READY_WAIT;
         for at in [0, size.saturating_sub(MIB) / sector * sector] {
             let len = (size - at).min(MIB) as usize;
-            s.write_at(at, &zeros[..len]).map_err(|e| format!("cannot clear the new partition: {e}"))?;
+            again_while(until, not_ready, || s.write_at(at, &zeros[..len]))
+                .map_err(|e| format!("cannot clear the new partition: {e}"))?;
         }
-        s.flush().map_err(|e| format!("cannot clear the new partition: {e}"))
+        again_while(until, not_ready, || s.flush()).map_err(|e| format!("cannot clear the new partition: {e}"))
+    }
+
+    /// How long setup waits for a disk that says it is not ready.
+    const READY_WAIT: Duration = Duration::from_secs(10);
+
+    /// Windows' "the device is not ready" (ERROR_NOT_READY). A disk said it
+    /// once in CI to the first write after setup changed its partition
+    /// table: it says so for as long as it is taking a change in.
+    pub(super) fn not_ready(e: &io::Error) -> bool {
+        cfg!(windows) && e.raw_os_error() == Some(21)
+    }
+
+    /// Runs `f` until it succeeds, fails in a way `transient` does not
+    /// name, or `until` has passed, 100 ms apart.
+    pub(super) fn again_while<T>(
+        until: Instant,
+        transient: fn(&io::Error) -> bool,
+        mut f: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            match f() {
+                Err(e) if transient(&e) && Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
+                r => return r,
+            }
+        }
     }
 }
 
@@ -576,6 +606,44 @@ pub(super) struct Making<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the disk calls not ready is asked again until it lands, or the
+    /// wait is over; any other error ends it at once.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_disk_that_is_not_ready_is_asked_again() {
+        use std::io;
+        use std::time::{Duration, Instant};
+        let busy = |e: &io::Error| e.kind() == io::ErrorKind::WouldBlock;
+        let later = Instant::now() + Duration::from_secs(5);
+        let mut calls = 0;
+        let r = imp::again_while(later, busy, || {
+            calls += 1;
+            if calls < 3 {
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!((r.unwrap(), calls), (7, 3));
+        calls = 0;
+        let r: io::Result<()> = imp::again_while(later, busy, || {
+            calls += 1;
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!((r.unwrap_err().kind(), calls), (io::ErrorKind::PermissionDenied, 1));
+        let (t0, wait) = (Instant::now(), Duration::from_millis(250));
+        calls = 0;
+        let r: io::Result<()> = imp::again_while(t0 + wait, busy, || {
+            calls += 1;
+            Err(io::ErrorKind::WouldBlock.into())
+        });
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(calls >= 2 && t0.elapsed() >= wait && t0.elapsed() < Duration::from_secs(3), "{calls} calls");
+        // ERROR_NOT_READY is 21 on Windows; elsewhere 21 is another error.
+        assert_eq!(imp::not_ready(&io::Error::from_raw_os_error(21)), cfg!(windows));
+        assert!(!imp::not_ready(&io::Error::from_raw_os_error(5)));
+    }
 
     fn part(number: u32, start: u64, size: u64, typ: &str) -> PartView {
         PartView {

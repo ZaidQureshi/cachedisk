@@ -121,12 +121,13 @@ pub(crate) struct ResizeRequest {
     pub cache_dir: Option<PathBuf>,
 }
 
-/// A write log size `cache-create` takes for a cache of `cache_size`.
+/// A write log size `cache-create` takes for a cache of `cache_size`,
+/// checked before setup changes anything.
 fn check_log(log_size: u64, cache_size: u64) -> Result<(), String> {
-    if log_size != 0 && (log_size < MIN_LOG || log_size > cache_size / 2 || log_size % (1 << 20) != 0) {
-        return Err("log_size must be 0 (write-through), or whole MiB from 64M to half of cache_size".into());
+    if log_size != 0 && (log_size < MIN_LOG || log_size % (1 << 20) != 0) {
+        return Err("log_size must be 0 (write-through), or whole MiB from 64M".into());
     }
-    Ok(())
+    crate::admin::check_log_room(cache_size, log_size).map_err(|e| format!("log_size is too big: {e}"))
 }
 
 /// A settings file's text with `changes` made: each key's first line
@@ -1579,6 +1580,15 @@ name = ignored after end
         assert!(with("cache_size = 200G", "cache_size = 100M").contains("at least 1G"));
         assert!(with("log_size = 12G", "log_size = 1M").contains("log_size"));
         assert!(with("log_size = 12G", "log_size = 150G").contains("log_size"));
+        // Half of the cache is too much, refused before setup changes
+        // anything (cache-create refused it once setup had made the drive's
+        // partition).
+        let e = with("cache_size = 200G\nlog_size = 12G", "cache_size = 2G\nlog_size = 1G");
+        assert!(e.starts_with("log_size is too big: ") && e.contains("at most 1022 MiB"), "{e}");
+        assert!(SetupRequest::parse(
+            &base.replace("cache_size = 200G\nlog_size = 12G", "cache_size = 2G\nlog_size = 1022M")
+        )
+        .is_ok());
         assert!(with("format = yes", "format = maybe").contains("yes or no"));
         assert!(with("label = Media", "label = a\"b").contains("label"));
         assert!(with("label = Media", "label = Media\nlabel = Again").contains("twice"));
@@ -1744,7 +1754,9 @@ name = ignored after end
             ("cache_size = 2G", "no name"),
             ("name = games", "no cache_size"),
             ("name = games\ncache_size = 512M", "at least 1G"),
-            ("name = games\ncache_size = 2G\nlog_size = 2G", "half of cache_size"),
+            ("name = games\ncache_size = 2G\nlog_size = 2G", "at most 1022 MiB"),
+            ("name = games\ncache_size = 2G\nlog_size = 1G", "at most 1022 MiB"),
+            ("name = games\ncache_size = 2G\nlog_size = 100K", "whole MiB from 64M"),
             ("name = games\ncache_size = 2G\ncache_dir = cachedisk", "full path"),
             ("name = games\ncache_size = 2G\nformat = yes", "unknown key"),
         ] {

@@ -1031,7 +1031,13 @@ impl Engine {
             Err(e) => e,
         };
         self.st.trim_errors.fetch_add(1, Relaxed);
-        self.warn(|| format!("NAS trim of {} bytes at {a0} failed ({e}); writing zeros there instead", a1 - a0));
+        self.warn(|| {
+            format!(
+                "{} trim of {} bytes at {a0} failed ({e}); writing zeros there instead",
+                self.opts.names.place,
+                a1 - a0
+            )
+        });
         let zeros = AlignedBuf::zeroed((a1 - a0).min(MAX_UNIT) as usize);
         let mut at = a0;
         while at < a1 {
@@ -1228,12 +1234,13 @@ impl Engine {
                     self.st.wb_reconnects.fetch_add(1, Relaxed);
                     let msg = if conn != v.conn {
                         format!(
-                            "the NAS connection changed since writeback last verified ({} -> {})",
+                            "the {} connection changed since writeback last verified ({} -> {})",
+                            self.opts.names.place,
                             v.conn.as_deref().unwrap_or("unknown"),
                             conn.as_deref().unwrap_or("unknown")
                         )
                     } else {
-                        "the NAS was unreachable since writeback last verified".to_string()
+                        format!("the {} was unreachable since writeback last verified", self.opts.names.place)
                     };
                     return Err(io::Error::other(format!("{msg}: it may have lost writes, so they are sent again")));
                 }
