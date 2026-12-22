@@ -224,22 +224,18 @@ pub fn open_partition(path: &Path, trim: bool) -> io::Result<Partition> {
     let (f, direct) = {
         const O_EXLOCK: i32 = 0x20;
         const O_NONBLOCK: i32 = 0x4;
-        const F_GETFL: i32 = 3;
-        const F_SETFL: i32 = 4;
         const F_NOCACHE: i32 = 48;
+        // Non-blocking, so that the lock is taken at once or not at all.
+        // It stays non-blocking: the disk driver ignores that mode for
+        // reads and writes, and a disk device refuses to leave it
+        // (F_SETFL asks the driver, which answers ENOTTY).
         let f =
             OpenOptions::new().read(true).write(true).custom_flags(O_EXLOCK | O_NONBLOCK).open(path).map_err(in_use)?;
-        // SAFETY: fcntl on an open descriptor with integer arguments.
-        unsafe {
-            let flags = fcntl(f.as_raw_fd(), F_GETFL);
-            if flags < 0 || fcntl(f.as_raw_fd(), F_SETFL, flags & !O_NONBLOCK) != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // A raw node bypasses the buffer cache anyway; a block node
-            // needs telling.
-            if fcntl(f.as_raw_fd(), F_NOCACHE, 1) != 0 {
-                return Err(io::Error::last_os_error());
-            }
+        // A raw node bypasses the buffer cache anyway; a block node needs
+        // telling.
+        // SAFETY: fcntl on an open descriptor with an integer argument.
+        if unsafe { fcntl(f.as_raw_fd(), F_NOCACHE, 1) } != 0 {
+            return Err(io::Error::last_os_error());
         }
         (f, true)
     };

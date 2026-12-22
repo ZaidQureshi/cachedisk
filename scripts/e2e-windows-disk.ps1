@@ -132,6 +132,18 @@ function Get-TestDisk {
     if ($i -and $i.Attached -and $null -ne $i.Number) { Get-Disk -Number $i.Number -ErrorAction SilentlyContinue }
 }
 
+# What hello.txt on the NTFS partition beside the drive's says, found by
+# its label on the test disk: once the disk is attached again without
+# letters, it has none.
+function Read-Neighbour {
+    $d = Get-TestDisk
+    if (-not $d) { return $null }
+    $v = Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | Get-Volume -ErrorAction SilentlyContinue |
+        Where-Object { $_.FileSystemLabel -eq 'e2edata' } | Select-Object -First 1
+    if (-not $v) { return $null }
+    try { [IO.File]::ReadAllText("$($v.Path)hello.txt").Trim() } catch { $null }
+}
+
 # A value of the drive's status file.
 function Get-Status([string] $Key) {
     $line = Get-Content $Status -ErrorAction SilentlyContinue | Where-Object { $_ -like "$Key = *" } | Select-Object -First 1
@@ -348,9 +360,12 @@ try {
     $r = Invoke-Cachedisk 'backend-check-refused' @('backend-check', '-c', $CheckConf)
     Result ($r.Code -ne 0 -and $r.Err -match 'holds cachedisk volume') 'backend-check refuses a partition that holds a drive' $r.Err.Trim()
     $r = Invoke-Cachedisk 'backend-check' @('backend-check', '-c', $CheckConf, '--yes-destroy-data')
-    $failed = @([regex]::Matches($r.Out, '(?m)^FAILED .*$') | ForEach-Object { $_.Value })
-    Result ($r.Code -eq 0 -and $r.Out -match '(?m)^backend-check passed') 'backend-check passes on the partition' $(if ($failed.Count) { $failed -join '; ' } else { (($r.Out -split "`n") | Where-Object { $_ -match '^(ok|warning) ' }) -join '; ' })
-    Result ((Get-Content "$DataAt\hello.txt" -ErrorAction SilentlyContinue) -eq 'neighbour') 'the NTFS partition beside it still has its file' $DataAt
+    # Not $failed: PowerShell's names ignore case, and that one is the
+    # count of failed checks.
+    $checkFails = @([regex]::Matches($r.Out, '(?m)^FAILED .*$') | ForEach-Object { $_.Value })
+    Result ($r.Code -eq 0 -and $r.Out -match '(?m)^backend-check passed') 'backend-check passes on the partition' $(if ($checkFails.Count) { $checkFails -join '; ' } else { (($r.Out -split "`n") | Where-Object { $_ -match '^(ok|warning) ' }) -join '; ' })
+    $hello = Read-Neighbour
+    Result ($hello -eq 'neighbour') 'the NTFS partition beside it still has its file' "hello.txt: '$hello'"
     $blank = Get-Picks | Where-Object { $_.pick.disk_pick -like "keep:*:*:$guid" } | Select-Object -First 1
     Result ($blank -and $blank.contents.kind -eq 'blank') 'the partition reads as blank afterwards' $(if ($blank) { $blank.contents.kind } else { 'not listed' })
 } catch {
