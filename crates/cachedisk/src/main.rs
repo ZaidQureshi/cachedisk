@@ -93,8 +93,9 @@ Commands:
                  rights)
   backends       List the backends, where a drive's data can live (iscsi:
                  a NAS volume; disk: a partition of a disk in this
-                 computer; file: a file, for tests), with their settings
-                 and what setup asks for each (needs no admin rights)
+                 computer; nbd: an export of an NBD server; file: a file,
+                 for tests), with their settings and what setup asks for
+                 each (needs no admin rights)
   volumes        List the volumes a backend could set a drive up on, with
                  what each holds: cachedisk volumes iscsi --nas-portal
                  ADDRESS is nas-find (only reads; needs no admin rights)
@@ -194,9 +195,13 @@ configuration file. Example:
 backend: where the drive's data lives, with that backend's own settings
 (cachedisk backends lists them): iscsi, a NAS volume found by nas_serial
 as above; disk, a partition of a disk in this computer named by
-disk_partition (its unique GUID); or file, a file named by nas_path.
-Without it, nas_serial makes an iscsi drive and nas_path a file one;
-with it, a setting of another backend is an error.
+disk_partition (its unique GUID); nbd, an export of the NBD server at
+nbd_address (nbd_export names it, if not the default one; nbd_settle,
+5 seconds, is how long writes wait after a connection ended with writes
+in flight, and after start, so that the server carries out the ones it
+has first); or file, a file named by nas_path. Without it, nas_serial
+makes an iscsi drive and nas_path a file one; with it, a setting of
+another backend is an error.
 
 names: the names the drive gives itself where other systems keep them,
 cachedisk (what setup writes) or nasdisk (the default, for drives set up
@@ -319,11 +324,12 @@ app-uninstall and migrate options:
                         pipe the cachedisk app made (Windows)
   The request is key = value lines, up to a line \"end\". setup needs name,
   cache_dir (a file system local-disks lists), cache_size, mount_at (a
-  drive letter) and the volume: backend (iscsi if not given, or disk) and
-  the keys cachedisk volumes BACKEND picks it by (iscsi: nas_portal,
+  drive letter) and the volume: backend (iscsi if not given, disk or nbd)
+  and the keys cachedisk volumes BACKEND picks it by (iscsi: nas_portal,
   nas_target and nas_serial, as nas-find shows them, and nas_chap_user
-  with nas_chap_secret; disk: disk_pick). It takes log_size (0), format
-  (no; yes erases the volume and makes a new cachedisk volume),
+  with nas_chap_secret; disk: disk_pick; nbd: nbd_address and
+  nbd_export). It takes log_size (0), format (no; yes erases the volume
+  and makes a new cachedisk volume),
   erase_other_data (no; needed with format for a volume that holds other
   data), label (the name) and at_startup (yes). remove needs name and takes
   delete_cache (yes). resize-cache needs name and cache_size, and takes

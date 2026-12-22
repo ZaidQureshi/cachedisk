@@ -1604,7 +1604,15 @@ name = ignored after end
         assert_eq!(id, crate::backend::VolumeId { backend: "iscsi", value: "6589cfc000000a1b".into() });
         assert_eq!(with("backend = iSCSI").unwrap().volume.id(), id);
         assert!(with("backend = file").unwrap_err().contains("cannot set a drive up on the file backend"));
-        assert!(with("backend = floppy").unwrap_err().contains("backend must be iscsi, disk or file"));
+        assert!(with("backend = floppy").unwrap_err().contains("backend must be iscsi, disk, nbd or file"));
+        // An NBD export, by its server and name.
+        let mut nbd: String = base.lines().filter(|l| !l.starts_with("nas_")).map(|l| format!("{l}\n")).collect();
+        nbd =
+            nbd.replace("name = Media\n", "name = Media\nbackend = nbd\nnbd_address = 192.0.2.7\nnbd_export = media\n");
+        let id = SetupRequest::parse(&nbd).unwrap().volume.id();
+        assert_eq!(id, crate::backend::VolumeId { backend: "nbd", value: "nbd://192.0.2.7:10809/media".into() });
+        let e = SetupRequest::parse(&format!("nas_target = x\n{nbd}")).unwrap_err();
+        assert!(e.contains("nas_target"), "{e}");
     }
 
     #[test]

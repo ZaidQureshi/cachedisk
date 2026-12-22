@@ -1,6 +1,7 @@
 //! Backends: where a drive's data lives. A backend is one kind of volume
-//! (an iSCSI LUN on a NAS, a file) with its own settings, its own way of
-//! opening the volume and of setting a drive up on one. The cache engine
+//! (an iSCSI LUN on a NAS, a disk partition, an NBD export, a file) with its
+//! own settings, its own way of opening the volume and of setting a drive up
+//! on one. The cache engine
 //! sees only the [`Storage`] and [`NasDevice`] a backend opens; the rest of
 //! cachedisk asks the drive's [`Backend`] for everything else.
 //!
@@ -32,6 +33,7 @@ mod commands;
 pub(crate) mod disk;
 pub(crate) mod file;
 pub(crate) mod iscsi;
+pub(crate) mod nbd;
 
 pub(crate) use check::backend_check;
 pub(crate) use commands::{backends, volumes};
@@ -48,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Every backend in this build. Adding one is one line here.
-static KINDS: [&dyn BackendKind; 3] = [&iscsi::KIND, &disk::KIND, &file::KIND];
+static KINDS: [&dyn BackendKind; 4] = [&iscsi::KIND, &disk::KIND, &nbd::KIND, &file::KIND];
 
 /// Every backend in this build.
 pub(crate) fn kinds() -> &'static [&'static dyn BackendKind] {
@@ -607,8 +609,8 @@ mod tests {
         for k in ["name", "cache_path", "nas_wait", "volume_wait", "backend", "frontend"] {
             assert!(setting(k).is_none(), "{k}");
         }
-        assert_eq!(kind_names(), "iscsi, disk or file");
-        assert!(kind("nbd").is_none());
+        assert_eq!(kind_names(), "iscsi, disk, nbd or file");
+        assert!(kind("floppy").is_none());
     }
 
     #[test]

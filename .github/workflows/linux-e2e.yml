@@ -13,7 +13,9 @@
 # of this computer (the disk backend): partitions made and undone and the
 # data path on loop devices (tests that need root), then setup, a crash, a
 # disk pulled and returned, and remove on a scsi_debug disk:
-# scripts/e2e-linux-disk.sh.
+# scripts/e2e-linux-disk.sh; and drives on an export of nbdkit and of
+# qemu-nbd (the nbd backend), each server killed and started again while
+# the drive is in use: crates/cachedisk/tests/nbd.rs.
 name: Linux end to end (NBD)
 
 on:
@@ -290,6 +292,35 @@ jobs:
           for f in "$RUNNER_TEMP"/disk-e2e/*.txt; do echo "== $f"; sudo tail -n 40 "$f"; done || true
           sudo grep -vE 'INFO  last [0-9]+ s:' "$RUNNER_TEMP/disk-e2e/journal.txt" | tail -n 150 || true
           sudo dmesg | grep -iE 'nbd|ext4|scsi|sd[a-z]+|I/O error' | tail -n 60 || true
+
+  nbd-servers:
+    name: Drives on an export of nbdkit and qemu-nbd (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: nbdkit and qemu-nbd
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q nbdkit qemu-utils
+          nbdkit --version
+          qemu-nbd --version
+      - name: volumes nbd, backend-check and a drive through a server restart
+        run: CACHEDISK_TEST_NBD=1 cargo test --release --locked -p cachedisk --test nbd -- --nocapture
 
   migrate:
     name: Moving a drive nasdisk 0.2.0 set up (${{ matrix.os }})
