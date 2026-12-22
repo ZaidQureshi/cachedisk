@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Backends: where a drive's data lives is now its backend's, behind one
+  interface in the code (`crates/cachedisk/src/backend`), so that other
+  kinds of volume can be added. The NAS volume over iSCSI is the `iscsi`
+  backend and a file the `file` one; both work as before. A drive's
+  settings may say `backend = iscsi` or `backend = file`; without it,
+  `nas_serial` makes an iSCSI drive and `nas_path` a file one, so every
+  settings file written so far reads the same. With a `backend` line, a
+  setting of another backend is an error. `volume_wait` and
+  `volume_fail_fast` are other names for `nas_wait` and `nas_fail_fast`.
+- New commands: `cachedisk backends` lists the backends, their settings
+  and what setup asks for each; `cachedisk volumes iscsi --nas-portal
+  ADDRESS` lists the volumes a NAS offers, as `nas-find` does (which
+  stays). Both take `--json`, for the app.
+- `drives --json` and the status file also give each drive's `backend`
+  and `volume` (its ID: the iSCSI volume's serial number, the file's
+  path); the status file also gives `nas_portal` or `nas_path`. A setup
+  request may say `backend = iscsi`.
 - Linux: direct reads of cache hits, as on Windows. A read whose data is
   all in the SSD cache is read from the cache file through an io_uring
   (Linux 5.11 or later) and answered by the connection's own completion

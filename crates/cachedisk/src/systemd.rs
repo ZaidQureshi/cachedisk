@@ -1053,10 +1053,10 @@ impl Host for Systemd {
         true
     }
 
-    fn waiting_for_nas(&mut self, _cfg: &Config, why: &str, _normal: bool) -> Option<String> {
-        self.send(&format!("STATUS=waiting for the NAS volume: {why}"));
+    fn waiting_for_nas(&mut self, cfg: &Config, why: &str, normal: bool) -> Option<String> {
+        self.send(&format!("STATUS=waiting for the {}: {why}", cfg.backend.noun()));
         self.ping();
-        None
+        cfg.backend.bring_up(normal)
     }
 
     fn state(&mut self, state: State) {

@@ -10,8 +10,9 @@
 //! later. Setup commands use a random ISID, so that one run while `serve`
 //! runs never ends `serve`'s session.
 
+use super::{NasLogin, Volume};
 use crate::admin::fmt_size;
-use crate::config::{read_chap_secret, Config, NasLogin};
+use crate::config::read_chap_secret;
 use crate::names::Names;
 use cachedisk_engine::{NasDevice, Storage};
 use iscsi_initiator::{isid_from_seed, random_isid, Disk, DiskInfo, LoginError, LoginOptions, Session};
@@ -81,14 +82,14 @@ fn hostname() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
 }
 
-/// The login the configuration describes, with `isid`.
-pub(crate) fn login_options(cfg: &Config, login: &NasLogin, isid: [u8; 6]) -> Result<LoginOptions, String> {
+/// The login the settings describe, with `isid`.
+pub(crate) fn login_options(v: &Volume, login: &NasLogin, isid: [u8; 6]) -> Result<LoginOptions, String> {
     let portal = if login.address.contains(':') {
         format!("[{}]:{}", login.address, login.port)
     } else {
         format!("{}:{}", login.address, login.port)
     };
-    let initiator = cfg.nas_initiator_name.clone().unwrap_or_else(|| default_initiator_name(cfg.names));
+    let initiator = v.initiator_name.clone().unwrap_or_else(|| default_initiator_name(v.names));
     let mut o = LoginOptions::new(portal, login.target.clone(), initiator);
     o.isid = isid;
     if let Some((user, file)) = &login.chap {
@@ -219,9 +220,9 @@ impl Storage for IscsiStorage {
 }
 
 /// Logs in once, with a random ISID, for a setup command.
-pub(crate) fn open_once(cfg: &Config, serial: &str) -> Result<(Arc<dyn Storage>, String), String> {
-    let login_cfg = cfg.nas_login.as_ref().ok_or_else(needs_login)?;
-    let o = login_options(cfg, login_cfg, random_isid())?;
+pub(crate) fn open_once(v: &Volume, serial: &str) -> Result<(Arc<dyn Storage>, String), String> {
+    let login_cfg = v.login.as_ref().ok_or_else(needs_login)?;
+    let o = login_options(v, login_cfg, random_isid())?;
     let (s, info) = login(&o, serial).map_err(|e| e.to_string())?;
     let desc = describe(&o, &info);
     Ok((Arc::new(IscsiStorage { disk: Disk::with_info(s, info) }), desc))
@@ -255,11 +256,11 @@ struct NasState {
 
 impl IscsiNas {
     /// `isid_seed`: the cache's ID; `None` gives a random ISID.
-    pub(crate) fn new(cfg: &Config, serial: &str, isid_seed: Option<&[u8]>) -> Result<IscsiNas, String> {
-        let login_cfg = cfg.nas_login.as_ref().ok_or_else(needs_login)?;
+    pub(crate) fn new(v: &Volume, serial: &str, isid_seed: Option<&[u8]>) -> Result<IscsiNas, String> {
+        let login_cfg = v.login.as_ref().ok_or_else(needs_login)?;
         let isid = isid_seed.map_or_else(random_isid, isid_from_seed);
         Ok(IscsiNas {
-            opts: login_options(cfg, login_cfg, isid)?,
+            opts: login_options(v, login_cfg, isid)?,
             serial: serial.to_string(),
             logging_in: Mutex::new(()),
             state: Mutex::new(NasState { current: None, handed: Weak::new(), first: None, logins: 0 }),
@@ -349,14 +350,15 @@ mod tests {
         (port, target)
     }
 
-    fn config(port: u16, serial: &str, secret_file: &Path) -> Config {
+    fn config(port: u16, serial: &str, secret_file: &Path) -> Volume {
         let text = format!(
             "nas_serial = {serial}\nnas_target = iqn.2026-12.local.cachedisk:nas-test\nnas_portal = 127.0.0.1:{port}\n\
              nas_chap_user = client\nnas_chap_secret_file = {}\ncache_path = /nonexistent/cache.bin\n\
              nas_initiator_name = iqn.2026-12.local.cachedisk.client:test\n",
             secret_file.display()
         );
-        Config::parse(&text, Path::new("/etc/cachedisk/test.conf")).unwrap()
+        let cfg = crate::config::Config::parse(&text, Path::new("/etc/cachedisk/test.conf")).unwrap();
+        cfg.backend.as_any().downcast_ref::<super::super::Iscsi>().unwrap().volume.clone()
     }
 
     fn secret_file(name: &str, secret: &str) -> std::path::PathBuf {

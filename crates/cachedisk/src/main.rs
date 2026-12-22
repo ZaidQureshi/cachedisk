@@ -12,6 +12,7 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod accounts;
 mod admin;
+mod backend;
 mod bench;
 mod config;
 mod control;
@@ -30,10 +31,6 @@ mod localdisks;
 mod lock;
 mod migrate;
 mod names;
-mod nas;
-#[cfg_attr(windows, allow(dead_code))]
-mod nas_iscsi;
-mod nasfind;
 #[cfg(target_os = "linux")]
 mod nbd;
 #[cfg(unix)]
@@ -94,6 +91,13 @@ Commands:
                  size, serial number and whether it is blank, a cachedisk
                  volume or holds other data (only reads; needs no admin
                  rights)
+  backends       List the backends, where a drive's data can live (iscsi:
+                 a NAS volume; file: a file, for tests), with their
+                 settings and what setup asks for each (needs no admin
+                 rights)
+  volumes        List the volumes a backend could set a drive up on, with
+                 what each holds: cachedisk volumes iscsi --nas-portal
+                 ADDRESS is nas-find (only reads; needs no admin rights)
   setup          Set a drive up in one go, from a request on standard input
                  (the cachedisk app's way in; Windows and Linux): log in to
                  the NAS volume, format it if asked, create the cache,
@@ -170,7 +174,7 @@ The commands that take a request may name the drive after the command
 then shows them; from a terminal, remove, grow, mount, unmount and
 allow-mount need nothing more: cachedisk mount media.
 
-All commands but drives, local-disks, nas-find, setup, setup-erase,
+All commands but drives, local-disks, nas-find, backends, volumes, setup, setup-erase,
 remove, resize-cache, grow, mount, unmount, allow-mount, app-install,
 app-uninstall, migrate, list-disks, ram-target, probe-flush, bench-read,
 bench-write, read-tree, prefetch and games need --config FILE (or -c FILE), the
@@ -182,6 +186,12 @@ configuration file. Example:
   name = steam
   names = cachedisk
   chap_secret_file = C:\\ProgramData\\cachedisk\\loopback-chap.txt  # Windows only
+
+backend: where the drive's data lives, with that backend's own settings
+(cachedisk backends lists them): iscsi, a NAS volume found by nas_serial
+as above, or file, a file named by nas_path. Without it, nas_serial
+makes an iscsi drive and nas_path a file one; with it, a setting of
+another backend is an error.
 
 names: the names the drive gives itself where other systems keep them,
 cachedisk (what setup writes) or nasdisk (the default, for drives set up
@@ -203,8 +213,9 @@ with io = handles), fetch_unit (64K), stats_interval (60 seconds),
 warm_start (yes), log_size (0: the size of the write log cache-create
 makes; 0 makes a write-through cache, where writes go straight to the
 NAS), nas_wait (15: seconds a request that needs the NAS waits for it
-before Windows is told to retry, at most 20), nas_fail_fast (120:
-seconds without the NAS after which such requests fail at once),
+before Windows is told to retry, at most 20; also volume_wait),
+nas_fail_fast (120: seconds without the NAS after which such requests
+fail at once; also volume_fail_fast),
 status_path and log_path (default NAME.status and NAME.log beside the
 configuration file: the status file, and the service's log),
 mount_users (Linux and macOS: accounts, separated by commas, that may
@@ -276,8 +287,13 @@ service start options:
   --wait SECONDS        How long to wait for the drive (default 180;
                         Windows)
 
-status, drives, local-disks and nas-find options:
+status, drives, local-disks, nas-find, backends and volumes options:
   --json                Print JSON, for programs such as the cachedisk app
+
+volumes BACKEND options: one for each question the backend asks (cachedisk
+backends lists them), such as --nas-portal ADDRESS[:PORT] and --nas-chap-user
+USER for iscsi; a secret (nas_chap_secret) is read from the first line
+of standard input.
 
 nas-find options:
   --portal ADDRESS[:PORT]  The NAS's iSCSI portal (port 3260 by default)
@@ -299,7 +315,8 @@ app-uninstall and migrate options:
   The request is key = value lines, up to a line \"end\". setup needs name,
   nas_portal, nas_target and nas_serial (as nas-find shows them), cache_dir
   (a file system local-disks lists), cache_size and mount_at (a drive
-  letter), and takes log_size (0), nas_chap_user with nas_chap_secret,
+  letter), and takes backend (iscsi, the only one setup makes drives on
+  for now), log_size (0), nas_chap_user with nas_chap_secret,
   format (no; yes erases the volume and makes a new cachedisk volume),
   erase_other_data (no; needed with format for a volume that holds other
   data), label (the name) and at_startup (yes). remove needs name and takes
@@ -429,7 +446,9 @@ fn main() -> ExitCode {
         Some("status") => status::status(&args[1..]),
         Some("drives") => drives::drives(&args[1..]),
         Some("local-disks") => localdisks::local_disks(&args[1..]),
-        Some("nas-find") => nasfind::nas_find(&args[1..]),
+        Some("nas-find") => backend::iscsi::nas_find(&args[1..]),
+        Some("backends") => backend::backends(&args[1..]),
+        Some("volumes") => backend::volumes(&args[1..]),
         Some("setup") => setup::setup(&args[1..]),
         Some("setup-erase") => setup::setup_erase(&args[1..]),
         Some("remove") => setup::remove(&args[1..]),

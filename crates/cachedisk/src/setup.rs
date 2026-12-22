@@ -27,6 +27,7 @@
 //! which plain `setup` through pkexec may not (its password prompt says
 //! less). macOS: later; docs/macos.md sets drives up.
 
+use crate::backend::{self, Pick};
 use crate::parse_size;
 use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal};
@@ -38,17 +39,13 @@ const MIN_CACHE: u64 = 1 << 30;
 const MIN_LOG: u64 = 64 << 20;
 
 /// What `setup` is asked to make.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) struct SetupRequest {
     pub name: String,
-    /// `host:port`, an IPv6 address in brackets.
-    pub portal: String,
-    pub target: String,
-    /// The volume's SCSI serial number, as nas-find showed it: setup checks
-    /// that the target's disk has it.
-    pub serial: String,
-    /// One-way CHAP: our CHAP name and the target's secret.
-    pub chap: Option<(String, String)>,
+    /// The volume, as the request's `backend` (iSCSI without one) and that
+    /// backend's keys pick it.
+    pub volume: Box<dyn Pick>,
     /// The local file system the cache goes on: `D:\`.
     pub cache_dir: PathBuf,
     pub cache_size: u64,
@@ -63,7 +60,8 @@ pub(crate) struct SetupRequest {
     pub mount_at: String,
     /// The new file system's label.
     pub label: String,
-    /// The file system made on a new drive.
+    /// The file system made on a new drive (on Windows always NTFS).
+    #[cfg_attr(windows, allow(dead_code))]
     pub file_system: FileSystem,
     pub at_startup: bool,
 }
@@ -248,7 +246,7 @@ pub(crate) fn drive_name(v: &str) -> Result<String, String> {
 
 /// Printable ASCII without spaces or `#` (the configuration file takes `#`
 /// for a comment): what a serial number, a CHAP name or a portal may hold.
-fn plain(k: &str, v: &str, max: usize) -> Result<String, String> {
+pub(crate) fn plain(k: &str, v: &str, max: usize) -> Result<String, String> {
     if v.is_empty() || v.len() > max || !v.chars().all(|c| c.is_ascii_graphic() && c != '#') {
         return Err(format!("{k} must be 1 to {max} printable characters, without spaces or #"));
     }
@@ -258,26 +256,20 @@ fn plain(k: &str, v: &str, max: usize) -> Result<String, String> {
 impl SetupRequest {
     pub(crate) fn parse(text: &str) -> Result<SetupRequest, String> {
         let mut m = pairs(text)?;
+        let name = drive_name(&m.remove("name").ok_or("the request has no name")?)?;
+        let kind = match m.remove("backend") {
+            Some(v) => {
+                backend::kind(&v).ok_or_else(|| format!("backend must be {}, not {v:?}", backend::kind_names()))?
+            }
+            None => backend::setup_default(),
+        };
+        let setup =
+            kind.setup().ok_or_else(|| format!("setup cannot set a drive up on the {} backend", kind.name()))?;
+        let volume = setup.request(&mut m)?;
         let mut need = |k: &str| m.remove(k).ok_or_else(|| format!("the request has no {k}"));
-        let name = drive_name(&need("name")?)?;
-        let portal = plain("nas_portal", &need("nas_portal")?, 255)?;
-        let target = crate::config::iscsi_name(&need("nas_target")?)?;
-        let serial = plain("nas_serial", &need("nas_serial")?, 64)?;
         let cache_dir = PathBuf::from(need("cache_dir")?);
         let cache_size = parse_size(&need("cache_size")?)?;
         let mount_at = need("mount_at")?;
-        let chap = match (m.remove("nas_chap_user"), m.remove("nas_chap_secret")) {
-            (Some(u), Some(s)) => {
-                let u = plain("nas_chap_user", &u, 223)?;
-                // What the Windows initiator and TrueNAS take.
-                if !(12..=16).contains(&s.len()) || !s.chars().all(|c| c.is_ascii_graphic()) {
-                    return Err("nas_chap_secret must be 12 to 16 printable characters without spaces".into());
-                }
-                Some((u, s))
-            }
-            (None, None) => None,
-            _ => return Err("give both nas_chap_user and nas_chap_secret, or neither".into()),
-        };
         let log_size = m.remove("log_size").map(|v| parse_size(&v)).transpose()?.unwrap_or(0);
         let flag = |m: &mut BTreeMap<String, String>, k: &str, default: bool| {
             m.remove(k).map(|v| yes_no(k, &v)).transpose().map(|v| v.unwrap_or(default))
@@ -334,10 +326,7 @@ impl SetupRequest {
         };
         Ok(SetupRequest {
             name,
-            portal,
-            target,
-            serial,
-            chap,
+            volume,
             cache_dir,
             cache_size,
             log_size,
@@ -532,7 +521,7 @@ pub fn setup_erase(args: &[String]) -> Result<(), String> {
 fn setup_as(args: &[String], erase: bool) -> Result<(), String> {
     let req = read_request(args, false)?;
     finish(SetupRequest::parse(&req.text).and_then(|r| {
-        req.names(&r.name, Some(&r.target))?;
+        req.names(&r.name, Some(r.volume.named()))?;
         imp::setup(&r, erase)
     }))
 }
@@ -631,7 +620,8 @@ mod imp {
 #[cfg(windows)]
 pub(crate) mod imp {
     use super::*;
-    use crate::config::{Config, NasSource};
+    use crate::backend::UndoStep;
+    use crate::config::Config;
     use crate::drives::Installed;
     use crate::status::read_status;
     use cachedisk_engine::format::{self, ImageState};
@@ -915,7 +905,8 @@ pub(crate) mod imp {
     /// Things done so far, undone in reverse if a later step fails.
     enum Undo {
         File(PathBuf),
-        Logout(win::SessionId),
+        /// The backend's own step (the login to the NAS).
+        Volume(UndoStep),
         Service(PathBuf),
     }
 
@@ -927,10 +918,7 @@ pub(crate) mod imp {
                         println!("Deleted {}.", p.display());
                     }
                 }
-                Undo::Logout(id) => match win::logout_session(&id) {
-                    Ok(()) => println!("Logged out of the NAS volume."),
-                    Err(e) => println!("Could not log out of the NAS volume: {e}"),
-                },
+                Undo::Volume(step) => step(),
                 Undo::Service(conf) => {
                     let args = ["uninstall".to_string(), "-c".into(), conf.display().to_string()];
                     if let Err(e) = crate::service::command(&args) {
@@ -962,8 +950,8 @@ pub(crate) mod imp {
             return Err(format!("there is a drive called {} already", r.name));
         }
         let configs = configs_of(&installed);
-        let uses = |c: &&Config| matches!(&c.nas, NasSource::Serial(s) if s.eq_ignore_ascii_case(&r.serial));
-        if let Some(c) = configs.iter().find(uses) {
+        let id = r.volume.id();
+        if let Some(c) = configs.iter().find(|c| c.backend.id().same(&id)) {
             return Err(format!("the drive {} uses this volume already", c.name));
         }
         // The cache goes on one of the file systems local-disks lists.
@@ -989,20 +977,19 @@ pub(crate) mod imp {
         }
         let cache_dir = cache_folder(&disk.root);
         let cache_path = cache_dir.join(format!("{}-cache.bin", r.name));
-        let nas_secret = dir.join(format!("{}-nas-chap.txt", r.name));
         let loop_secret = dir.join(format!("{}-chap.txt", r.name));
-        if let Some(f) = [&cache_path, &nas_secret, &loop_secret].into_iter().find(|f| f.exists()) {
+        let volume = r.volume.settings(&dir, &r.name);
+        let volume_files: Vec<&Path> = volume.files.iter().map(|(f, _)| f.as_path()).collect();
+        let ours = [cache_path.as_path()].into_iter().chain(volume_files.iter().copied()).chain([&*loop_secret]);
+        if let Some(f) = ours.into_iter().find(|f| f.exists()) {
             return Err(format!("{} exists already", f.display()));
         }
         let port = free_port(&configs)?;
         let mut text = format!(
-            "# Written by cachedisk setup. cachedisk --help lists every setting.\nname = {}\nnames = cachedisk\n\
-             nas_serial = {}\nnas_target = {}\nnas_portal = {}\n",
-            r.name, r.serial, r.target, r.portal
+            "# Written by cachedisk setup. cachedisk --help lists every setting.\nname = {}\nnames = cachedisk\n",
+            r.name
         );
-        if let Some((user, _)) = &r.chap {
-            text += &format!("nas_chap_user = {user}\nnas_chap_secret_file = {}\n", nas_secret.display());
-        }
+        text += &volume.lines;
         text += &format!(
             "cache_path = {}\ncache_size = {}\nlog_size = {}\nlisten = 127.0.0.1:{port}\nchap_secret_file = {}\n",
             cache_path.display(),
@@ -1011,23 +998,23 @@ pub(crate) mod imp {
             loop_secret.display()
         );
         let cfg = Config::parse(&text, &conf).map_err(|e| format!("the request makes no valid settings: {e}"))?;
-        if cfg.cache_path != cache_path || cfg.chap_secret_file.as_deref() != Some(&*loop_secret) {
+        if cfg.cache_path != cache_path
+            || cfg.chap_secret_file.as_deref() != Some(&*loop_secret)
+            || cfg.backend.files() != volume_files
+        {
             return Err("the drive's files cannot be named in its settings (a # in a folder's name?)".into());
         }
-        let login = cfg.nas_login.clone().ok_or("the settings have no NAS login")?;
 
-        step("Starting the Microsoft iSCSI Initiator service");
-        crate::service::set_start_at_boot("MSiSCSI", true)?;
-        crate::service::start_by_name("MSiSCSI", Duration::from_secs(60))?;
+        r.volume.start()?;
 
         step("Writing the drive's settings");
         private_dir(&dir)?;
         if cache_dir != dir {
             private_dir(&cache_dir)?;
         }
-        if let Some((_, secret)) = &r.chap {
-            write_new_private(&nas_secret, secret.as_bytes())?;
-            done.push(Undo::File(nas_secret.clone()));
+        for (file, secret) in &volume.files {
+            write_new_private(file, secret.as_bytes())?;
+            done.push(Undo::File(file.clone()));
         }
         write_new(&conf, text.as_bytes())?;
         done.push(Undo::File(conf.clone()));
@@ -1036,26 +1023,12 @@ pub(crate) mod imp {
             ["-c", &conf.display().to_string()].iter().chain(extra).map(|s| s.to_string()).collect()
         };
 
-        step(&format!("Logging in to {} on the NAS", login.target));
-        win::add_static_target(&login.target, &login.address, login.port)
-            .map_err(|e| format!("cannot add the NAS target: {e}"))?;
-        let chap = r.chap.as_ref().map(|(u, s)| (u.as_str(), s.as_bytes()));
-        match win::login_target(&login.target, &login.address, login.port, chap) {
-            Ok(id) => done.push(Undo::Logout(id)),
-            Err(e) if win::iscsi_code(&e) == Some(win::ISDSC_TARGET_ALREADY_LOGGED_IN) => {
-                println!("Windows is logged in to it already.")
-            }
-            Err(e) => return Err(format!("cannot log in to the NAS volume: {e}")),
-        }
-        let t = Instant::now();
-        let nas_disk = loop {
-            match win::find_disk_by_serial(&r.serial) {
-                Ok(d) => break d,
-                Err(_) if t.elapsed() < Duration::from_secs(30) => std::thread::sleep(Duration::from_millis(500)),
-                Err(e) => return Err(format!("the NAS volume's disk (serial {}) did not appear: {e}", r.serial)),
-            }
-        };
-        println!("The NAS volume is disk {} ({}).", nas_disk.number, fmt_size(nas_disk.size));
+        // The backend's steps (the login to the NAS), each undone with the
+        // rest if a later step fails.
+        let mut steps = Vec::new();
+        let reached = r.volume.reach(&mut steps);
+        done.extend(steps.into_iter().map(Undo::Volume));
+        reached?;
 
         // What the volume holds, looked at here (not as the request says).
         let (nas, _) = crate::admin::open_nas(&cfg, false)?;
@@ -1093,9 +1066,11 @@ pub(crate) mod imp {
                 confirm(
                     "Asking you before the volume is erased",
                     &format!(
-                        "Erase the NAS volume {} and set up the drive {} on it?\n\nThe volume holds {what}. \
+                        "Erase the {} {} and set up the drive {} on it?\n\nThe volume holds {what}. \
                          Everything on it will be lost, and this cannot be undone.",
-                        r.target, r.name
+                        cfg.backend.noun(),
+                        r.volume.named(),
+                        r.name
                     ),
                 )?;
             }
@@ -1112,8 +1087,9 @@ pub(crate) mod imp {
         step("Installing and starting the drive's service");
         done.push(Undo::Service(conf.clone()));
         crate::service::command(&[&["install".to_string()][..], &c(&["--start"])].concat())?;
-        // The service uses the NAS login from now on, and makes its own.
-        done.retain(|u| !matches!(u, Undo::Logout(_)));
+        // The service keeps the volume ready from now on (it uses the NAS
+        // login, and makes its own).
+        done.retain(|u| !matches!(u, Undo::Volume(_)));
 
         step("Letting this account mount and unmount the drive");
         // A convenience: without it, mounting asks for administrator rights.
@@ -1219,7 +1195,7 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
     fn files_of(c: &Config) -> Vec<PathBuf> {
         let mut v = vec![c.cache_path.clone(), c.status_path.clone(), c.log_path.clone(), c.file.clone()];
         v.extend(c.chap_secret_file.clone());
-        v.extend(c.nas_login.as_ref().and_then(|l| l.chap.as_ref()).map(|(_, f)| f.clone()));
+        v.extend(c.backend.files());
         v
     }
 
@@ -1262,22 +1238,15 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
         crate::service::detach(&args(&[]))?;
         step("Removing the drive's service");
         crate::service::command(&args(&["uninstall"]))?;
-        // The login to the NAS volume ends too, unless another drive uses
-        // the same NAS target.
-        if let Some(l) = &cfg.nas_login {
-            let others = configs_of(&installed);
-            let same_target =
-                |c: &Config| c.nas_login.as_ref().is_some_and(|o| o.target.eq_ignore_ascii_case(&l.target));
-            if !others.iter().any(|c| !c.name.eq_ignore_ascii_case(&cfg.name) && same_target(c)) {
-                for s in win::iscsi_sessions().unwrap_or_default() {
-                    if s.target.eq_ignore_ascii_case(&l.target) {
-                        match win::logout_session(&s.id) {
-                            Ok(()) => println!("Logged out of {} on the NAS.", l.target),
-                            Err(e) => println!("Could not log out of {} on the NAS: {e}", l.target),
-                        }
-                    }
-                }
-            }
+        // The backend lets go of the volume (the login to the NAS ends,
+        // unless another drive uses the same NAS target).
+        if let Some(setup) = cfg.backend.kind().setup() {
+            let others: Vec<_> = configs_of(&installed)
+                .into_iter()
+                .filter(|c| !c.name.eq_ignore_ascii_case(&cfg.name))
+                .map(|c| c.backend)
+                .collect();
+            setup.release(&*cfg.backend, &others);
         }
         step(if r.delete_cache { "Deleting the drive's cache and settings" } else { "Deleting the drive's settings" });
         for f in files_of(&cfg) {
@@ -1570,10 +1539,13 @@ name = ignored after end
     fn a_full_request() {
         let r = SetupRequest::parse(&windows_mount(FULL)).unwrap();
         assert_eq!(r.name, "media");
-        assert_eq!(r.portal, "192.0.2.10:3260");
-        assert_eq!(r.target, "iqn.2005-10.org.freenas.ctl:media");
+        // The NAS volume's part, as the settings it makes.
+        let v = r.volume.settings(&PathBuf::from("/etc/cachedisk"), &r.name);
+        assert!(v.lines.contains("\nnas_portal = 192.0.2.10:3260\n"), "{}", v.lines);
+        assert_eq!(r.volume.named(), "iqn.2005-10.org.freenas.ctl:media");
         // A secret keeps its # and =.
-        assert_eq!(r.chap, Some(("mypc".into(), "abc#def=ghi123".into())));
+        assert!(v.lines.contains("\nnas_chap_user = mypc\n"), "{}", v.lines);
+        assert_eq!(v.files.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["abc#def=ghi123"]);
         assert_eq!(r.cache_size, 200 << 30);
         assert_eq!(r.log_size, 12 << 30);
         assert!(r.format && !r.erase_other_data && !r.at_startup);
@@ -1607,6 +1579,20 @@ name = ignored after end
             assert!(with("mount_at = /mnt/media", "mount_at = media").contains("full path"));
         }
         assert!(SetupRequest::parse("no equals sign").unwrap_err().contains("key = value"));
+    }
+
+    #[test]
+    fn requests_name_their_backend() {
+        let base = windows_mount(FULL);
+        let with =
+            |line: &str| SetupRequest::parse(&base.replace("name = Media\n", &format!("name = Media\n{line}\n")));
+        // Without one, the volume is an iSCSI one, as before there were
+        // backends.
+        let id = SetupRequest::parse(&base).unwrap().volume.id();
+        assert_eq!(id, crate::backend::VolumeId { backend: "iscsi", value: "6589cfc000000a1b".into() });
+        assert_eq!(with("backend = iSCSI").unwrap().volume.id(), id);
+        assert!(with("backend = file").unwrap_err().contains("cannot set a drive up on the file backend"));
+        assert!(with("backend = floppy").unwrap_err().contains("backend must be iscsi or file"));
     }
 
     #[test]

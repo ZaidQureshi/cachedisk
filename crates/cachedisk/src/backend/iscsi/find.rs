@@ -12,23 +12,13 @@
 //! on standard input, never on the command line.
 
 use crate::admin::fmt_size;
+use crate::backend::{what_is, Contents};
 use crate::json::{obj, Json};
 use cachedisk_engine::format::{self, ImageHeader, ImageState, HEADER_SIZE, IMAGE_HEADER_OFFSETS};
 use iscsi_initiator::{discover, Disk, DiskInfo, LoginError, LoginOptions, Session};
 use std::io::BufRead;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// What one target's LUN 0 holds.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Contents {
-    /// Zeros where a partition table, a file system or a cachedisk header
-    /// would be.
-    Blank,
-    Cachedisk(ImageHeader),
-    /// Something else, as far as can be told: "an NTFS file system".
-    Other(String),
-}
 
 /// A target and its LUN 0.
 pub(crate) struct Found {
@@ -53,7 +43,7 @@ pub(crate) fn initiator_name() -> String {
     }
     #[cfg(not(windows))]
     {
-        crate::nas_iscsi::default_initiator_name(crate::names::Names::Cachedisk)
+        super::initiator::default_initiator_name(crate::names::Names::Cachedisk)
     }
 }
 
@@ -135,54 +125,6 @@ fn probe(o: &LoginOptions) -> Result<(DiskInfo, Contents), String> {
     Ok((info, contents))
 }
 
-/// A guess at what a volume holds, from its first MiB.
-pub(crate) fn what_is(first: &[u8], block: usize) -> String {
-    let at = |off: usize, magic: &[u8]| first.get(off..off + magic.len()) == Some(magic);
-    let what = if at(block, b"EFI PART") {
-        "a GPT partition table"
-    } else if at(3, b"NTFS    ") {
-        "an NTFS file system"
-    } else if at(3, b"EXFAT   ") {
-        "an exFAT file system"
-    } else if at(1024 + 56, &[0x53, 0xef]) {
-        "an ext2, ext3 or ext4 file system"
-    } else if at(0, b"XFSB") {
-        "an XFS file system"
-    } else if at(32, b"NXSB") {
-        "an APFS container"
-    } else if at(1024, b"H+") || at(1024, b"HX") {
-        "an HFS+ file system"
-    } else if at(510, &[0x55, 0xaa]) {
-        "an MBR partition table or a FAT file system"
-    } else {
-        "data"
-    };
-    what.to_string()
-}
-
-fn contents_json(c: &Contents) -> Json {
-    match c {
-        Contents::Blank => obj().add("kind", "blank"),
-        Contents::Cachedisk(h) => obj()
-            .add("kind", "cachedisk")
-            .add("label", h.label.as_str())
-            .add("uuid", h.image_uuid.to_string())
-            .add("virtual_size_bytes", h.virtual_size)
-            .add("dirty", h.flags & format::IMAGE_DIRTY != 0)
-            .add("last_attached_unix", h.attached),
-        Contents::Other(what) => obj().add("kind", "other").add("what", what.as_str()),
-    }
-}
-
-fn describe(c: &Contents) -> String {
-    match c {
-        Contents::Blank => "blank".into(),
-        Contents::Cachedisk(h) if h.label.is_empty() => "a cachedisk volume".into(),
-        Contents::Cachedisk(h) => format!("a cachedisk volume, labelled {:?}", h.label),
-        Contents::Other(what) => format!("holds other data ({what})"),
-    }
-}
-
 pub fn nas_find(args: &[String]) -> Result<(), String> {
     let (mut portal, mut chap_user, mut initiator, mut as_json) = (None, None, None, false);
     let mut it = args.iter();
@@ -217,7 +159,7 @@ pub fn nas_find(args: &[String]) -> Result<(), String> {
                         .add("vendor", info.vendor.as_str())
                         .add("product", info.product.as_str())
                         .add("thin", info.unmap)
-                        .add("contents", contents_json(c)),
+                        .add("contents", c.json()),
                     Err(e) => v.add("error", e.as_str()),
                 }
             })
@@ -237,7 +179,7 @@ pub fn nas_find(args: &[String]) -> Result<(), String> {
                 f.target,
                 fmt_size(info.size()),
                 info.serial.as_deref().unwrap_or("?"),
-                describe(c),
+                c.describe(),
                 if info.unmap { "" } else { " (not thin: deleted files will not free space on the NAS)" }
             ),
             Err(e) => println!("  {}: {e}", f.target),
@@ -247,7 +189,7 @@ pub fn nas_find(args: &[String]) -> Result<(), String> {
 }
 
 /// `host:port`, as the login uses it.
-fn iscsi_initiator_portal(p: &str) -> String {
+pub(crate) fn iscsi_initiator_portal(p: &str) -> String {
     let p = p.trim();
     if p.starts_with('[') {
         if p.contains("]:") {

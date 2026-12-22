@@ -6,7 +6,7 @@
 
 use crate::admin::parse_args;
 use crate::config::Config;
-use crate::drive::{Drive, NasLoginState};
+use crate::drive::Drive;
 use crate::drives::{config_arg, drive_of, split_command_line, Installed};
 use crate::events::{self, Alerts, Level};
 use crate::serve::{self, Cx, Host};
@@ -1295,19 +1295,13 @@ fn service_body() -> Result<(), String> {
 /// The service around the served disk.
 struct ServiceHost {
     drive: Drive,
-    nas_login: NasLoginState,
     alerts: Alerts,
     served: bool,
 }
 
 impl ServiceHost {
     fn new(cfg: &Config) -> Result<ServiceHost, String> {
-        Ok(ServiceHost {
-            drive: Drive::new(cfg)?,
-            nas_login: NasLoginState::new(),
-            alerts: Alerts::new(),
-            served: false,
-        })
+        Ok(ServiceHost { drive: Drive::new(cfg)?, alerts: Alerts::new(), served: false })
     }
 }
 
@@ -1317,7 +1311,7 @@ impl Host for ServiceHost {
     }
 
     fn waiting_for_nas(&mut self, cfg: &Config, _why: &str, normal: bool) -> Option<String> {
-        cfg.nas_login.as_ref().and_then(|login| self.nas_login.tick(login, normal))
+        cfg.backend.bring_up(normal)
     }
 
     fn state(&mut self, state: State) {

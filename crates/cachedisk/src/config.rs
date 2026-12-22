@@ -10,31 +10,19 @@
 //! chap_secret_file = C:\ProgramData\cachedisk\loopback-chap.txt
 //! ```
 //!
-//! The service can also log in to the NAS itself when Windows has no
-//! session to it (`nas_target`, `nas_portal`, `nas_chap_user`,
-//! `nas_chap_secret_file`). On Linux and macOS cachedisk always logs in to the
-//! NAS itself, with these settings and `nas_initiator_name`.
+//! Where the drive's data lives is its backend's: `backend = NAME` and that
+//! backend's own keys (see [`crate::backend`]). Without a `backend` line,
+//! `nas_serial` makes an iSCSI drive and `nas_path` a file one, as before
+//! there were backends.
 
+use crate::backend::{self, Backend, BackendKind, Settings};
 use crate::names::Names;
 use crate::parse_size;
 use cachedisk_engine::IoMode;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-
-/// How cachedisk logs in to the NAS: on Windows the login the service makes
-/// when Windows has no session to it; elsewhere the login of cachedisk's own
-/// initiator.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NasLogin {
-    /// The NAS target's IQN.
-    pub target: String,
-    /// Its portal: address (or host name) and port.
-    pub address: String,
-    pub port: u16,
-    /// One-way CHAP: our CHAP name, and the file holding the target's
-    /// secret.
-    pub chap: Option<(String, PathBuf)>,
-}
+use std::sync::Arc;
 
 /// How the served disk reaches this computer's programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,16 +50,6 @@ impl Frontend {
     }
 }
 
-/// Where the NAS volume is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NasSource {
-    /// The iSCSI disk whose SCSI unit serial number is this: a disk Windows
-    /// sees, or elsewhere the LUN cachedisk logs in to (`nas_login`).
-    Serial(String),
-    /// A file or device path, with its sector size.
-    Path { path: PathBuf, sector: u32 },
-}
-
 /// The loopback connection's send buffer on Windows unless the
 /// configuration says otherwise (`tcp_send_buffer`).
 pub(crate) const DEFAULT_SEND_BUFFER: usize = 8 << 20;
@@ -86,7 +64,8 @@ pub(crate) const COALESCE_WITHOUT_GAP_US: u32 = 100;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub file: PathBuf,
-    pub nas: NasSource,
+    /// Where the drive's data lives: its backend's volume.
+    pub backend: Arc<dyn Backend>,
     pub cache_path: PathBuf,
     /// How the served disk reaches this computer's programs.
     pub frontend: Frontend,
@@ -123,20 +102,13 @@ pub struct Config {
     /// Write-back: data written back to the NAS is also kept in the read
     /// cache.
     pub cache_writes: bool,
-    /// How long a request that needs the NAS may wait for it before
+    /// How long a request that needs the volume may wait for it before
     /// Windows is told to try again (seconds; kept under Windows' 25 s
-    /// command timeout).
+    /// command timeout): `nas_wait`, or `volume_wait`.
     pub nas_wait: u64,
-    /// After this many seconds without the NAS, such requests fail at once.
+    /// After this many seconds without the volume, such requests fail at
+    /// once: `nas_fail_fast`, or `volume_fail_fast`.
     pub nas_fail_fast: u64,
-    /// The NAS login: on Windows the one the service makes when Windows has
-    /// none (optional); elsewhere the one cachedisk makes (needed with
-    /// `nas_serial`).
-    pub nas_login: Option<NasLogin>,
-    /// The iSCSI name cachedisk logs in to the NAS with (Linux and macOS);
-    /// `None`: one made from the host name.
-    #[cfg_attr(windows, allow(dead_code))]
-    pub nas_initiator_name: Option<String>,
     /// The status file `serve` and the service rewrite every second.
     pub status_path: PathBuf,
     /// The service's log file.
@@ -246,9 +218,10 @@ impl Config {
     }
 
     pub fn parse(text: &str, file: &Path) -> Result<Config, String> {
-        let mut nas_serial = None;
-        let mut nas_path = None;
-        let mut nas_sector = 4096u32;
+        // `backend`, and the lines of the backends' own keys: line number,
+        // the backend whose key it is, the key, the value.
+        let mut kind: Option<&'static dyn BackendKind> = None;
+        let mut volume: Vec<(usize, &'static dyn BackendKind, &'static str, String)> = Vec::new();
         let mut cache_path = None;
         let mut cache_size = None;
         let mut log_size = 0u64;
@@ -263,18 +236,13 @@ impl Config {
         let mut workers = None;
         let mut handles = None;
         let mut overlapped = None;
-        let mut fetch_unit = 64u32 << 10;
+        let mut fetch_unit = None;
         let mut stats_interval = 60u64;
         let mut warm_start = true;
         let mut cache_writes = true;
         let mut listen_anywhere = false;
         let mut nas_wait = 15u64;
         let mut nas_fail_fast = 120u64;
-        let mut nas_target = None;
-        let mut nas_portal = None;
-        let mut nas_chap_user = None;
-        let mut nas_chap_secret_file = None;
-        let mut nas_initiator_name = None;
         let mut frontend = Frontend::native();
         let mut status_path = None;
         let mut log_path = None;
@@ -305,13 +273,11 @@ impl Config {
             let (k, v) = (k.trim(), v.trim());
             let at = |e: String| format!("line {}: {e}", n + 1);
             match k {
-                "nas_serial" => nas_serial = Some(v.to_string()),
-                "nas_path" => nas_path = Some(PathBuf::from(v)),
-                "nas_sector" => {
-                    nas_sector = number(k, v).map_err(at)?;
-                    if !nas_sector.is_power_of_two() || !(512..=4096).contains(&nas_sector) {
-                        return Err(at("nas_sector must be 512, 1024, 2048 or 4096".into()));
-                    }
+                "backend" => {
+                    kind = Some(
+                        backend::kind(v)
+                            .ok_or_else(|| at(format!("backend must be {}, not {v:?}", backend::kind_names())))?,
+                    )
                 }
                 "cache_path" => cache_path = Some(PathBuf::from(v)),
                 "cache_size" => cache_size = Some(parse_size(v).map_err(at)?),
@@ -357,25 +323,20 @@ impl Config {
                     if u == 0 || u % 4096 != 0 || (256 << 10) % u != 0 {
                         return Err(at("fetch_unit must be 4K, 8K, 16K, 32K, 64K, 128K or 256K".into()));
                     }
-                    fetch_unit = u as u32;
+                    fetch_unit = Some(u as u32);
                 }
                 "stats_interval" => stats_interval = number(k, v).map_err(at)?,
                 "warm_start" => warm_start = yes_no(k, v).map_err(at)?,
                 "cache_writes" => cache_writes = yes_no(k, v).map_err(at)?,
-                "nas_wait" => {
+                "nas_wait" | "volume_wait" => {
                     nas_wait = number(k, v).map_err(at)?;
                     if !(1..=20).contains(&nas_wait) {
-                        return Err(at(
-                            "nas_wait must be 1 to 20 seconds (Windows gives up on a command after 25)".into()
-                        ));
+                        return Err(at(format!(
+                            "{k} must be 1 to 20 seconds (Windows gives up on a command after 25)"
+                        )));
                     }
                 }
-                "nas_fail_fast" => nas_fail_fast = number(k, v).map_err(at)?,
-                "nas_target" => nas_target = Some(v.to_string()),
-                "nas_portal" => nas_portal = Some(portal(v).map_err(at)?),
-                "nas_chap_user" => nas_chap_user = Some(v.to_string()),
-                "nas_chap_secret_file" => nas_chap_secret_file = Some(PathBuf::from(v)),
-                "nas_initiator_name" => nas_initiator_name = Some(iscsi_name(v).map_err(at)?),
+                "nas_fail_fast" | "volume_fail_fast" => nas_fail_fast = number(k, v).map_err(at)?,
                 "frontend" => {
                     frontend = match v.to_ascii_lowercase().as_str() {
                         "iscsi" => Frontend::Iscsi,
@@ -473,7 +434,13 @@ impl Config {
                         }
                     }
                 }
-                _ => return Err(at(format!("unknown setting {k:?}"))),
+                _ => match backend::setting(k) {
+                    Some((owner, s)) => {
+                        (s.check)(v).map_err(at)?;
+                        volume.push((n + 1, owner, s.key, v.to_string()));
+                    }
+                    None => return Err(at(format!("unknown setting {k:?}"))),
+                },
             }
         }
 
@@ -483,13 +450,31 @@ impl Config {
         let resolve = |p: PathBuf| if p.is_relative() { dir.join(p) } else { p };
         let (cache_path, chap_secret_file) = (cache_path.map(resolve), chap_secret_file.map(resolve));
         let (status_path, log_path) = (status_path.map(resolve), log_path.map(resolve));
-        let nas_chap_secret_file = nas_chap_secret_file.map(resolve);
-        let nas = match (nas_serial, nas_path) {
-            (Some(s), None) => NasSource::Serial(s),
-            (None, Some(p)) => NasSource::Path { path: resolve(p), sector: nas_sector },
-            (None, None) => return Err("set nas_serial (or nas_path)".into()),
-            (Some(_), Some(_)) => return Err("set only one of nas_serial and nas_path".into()),
+        // The backend: as the settings name it, else as the keys say
+        // (settings files from before there were backends).
+        let kind = match kind {
+            Some(k) => {
+                // A key of another backend is a mistake.
+                if let Some((n, owner, key, _)) = volume.iter().find(|(_, owner, ..)| owner.name() != k.name()) {
+                    return Err(format!(
+                        "line {n}: {key} belongs to the {} backend, and this drive's backend is {}",
+                        owner.name(),
+                        k.name()
+                    ));
+                }
+                k
+            }
+            None => {
+                let k = backend::legacy_kind(|key| volume.iter().any(|(_, _, k, _)| *k == key))?;
+                // Such files were read the same way: a key of the other kind
+                // (nas_sector beside nas_serial) was checked, then not used.
+                volume.retain(|(_, owner, ..)| owner.name() == k.name());
+                k
+            }
         };
+        if let Some(s) = kind.settings().iter().find(|s| s.needed && !volume.iter().any(|(_, _, k, _)| *k == s.key)) {
+            return Err(format!("set {} (the {} backend needs it)", s.key, kind.name()));
+        }
         if !listen.ip().is_loopback() && !listen_anywhere {
             return Err(format!(
                 "listen = {listen} is not a loopback address; the target must only be reachable from this \
@@ -523,24 +508,18 @@ impl Config {
         let name = name.unwrap_or_else(|| names.word().to_string());
         let iqn = iqn.unwrap_or_else(|| names.target_iqn(&name));
         let chap_user = chap_user.unwrap_or_else(|| names.word().to_string());
-        let chap = match (nas_chap_user, nas_chap_secret_file) {
-            (Some(u), Some(f)) => Some((u, f)),
-            (None, None) => None,
-            _ => return Err("set both nas_chap_user and nas_chap_secret_file, or neither".into()),
-        };
-        let nas_login = match (nas_target, nas_portal) {
-            (Some(target), Some((address, port))) => Some(NasLogin { target, address, port, chap }),
-            (None, None) if chap.is_none() => None,
-            (None, _) => return Err("nas_portal and nas_chap_* need nas_target".into()),
-            (Some(_), None) => return Err("nas_target needs nas_portal".into()),
-        };
+        let io = if overlapped { IoMode::Overlapped } else { IoMode::Handles(handles) };
+        // The last line of a key wins, as for every setting.
+        let values: BTreeMap<&'static str, String> = volume.into_iter().map(|(_, _, k, v)| (k, v)).collect();
+        let backend = kind.configure(&Settings::new(values, dir, names, io))?;
+        let fetch_unit = fetch_unit.unwrap_or(backend.defaults().fetch_unit);
         // Beside the configuration file by default.
         let beside = |ext: &str| file.with_file_name(format!("{name}.{ext}"));
         let status_path = status_path.unwrap_or_else(|| beside("status"));
         let log_path = log_path.unwrap_or_else(|| beside("log"));
         Ok(Config {
             file: file.to_path_buf(),
-            nas,
+            backend,
             cache_path: cache_path.ok_or("set cache_path")?,
             frontend,
             cache_size,
@@ -554,15 +533,13 @@ impl Config {
             allowed_pids,
             allowed_services,
             workers,
-            io: if overlapped { IoMode::Overlapped } else { IoMode::Handles(handles) },
+            io,
             fetch_unit,
             stats_interval,
             warm_start,
             cache_writes,
             nas_wait,
             nas_fail_fast,
-            nas_login,
-            nas_initiator_name,
             status_path,
             log_path,
             tcp_send_buffer,
@@ -599,49 +576,6 @@ pub(crate) fn account_name(v: &str) -> Result<String, String> {
     }
 }
 
-/// `address[:port]`, the port 3260 by default; an IPv6 address goes in
-/// brackets when a port follows.
-fn portal(v: &str) -> Result<(String, u16), String> {
-    let bad = || format!("{v:?} is not address[:port]");
-    let (host, port) = if let Some(rest) = v.strip_prefix('[') {
-        let (h, after) = rest.split_once(']').ok_or_else(bad)?;
-        match after.strip_prefix(':') {
-            Some(p) => (h, Some(p)),
-            None if after.is_empty() => (h, None),
-            None => return Err(bad()),
-        }
-    } else {
-        match v.rsplit_once(':') {
-            Some((h, p)) if !h.contains(':') => (h, Some(p)),
-            _ => (v, None),
-        }
-    };
-    let port = match port {
-        Some(p) => p.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(bad)?,
-        None => 3260,
-    };
-    if host.is_empty() || host.contains(char::is_whitespace) {
-        return Err(bad());
-    }
-    Ok((host.to_string(), port))
-}
-
-/// An iSCSI name (RFC 3720, 3.2.6): `iqn.`, `eui.` or `naa.` and then
-/// letters, digits, `-`, `.` and `:`. Names are compared without regard to
-/// case, so it is kept in lower case.
-pub(crate) fn iscsi_name(v: &str) -> Result<String, String> {
-    let n = v.to_ascii_lowercase();
-    let ok_prefix = ["iqn.", "eui.", "naa."].iter().any(|p| n.starts_with(p) && n.len() > p.len());
-    let ok_chars = n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'));
-    if !ok_prefix || !ok_chars || n.len() > 223 {
-        return Err(format!(
-            "{v:?} is not an iSCSI name (such as iqn.2026-12.local.cachedisk.client:mybox: letters, digits, '-', \
-             '.' and ':')"
-        ));
-    }
-    Ok(n)
-}
-
 /// Reads a CHAP secret: the file's text without surrounding whitespace,
 /// 12 to 16 characters as the Microsoft initiator requires.
 pub fn read_chap_secret(path: &Path) -> Result<Vec<u8>, String> {
@@ -659,6 +593,34 @@ mod tests {
 
     fn parse(t: &str) -> Result<Config, String> {
         Config::parse(t, Path::new("test.conf"))
+    }
+
+    /// Where the drive's data is, as these tests knew it before there were
+    /// backends: the iSCSI and file backends' settings.
+    #[derive(Debug, PartialEq)]
+    enum NasSource {
+        Serial(String),
+        Path { path: PathBuf, sector: u32 },
+    }
+
+    fn iscsi(c: &Config) -> Option<&crate::backend::iscsi::Volume> {
+        c.backend.as_any().downcast_ref::<crate::backend::iscsi::Iscsi>().map(|i| &i.volume)
+    }
+
+    fn nas(c: &Config) -> NasSource {
+        if let Some(v) = iscsi(c) {
+            return NasSource::Serial(v.serial.clone());
+        }
+        let f = c.backend.as_any().downcast_ref::<crate::backend::file::File>().expect("an iscsi or file backend");
+        NasSource::Path { path: f.path.clone(), sector: f.sector }
+    }
+
+    fn nas_login(c: &Config) -> Option<crate::backend::iscsi::NasLogin> {
+        iscsi(c).and_then(|v| v.login.clone())
+    }
+
+    fn nas_initiator_name(c: &Config) -> Option<String> {
+        iscsi(c).and_then(|v| v.initiator_name.clone())
     }
 
     #[test]
@@ -686,7 +648,7 @@ mod tests {
              name = Steam\nchap_secret_file = s.txt\nallowed_pids = 4, 8\nfetch_unit = 128K\nwarm_start = no\n",
         )
         .unwrap();
-        assert_eq!(c.nas, NasSource::Serial("0123456789abcdef".into()));
+        assert_eq!(nas(&c), NasSource::Serial("0123456789abcdef".into()));
         assert_eq!(c.cache_size, Some(48 << 30));
         // Without `names`, the names a drive set up before the rename had.
         assert_eq!(c.names, Names::Nasdisk);
@@ -725,7 +687,7 @@ mod tests {
         assert!(parse("nas_serial = a\ncache_path = x\nfetch_unit = 48K").is_err());
         assert!(parse("nas_serial = a\ncache_path = x\nname = a b").is_err());
         let c = parse("nas_path = /tmp/n\nnas_sector = 512\ncache_path = x\nallowed_pids = any").unwrap();
-        assert_eq!(c.nas, NasSource::Path { path: "/tmp/n".into(), sector: 512 });
+        assert_eq!(nas(&c), NasSource::Path { path: "/tmp/n".into(), sector: 512 });
         assert_eq!(c.allowed_pids, None);
         let c = parse("nas_serial = a\ncache_path = x\nallowed_services = MSiSCSI, Other\nio = overlapped").unwrap();
         assert_eq!(c.allowed_services, vec!["MSiSCSI".to_string(), "Other".to_string()]);
@@ -823,7 +785,7 @@ mod tests {
     fn nas_login_and_paths() {
         let base = "nas_serial = a\ncache_path = x\nname = trial\n";
         let c = Config::parse(base, Path::new("/etc/cachedisk/trial.conf")).unwrap();
-        assert_eq!(c.nas_login, None);
+        assert_eq!(nas_login(&c), None);
         assert_eq!(c.status_path, PathBuf::from("/etc/cachedisk/trial.status"));
         assert_eq!(c.log_path, PathBuf::from("/etc/cachedisk/trial.log"));
         // Relative paths are taken from the configuration file's folder.
@@ -833,7 +795,7 @@ mod tests {
             Path::new("/etc/cachedisk/t.conf"),
         )
         .unwrap();
-        assert_eq!(c.nas, NasSource::Path { path: "/etc/cachedisk/img/nas.img".into(), sector: 4096 });
+        assert_eq!(nas(&c), NasSource::Path { path: "/etc/cachedisk/img/nas.img".into(), sector: 4096 });
         assert_eq!(c.cache_path, PathBuf::from("/var/c.bin"));
         assert_eq!(c.chap_secret_file, Some(PathBuf::from("/etc/cachedisk/s.txt")));
         assert_eq!(c.log_path, PathBuf::from("/etc/cachedisk/l.log"));
@@ -842,27 +804,27 @@ mod tests {
              nas_chap_secret_file = s.txt\nstatus_path = st\nlog_path = lg"
         ))
         .unwrap();
-        let l = c.nas_login.unwrap();
+        let l = nas_login(&c).unwrap();
         assert_eq!(
             (l.target.as_str(), l.address.as_str(), l.port),
             ("iqn.2005-10.org.freenas.ctl:x", "192.0.2.10", 3260)
         );
         assert_eq!(l.chap, Some(("mypc".to_string(), PathBuf::from("s.txt"))));
         assert_eq!((c.status_path, c.log_path), (PathBuf::from("st"), PathBuf::from("lg")));
-        let l = parse(&format!("{base}nas_target = t\nnas_portal = nas.lan:3261")).unwrap().nas_login.unwrap();
+        let l = nas_login(&parse(&format!("{base}nas_target = t\nnas_portal = nas.lan:3261")).unwrap()).unwrap();
         assert_eq!((l.address.as_str(), l.port, l.chap), ("nas.lan", 3261, None));
-        let l = parse(&format!("{base}nas_target = t\nnas_portal = [fd00::6]:3262")).unwrap().nas_login.unwrap();
+        let l = nas_login(&parse(&format!("{base}nas_target = t\nnas_portal = [fd00::6]:3262")).unwrap()).unwrap();
         assert_eq!((l.address.as_str(), l.port), ("fd00::6", 3262));
-        let l = parse(&format!("{base}nas_target = t\nnas_portal = fd00::6")).unwrap().nas_login.unwrap();
+        let l = nas_login(&parse(&format!("{base}nas_target = t\nnas_portal = fd00::6")).unwrap()).unwrap();
         assert_eq!((l.address.as_str(), l.port), ("fd00::6", 3260));
         assert!(parse(&format!("{base}nas_target = t")).unwrap_err().contains("nas_portal"));
         assert!(parse(&format!("{base}nas_portal = 192.0.2.10")).unwrap_err().contains("nas_target"));
         assert!(parse(&format!("{base}nas_target = t\nnas_portal = 192.0.2.10\nnas_chap_user = b")).is_err());
         assert!(parse(&format!("{base}nas_target = t\nnas_portal = 192.0.2.10:0")).is_err());
         assert!(parse(&format!("{base}nas_target = t\nnas_portal = 192.0.2.10:x")).is_err());
-        assert_eq!(parse(base).unwrap().nas_initiator_name, None);
+        assert_eq!(nas_initiator_name(&parse(base).unwrap()), None);
         let c = parse(&format!("{base}nas_initiator_name = IQN.2026-12.local.cachedisk.client:MyBox")).unwrap();
-        assert_eq!(c.nas_initiator_name.as_deref(), Some("iqn.2026-12.local.cachedisk.client:mybox"));
+        assert_eq!(nas_initiator_name(&c).as_deref(), Some("iqn.2026-12.local.cachedisk.client:mybox"));
         assert!(parse(&format!("{base}nas_initiator_name = mybox")).unwrap_err().contains("iSCSI name"));
         assert!(parse(&format!("{base}nas_initiator_name = iqn.x y")).is_err());
         assert!(parse(&format!("{base}nas_initiator_name = iqn.")).is_err());
@@ -896,5 +858,100 @@ mod tests {
         }
         assert_eq!(account_name("abcdefghijklmnopqrstuvwxyz012345").unwrap().len(), 32);
         assert_eq!(account_name("Admin.User-1").unwrap(), "Admin.User-1");
+    }
+
+    #[test]
+    fn backends_by_name_and_by_their_keys() {
+        // Named, in any case.
+        let c = parse("backend = ISCSI\nnas_serial = a\ncache_path = x").unwrap();
+        assert_eq!((c.backend.kind().name(), nas(&c)), ("iscsi", NasSource::Serial("a".into())));
+        let c = parse("backend = file\nnas_path = /tmp/n\ncache_path = x").unwrap();
+        assert_eq!(nas(&c), NasSource::Path { path: "/tmp/n".into(), sector: 4096 });
+        let e = parse("backend = floppy\nnas_serial = a\ncache_path = x").unwrap_err();
+        assert_eq!(e, "line 1: backend must be iscsi or file, not \"floppy\"");
+        // A key of another backend is a mistake once the backend is named.
+        let e = parse("backend = file\nnas_path = n\ncache_path = x\nnas_target = t").unwrap_err();
+        assert_eq!(e, "line 4: nas_target belongs to the iscsi backend, and this drive's backend is file");
+        let e = parse("cache_path = x\nbackend = iscsi\nnas_serial = a\nnas_sector = 512").unwrap_err();
+        assert_eq!(e, "line 4: nas_sector belongs to the file backend, and this drive's backend is iscsi");
+        assert_eq!(
+            parse("backend = iscsi\ncache_path = x").unwrap_err(),
+            "set nas_serial (the iscsi backend needs it)"
+        );
+        assert_eq!(parse("backend = file\ncache_path = x").unwrap_err(), "set nas_path (the file backend needs it)");
+        // Values are checked on their line, whatever the backend.
+        let e = parse("backend = file\nnas_path = n\ncache_path = x\nnas_sector = 300").unwrap_err();
+        assert_eq!(e, "line 4: nas_sector must be 512, 1024, 2048 or 4096");
+    }
+
+    /// Settings files written before there were backends read as they did:
+    /// the same volume, the same login, the same paths.
+    #[test]
+    fn settings_from_before_backends() {
+        let dir = Path::new("/etc/cachedisk");
+        let read = |t: &str| Config::parse(t, &dir.join("media.conf"));
+        // As setup writes them on Windows (0.3, 0.4) and on Linux.
+        let windows = "# Written by cachedisk setup. cachedisk --help lists every setting.\nname = media\n\
+                       names = cachedisk\nnas_serial = 6589cfc000000a1b\n\
+                       nas_target = iqn.2005-10.org.freenas.ctl:media\nnas_portal = 192.0.2.10:3260\n\
+                       nas_chap_user = pc\nnas_chap_secret_file = /etc/cachedisk/media-nas-chap.txt\n\
+                       cache_path = /var/lib/cachedisk/media-cache.bin\ncache_size = 214748364800\n\
+                       log_size = 12884901888\nlisten = 127.0.0.1:3261\nchap_secret_file = /etc/cachedisk/media-chap.txt\n";
+        let c = read(windows).unwrap();
+        assert_eq!(c.backend.kind().name(), "iscsi");
+        assert_eq!(c.backend.id().value, "6589cfc000000a1b");
+        assert_eq!(
+            nas_login(&c),
+            Some(crate::backend::iscsi::NasLogin {
+                target: "iqn.2005-10.org.freenas.ctl:media".into(),
+                address: "192.0.2.10".into(),
+                port: 3260,
+                chap: Some(("pc".into(), dir.join("media-nas-chap.txt"))),
+            })
+        );
+        assert_eq!(c.backend.files(), [dir.join("media-nas-chap.txt")]);
+        assert_eq!((c.fetch_unit, c.nas_wait, c.nas_fail_fast), (64 << 10, 15, 120));
+        // The NBD frontend is Linux's alone, so only Linux reads its layout.
+        #[cfg(target_os = "linux")]
+        {
+            let linux = windows.replace("names = cachedisk\n", "names = cachedisk\nfrontend = nbd\n").replace(
+                "listen = 127.0.0.1:3261\nchap_secret_file = /etc/cachedisk/media-chap.txt\n",
+                "mount_users = alice\n",
+            );
+            let l = read(&linux).unwrap();
+            assert_eq!((l.backend.id(), nas_login(&l)), (c.backend.id(), nas_login(&c)));
+        }
+        // A drive without the NAS login (Windows logs in by itself), and a
+        // file for tests.
+        let c = read("nas_serial = 0123456789abcdef\ncache_path = c.bin\nnas_wait = 5").unwrap();
+        assert_eq!((nas_login(&c), c.backend.files(), c.nas_wait), (None, vec![], 5));
+        let c = read("nas_path = img/nas.img\nnas_sector = 512\ncache_path = c.bin").unwrap();
+        assert_eq!(nas(&c), NasSource::Path { path: dir.join("img/nas.img"), sector: 512 });
+        assert_eq!((c.backend.files(), c.backend.paths()), (vec![], vec![dir.join("img/nas.img")]));
+        // A key of the other kind was never used, and still is not (it is
+        // still checked).
+        let c = read("nas_serial = a\nnas_sector = 512\ncache_path = x").unwrap();
+        assert_eq!(nas(&c), NasSource::Serial("a".into()));
+        let c = read("nas_path = n\nnas_portal = 192.0.2.10\nnas_target = t\ncache_path = x").unwrap();
+        assert_eq!(nas(&c), NasSource::Path { path: dir.join("n"), sector: 4096 });
+        assert!(read("nas_serial = a\nnas_sector = 300\ncache_path = x").unwrap_err().contains("nas_sector must be"));
+        assert_eq!(read("cache_path = x").unwrap_err(), "set nas_serial (or nas_path)");
+        assert_eq!(
+            read("nas_serial = a\nnas_path = n\ncache_path = x").unwrap_err(),
+            "set only one of nas_serial and nas_path"
+        );
+    }
+
+    #[test]
+    fn waits_by_either_name() {
+        let base = "nas_serial = a\ncache_path = x\n";
+        let c = parse(&format!("{base}volume_wait = 7\nvolume_fail_fast = 60")).unwrap();
+        assert_eq!((c.nas_wait, c.nas_fail_fast), (7, 60));
+        let e = parse(&format!("{base}volume_wait = 21")).unwrap_err();
+        assert_eq!(e, "line 3: volume_wait must be 1 to 20 seconds (Windows gives up on a command after 25)");
+        let e = parse(&format!("{base}nas_wait = 0")).unwrap_err();
+        assert_eq!(e, "line 3: nas_wait must be 1 to 20 seconds (Windows gives up on a command after 25)");
+        // The last line wins, as for every setting.
+        assert_eq!(parse(&format!("{base}nas_wait = 3\nvolume_wait = 4")).unwrap().nas_wait, 4);
     }
 }

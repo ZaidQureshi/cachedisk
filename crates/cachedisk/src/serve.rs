@@ -3,11 +3,10 @@
 //! Windows service runs the same code with a [`Host`] that logs the drive
 //! in and out and reports to the Service Control Manager.
 
-use crate::admin::{fmt_size, open_cache, parse_args};
-use crate::config::{read_chap_secret, Config, Frontend, NasSource};
+use crate::admin::{fmt_size, noun_line, open_cache, parse_args};
+use crate::config::{read_chap_secret, Config, Frontend};
 use crate::device::EngineDevice;
 use crate::lock;
-use crate::nas::nas_device;
 use crate::shutdown::{self, Reason};
 use crate::status::{self, State, StatusFile};
 use cachedisk_engine::{Engine, LinkState, LinkStatus, NasDevice, Options, Stats};
@@ -211,11 +210,12 @@ fn open_nas_volume(
     let mut last = String::new();
     let mut since: Option<Instant> = None;
     let mut warned = false;
+    let noun = cfg.backend.noun();
     loop {
-        match nas_device(cfg, isid_seed) {
+        match cfg.backend.device(isid_seed) {
             Ok(x) => {
                 if let Some(t) = since {
-                    info!("the NAS volume is there, after waiting {} s", t.elapsed().as_secs());
+                    info!("the {noun} is there, after waiting {} s", t.elapsed().as_secs());
                 }
                 return Ok(Some(x));
             }
@@ -223,8 +223,8 @@ fn open_nas_volume(
                 let waited = since.get_or_insert_with(Instant::now).elapsed();
                 let note = wait_note(waited, e != last, warned);
                 match note {
-                    WaitNote::Info => info!("waiting for the NAS volume: {e}"),
-                    WaitNote::Warn => warn!("waiting for the NAS volume: {e}"),
+                    WaitNote::Info => info!("waiting for the {noun}: {e}"),
+                    WaitNote::Warn => warn!("waiting for the {noun}: {e}"),
                     WaitNote::Nothing | WaitNote::StillWaiting => {}
                 }
                 last = e.clone();
@@ -236,7 +236,7 @@ fn open_nas_volume(
                 if note == WaitNote::StillWaiting {
                     warned = true;
                     warn!(
-                        "still waiting for the NAS volume after {} s: {e}{}",
+                        "still waiting for the {noun} after {} s: {e}{}",
                         waited.as_secs(),
                         login.map(|l| format!("; {l}")).unwrap_or_default()
                     );
@@ -244,16 +244,15 @@ fn open_nas_volume(
                 shutdown::sleep(Duration::from_secs(1));
                 match shutdown::reason() {
                     Some(Reason::Detach) => {
-                        let why = format!(
-                            "the NAS volume is not there yet, and the log can only be written back to it ({e})"
-                        );
+                        let why =
+                            format!("the {noun} is not there yet, and the log can only be written back to it ({e})");
                         status.stop_refused(&why);
                         status.set_state(State::WaitingForNas, None);
                         host.refused(Reason::Detach, &why);
                         shutdown::clear(Reason::Detach);
                     }
                     Some(_) => {
-                        info!("stopped while waiting for the NAS volume");
+                        info!("stopped while waiting for the {noun}");
                         return Ok(None);
                     }
                     None => {}
@@ -275,7 +274,7 @@ fn attach_and_serve(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) 
             None
         }
     };
-    let _locks = (lock::lock_nas(cfg)?, lock::lock_cache(cfg)?);
+    let _locks = (lock::lock_volume(cfg)?, lock::lock_cache(cfg)?);
     let result = attach_locked(cfg, chap, host, status);
     // While the locks are held: a stop or detach command that finds the
     // cache free reads how this serve ended.
@@ -295,19 +294,13 @@ fn attach_locked(
     let Some((nas, desc)) = open_nas_volume(cfg, cache_id.as_ref().map(|c| &c[..]), host, status)? else {
         return Ok(());
     };
-    info!("NAS volume: {}", desc);
-    match nas.connection() {
-        Some(c) => info!("NAS login: {c}"),
-        None if matches!(cfg.nas, NasSource::Serial(_)) => warn!(
-            "cannot find the NAS disk's iSCSI session: a NAS restart that the initiator rides out will not be \
-             noticed"
-        ),
-        None => {}
-    }
+    info!("{}: {}", noun_line(cfg), desc);
+    cfg.backend.note_connection(nas.connection());
     info!("cache: {} ({})", cfg.cache_path.display(), fmt_size(ssd.size()));
     #[cfg(windows)]
     info!("I/O to the NAS disk and the cache file: {}", cfg.io);
-    let opts = Options {
+    let defaults = cfg.backend.defaults();
+    let mut opts = Options {
         fetch_unit: cfg.fetch_unit,
         warm_start: cfg.warm_start,
         cache_writes: cfg.cache_writes,
@@ -315,6 +308,9 @@ fn attach_locked(
         nas_fail_fast: Duration::from_secs(cfg.nas_fail_fast),
         ..Options::default()
     };
+    if let Some(n) = defaults.writeback_parallel {
+        opts.writeback_parallel = n;
+    }
     let (engine, report) = Engine::open_device(nas, ssd, opts).map_err(|e| format!("cannot attach the volume: {e}"))?;
     let engine = Arc::new(engine);
     let img = engine.image();
@@ -417,7 +413,8 @@ impl Served {
                 tc.prefs.max_connections = cfg.iscsi_connections;
                 tc.direct_reads = cfg.direct_reads;
                 tc.direct_max = cfg.direct_reads_max;
-                let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
+                let granule = cfg.backend.defaults().trim_granule;
+                let target = Target::new(tc, Arc::new(EngineDevice(engine.clone(), granule)));
                 let listener = bind(cfg.listen)?;
                 info!(
                     "serving {} (serial {}) on {}{}{}{}",
