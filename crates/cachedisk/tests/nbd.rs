@@ -408,6 +408,9 @@ fn drive_rides_out_a_server_restart(kind: Kind, program: &str) {
     serve.wait_written_back();
     let log = serve.stop();
     assert!(log.contains("connected to the NBD server again"), "{log}");
+    // The drive's messages name the NBD server, not a NAS.
+    assert!(log.contains(" NBD server link down: ") && log.contains(" NBD server link up again after "), "{log}");
+    assert!(!log.contains("NAS link down") && !log.contains("the NAS did not answer"), "{log}");
     // Write-back failed while the server was gone, and nothing else did.
     let totals = log.lines().find(|l| l.contains("totals: ")).expect("no totals line");
     assert!(totals.contains("1 outage(s) in all"), "{totals}");

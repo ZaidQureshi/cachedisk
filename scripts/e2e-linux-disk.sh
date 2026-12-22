@@ -420,6 +420,15 @@ pull() {
   else
     result FAIL "pull" "down: ${down:-never seen}; up again: ${up:-no}; now: $(status_of nas)"
   fi
+  # What the drive said meanwhile names the disk, not a NAS.
+  case "${down:-}" in
+    *NAS*) result FAIL "pull wording" "the status said \"$down\"" ;;
+    *) if grep -q ' disk link down: ' "/etc/cachedisk/$NAME.log"; then
+         result PASS "pull wording" "the status and the drive's log name the disk"
+       else
+         result FAIL "pull wording" "no \"disk link down\" in /etc/cachedisk/$NAME.log"
+       fi ;;
+  esac
 }
 if [ -n "$SDEBUG" ]; then
   if copy_during p pull; then result PASS "pull copy" "the copy finished"; else

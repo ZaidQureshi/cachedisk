@@ -112,6 +112,19 @@
   against 39,062; 1 MiB at QD8 6,355 MiB/s against 4,660), at a higher
   CPU cost for deep queues. It is a Windows-wide setting for IPv4
   loopback; the guide shows how to switch and how to go back.
+- Setup and resize refuse a write log that leaves the cache less room for
+  cached data than the log holds, before they change anything, and say
+  the biggest log that fits: a little under half of the cache, since the
+  cache also holds its map (1022 MiB for a 2 GiB cache). Before, setup
+  took a log of exactly half the cache, which `cache-create` then
+  refused, after setup had made the drive's partition (it removed it
+  again). The app's write log slider stops there too: 3 GiB for an 8 GiB
+  cache, not 4.
+- The messages of a drive on a disk or an NBD server name it: "disk link
+  down: cannot open the disk partition again: ...", "the NBD server did
+  not answer within 15.0 s", where they said NAS. A drive on a NAS volume
+  says what it said before, except "the NAS volume" where it said "the
+  NAS disk". The statistics lines keep their counters' names.
 
 ## 0.4.0
 

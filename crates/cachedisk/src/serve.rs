@@ -9,7 +9,7 @@ use crate::device::EngineDevice;
 use crate::lock;
 use crate::shutdown::{self, Reason};
 use crate::status::{self, State, StatusFile};
-use cachedisk_engine::{Engine, LinkState, LinkStatus, NasDevice, Options, Stats};
+use cachedisk_engine::{Engine, LinkState, LinkStatus, Names, NasDevice, Options, Stats};
 use iscsi_target::chap::ChapCredentials;
 use iscsi_target::{error, info, logging, warn, Target, TargetConfig, TargetStats};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -308,6 +308,9 @@ fn attach_locked(
         cache_writes: cfg.cache_writes,
         nas_wait: Duration::from_secs(cfg.nas_wait),
         nas_fail_fast: Duration::from_secs(cfg.nas_fail_fast),
+        // The engine's messages name the backend's volume and place: "the
+        // disk did not answer", not "the NAS did not answer".
+        names: Names { place: cfg.backend.place(), noun: cfg.backend.noun() },
         ..Options::default()
     };
     if let Some(n) = defaults.writeback_parallel {

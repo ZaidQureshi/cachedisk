@@ -126,6 +126,24 @@ pub struct Options {
     /// How often the background thread reads the volume header back to
     /// check that the volume is still the one attached (zero: never).
     pub nas_check_interval: Duration,
+    /// What the engine's messages call the volume and the place it is on.
+    pub names: Names,
+}
+
+/// What messages call the volume and the place it is on, as its backend
+/// names them: "the NAS did not answer", "the disk partition is blank".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Names {
+    /// The place: "NAS", "disk", "NBD server".
+    pub place: &'static str,
+    /// The volume: "NAS volume", "disk partition", "NBD export".
+    pub noun: &'static str,
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        Names { place: "NAS", noun: "NAS volume" }
+    }
 }
 
 impl Default for Options {
@@ -148,6 +166,7 @@ impl Default for Options {
             nas_fail_fast: Duration::from_secs(120),
             nas_probe_interval: Duration::from_secs(1),
             nas_check_interval: Duration::from_secs(10),
+            names: Names::default(),
         }
     }
 }
@@ -777,7 +796,7 @@ impl Engine {
         let nas = device.open()?;
         let nas_sector = nas.sector_size() as u64;
         if !nas_sector.is_power_of_two() || !(512..=4096).contains(&nas_sector) {
-            return Err(invalid(format!("NAS sector size {nas_sector} is not supported")));
+            return Err(invalid(format!("the {}'s sector size {nas_sector} is not supported", opts.names.noun)));
         }
         let unit = opts.fetch_unit as u64;
         if unit % 4096 != 0 || unit == 0 || LINE % unit != 0 {
@@ -791,10 +810,14 @@ impl Engine {
         }
 
         let probe = nas.clone();
-        let read = crate::link::with_deadline(opts.nas_wait, move || format::read_image(&*probe))
-            .ok_or_else(|| fault_error(Fault::NasWaiting, "the NAS did not answer when its volume header was read"))?;
+        let read = crate::link::with_deadline(opts.nas_wait, move || format::read_image(&*probe)).ok_or_else(|| {
+            fault_error(
+                Fault::NasWaiting,
+                format!("the {} did not answer when its volume header was read", opts.names.place),
+            )
+        })?;
         let (image, image_copy) = match read? {
-            ImageState::Blank => return Err(invalid("the NAS volume is blank; format it first")),
+            ImageState::Blank => return Err(invalid(format!("the {} is blank; format it first", opts.names.noun))),
             ImageState::Formatted { header, copy } => (header, copy),
         };
         let fits = image.data_offset.checked_add(image.virtual_size).is_some_and(|e| e <= nas.size());
@@ -945,6 +968,7 @@ impl Engine {
             probe_interval: opts.nas_probe_interval,
             check_interval: opts.nas_check_interval,
             write_back,
+            names: opts.names,
         };
         let link = NasLink::new(device, nas, image, image_copy, link_opts);
         let (cache_uuid, log_tail) = (sb.cache_uuid, sb.log_tail);
@@ -1283,8 +1307,8 @@ impl Engine {
                 self.st.ssd_read_errors.fetch_add(1, Relaxed);
                 self.warn(|| {
                     format!(
-                        "cache read of {} bytes at {} of the disk failed, reading the NAS instead: {e}",
-                        plan.bytes, plan.off
+                        "cache read of {} bytes at {} of the disk failed, reading the {} instead: {e}",
+                        plan.bytes, plan.off, self.opts.names.place
                     )
                 });
             }
@@ -1487,7 +1511,11 @@ impl Engine {
                     Err(e) => {
                         self.st.ssd_read_errors.fetch_add(1, Relaxed);
                         self.warn(|| {
-                            format!("cache read of {} bytes at {at} failed, reading the NAS instead: {e}", ve - vs)
+                            format!(
+                                "cache read of {} bytes at {at} failed, reading the {} instead: {e}",
+                                ve - vs,
+                                self.opts.names.place
+                            )
                         });
                         moved.failed[i] |= bits(b0, b1);
                         self.nas_read(cs, dst, due)?;
@@ -1748,7 +1776,7 @@ impl Engine {
                 if gone || now >= deadline {
                     let why = match link.state {
                         LinkState::Up => "writeback has not freed space in time".to_string(),
-                        _ => format!("the NAS is not reachable ({})", link.reason),
+                        _ => format!("the {} is not reachable ({})", self.opts.names.place, link.reason),
                     };
                     let fault = if gone { Fault::NasDown } else { Fault::NasWaiting };
                     return Err(fault_error(fault, format!("the write log is full: {why}")));
@@ -1939,7 +1967,7 @@ impl Engine {
         if let Err(e) = r {
             self.st.trim_errors.fetch_add(1, Relaxed);
             if self.link.state() == LinkState::Up {
-                self.warn(|| format!("NAS trim of {} bytes at {} failed: {e}", a1 - a0, a0));
+                self.warn(|| format!("{} trim of {} bytes at {} failed: {e}", self.opts.names.place, a1 - a0, a0));
             }
         }
         Ok(())
@@ -1990,7 +2018,12 @@ impl Engine {
                 log_failed = Some(e);
             }
             if let Err(e) = self.final_verify() {
-                self.warn(|| format!("could not flush the NAS at close (writeback continues at the next start): {e}"));
+                self.warn(|| {
+                    format!(
+                        "could not flush the {} at close (writeback continues at the next start): {e}",
+                        self.opts.names.place
+                    )
+                });
             }
             let (verified, head) = {
                 let st = self.lock();
@@ -2149,7 +2182,7 @@ pub fn format_image(nas: &dyn Storage, p: &ImageParams) -> io::Result<ImageHeade
         )));
     }
     if nas.sector_size() as u64 > 4096 {
-        return Err(invalid("the NAS volume's sectors are larger than 4 KiB"));
+        return Err(invalid("the volume's sectors are larger than 4 KiB"));
     }
     if p.discard {
         nas.trim(IMAGE_DATA_OFFSET, size)?;

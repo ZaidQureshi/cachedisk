@@ -13,6 +13,46 @@ use cachedisk_engine::{
 use std::path::Path;
 use std::sync::Arc;
 
+/// Whether a write log of `log_size` bytes leaves enough of a cache of
+/// `size` bytes for cached data: at least as much as the log holds, which
+/// cache-create needs. Setup checks this before it changes anything. The
+/// error names the biggest log that fits.
+pub(crate) fn check_log_room(size: u64, log_size: u64) -> Result<(), String> {
+    let size = size / (1 << 20) * (1 << 20);
+    if log_size == 0 || log_leaves_room(size, log_size) {
+        return Ok(());
+    }
+    Err(match largest_log(size) {
+        Some(most) => format!(
+            "a {} cache takes a write log of at most {} MiB; one of {} leaves too little room for cached data",
+            fmt_size(size),
+            most >> 20,
+            fmt_size(log_size)
+        ),
+        None => format!("a {} cache is too small for a write log", fmt_size(size)),
+    })
+}
+
+/// A cache of `size` bytes (whole MiB) with a write log of `log_size` holds
+/// at least as much cached data as the log.
+fn log_leaves_room(size: u64, log_size: u64) -> bool {
+    format::Layout::compute_with_log(size, log_size).is_some_and(|l| l.slots * format::LINE_SIZE >= log_size)
+}
+
+/// The biggest write log, in whole MiB and at least 64 MiB, that leaves
+/// enough of a cache of `size` bytes (whole MiB) for cached data. Just
+/// under half of it: the cache also holds its map.
+fn largest_log(size: u64) -> Option<u64> {
+    let mut log = size / 2 / (1 << 20) * (1 << 20);
+    while log >= format::SUGGESTED_MIN_LOG_SIZE {
+        if log_leaves_room(size, log) {
+            return Some(log);
+        }
+        log -= 1 << 20;
+    }
+    None
+}
+
 pub(crate) fn fmt_size(b: u64) -> String {
     const UNITS: [&str; 5] = ["bytes", "KiB", "MiB", "GiB", "TiB"];
     let mut v = b as f64;
@@ -254,13 +294,7 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
         if log_size % (1 << 20) != 0 || log_size < format::SUGGESTED_MIN_LOG_SIZE {
             return Err("the write log must be a whole number of MiB, at least 64M (or 0: write-through)".into());
         }
-        if format::Layout::compute_with_log(size, log_size).map_or(true, |l| l.slots * format::LINE_SIZE < log_size) {
-            return Err(format!(
-                "a {} write log leaves too little of a {} cache for cached data",
-                fmt_size(log_size),
-                fmt_size(size)
-            ));
-        }
+        check_log_room(size, log_size)?;
     }
     if path.exists() {
         if !replace && device_size.is_some() {
@@ -570,5 +604,40 @@ mod tests {
         assert_eq!(fmt_time(951_782_400 + 3_661), "2000-02-29 01:01:01 UTC");
         assert_eq!(fmt_size(512), "512 bytes");
         assert_eq!(fmt_size(48 << 30), "48.0 GiB");
+    }
+
+    #[test]
+    fn a_write_log_leaves_room_for_cached_data() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // Half of the cache is too much: the cache also holds its map. A
+        // 2 GiB cache with a 1 GiB log was refused only once setup had made
+        // the drive's partition (the trial on a PC in use, 2026-12-22).
+        assert_eq!(
+            check_log_room(2 * GIB, GIB).unwrap_err(),
+            "a 2.0 GiB cache takes a write log of at most 1022 MiB; one of 1.0 GiB leaves too little room for cached data"
+        );
+        assert!(check_log_room(2 * GIB, 1022 * MIB).is_ok());
+        assert!(check_log_room(2 * GIB, 1023 * MIB).is_err());
+        assert!(check_log_room(3 * GIB, GIB).is_ok());
+        assert!(check_log_room(2 * GIB, 0).is_ok(), "write-through");
+        // The app's write log slider stays at or under these (its tests).
+        assert_eq!(largest_log(GIB), Some(510 * MIB));
+        assert_eq!(largest_log(2 * GIB), Some(1022 * MIB));
+        assert_eq!(largest_log(8 * GIB), Some(4094 * MIB));
+        // The biggest log fits, and 1 MiB more does not, at every size.
+        for size in [64 * MIB, GIB, 8 * GIB, 17 * GIB, 100 * GIB + 7 * MIB, 3 << 40, 40 << 40] {
+            match largest_log(size) {
+                Some(most) => {
+                    assert!(log_leaves_room(size, most), "{size}: {most}");
+                    assert!(check_log_room(size, most).is_ok());
+                    assert!(check_log_room(size, most + MIB).is_err(), "{size}: {most}");
+                    assert!(most < size / 2 && most > size / 2 - size / 2048 - 8 * MIB, "{size}: {most}");
+                }
+                None => assert!(check_log_room(size, 64 * MIB).unwrap_err().contains("too small"), "{size}"),
+            }
+        }
+        // cache-create rounds the size down to whole MiB first.
+        assert!(check_log_room(2 * GIB + 1000, 1022 * MIB).is_ok());
     }
 }
