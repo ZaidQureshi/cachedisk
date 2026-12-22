@@ -39,8 +39,11 @@ DOCS = [
         ("install", "docs/install.md", None, "Install on Windows"),
         ("linux", "docs/linux.md", None, "Install on Linux"),
         ("macos", "docs/macos.md", None, "Install on macOS"),
+        ("disk", "docs/disk.md", None, "A drive on a local disk"),
+        ("nbd", "docs/nbd.md", None, "A drive on an NBD export"),
     ]),
     ("How it works", [
+        ("backends", "docs/backends.md", None, "Backends"),
         ("write-back", "docs/write-back.md", None, "Write-back"),
         ("hardening", "docs/hardening.md", None, "Outages, restarts and shutdowns"),
         ("performance", "docs/performance.md", None, "Performance"),

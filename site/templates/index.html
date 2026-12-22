@@ -153,6 +153,7 @@
 </table>
 </div>
 <p class="body2">Only TrueNAS has been tested as the NAS. Any iSCSI target that serves a thin, TRIM-capable disk should work.</p>
+<p class="body2">No NAS? A drive can also keep its data on a partition of a big, slow disk in the same computer, such as a hard disk or a USB disk (<a class="underlined" href="{{root}}docs/disk/">A drive on a local disk</a>), or on an export of any NBD server, such as nbdkit or qemu-nbd (<a class="underlined" href="{{root}}docs/nbd/">A drive on an NBD export</a>). <a class="underlined" href="{{root}}docs/backends/">Backends</a> lists them all and shows how to write another.</p>
 </section>
 
 <section id="install" class="wrap section">
@@ -227,7 +228,7 @@ log_size = 8G  <span class="c"># 0 for a write-through cache</span></pre>
 <div class="limits">
 <div><h3>It is early software</h3><p class="body2">Version {{version}}, in daily use by its author on Windows. Keep a backup of anything on the drive that you cannot download again.</p></div>
 <div><h3>One computer per volume</h3><p class="body2">Share each NAS volume with one computer only. Two computers using the same volume destroy its contents.</p></div>
-<div><h3>TrueNAS only, so far</h3><p class="body2">No other NAS has been tested yet.</p></div>
+<div><h3>TrueNAS only, so far</h3><p class="body2">No other NAS has been tested yet. Drives on a local disk or an NBD server are new: tested in CI on virtual disks and real NBD servers, not yet in daily use.</p></div>
 <div><h3>Linux and macOS are experimental</h3><p class="body2">Both pass their tests, and neither has the daily use that Windows has.</p></div>
 </div>
 </section>
