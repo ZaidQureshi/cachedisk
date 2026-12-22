@@ -178,7 +178,10 @@ disk_partition = <that GUID>
   disk.
 - GPT partition tables only. A disk with an MBR partition table can be used
   whole, which erases it.
-- macOS: the partition is made by hand.
+- macOS: the partition is made by hand. A disk pulled out while the drive
+  runs is tested on Windows and Linux only: macOS ejects no disk while a
+  partition of it is open, so its test takes the disk away while the drive
+  is stopped.
 - A disk that loses power for a moment without the system noticing that
   it was gone may lose writes it took after \$disk's last flush, and \$disk
   cannot tell. A disk the system saw go away and come back is opened again,

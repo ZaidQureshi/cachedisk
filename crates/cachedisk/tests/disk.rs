@@ -3,10 +3,12 @@
 //! serve` runs as a child process and a minimal iSCSI initiator writes,
 //! reads back and checks everything against a model of the disk, across a
 //! kill; while serve runs, no other program can open the partition; on
-//! macOS the disk image is detached while writes go on and attached again,
-//! as a disk that is pulled out and plugged in again; detach writes
-//! everything back, and the partition itself then holds what the model
-//! says. Needs root (and losetup, sfdisk and partx on Linux): skipped
+//! macOS the disk image is detached while serve is down and attached again,
+//! maybe as another disk (macOS ejects no disk while a partition of it is
+//! open: a disk pulled out while serve runs takes real hardware, and the
+//! Linux and Windows tests pull theirs); detach writes everything back,
+//! and the partition itself then holds what the model says. Needs root
+//! (and losetup, sfdisk and partx on Linux): skipped
 //! without them, unless CACHEDISK_TEST_AS_ROOT is set (as in CI, which runs
 //! this test as root).
 
@@ -256,6 +258,25 @@ fn attach(image: &Path) -> String {
     out.lines().next().and_then(|l| l.split_whitespace().next()).expect("hdiutil names no disk").to_string()
 }
 
+/// Detaches a disk image whose partition a process that just ended had
+/// open: tried for a while, as the system lets go of it.
+#[cfg(target_os = "macos")]
+fn detach_image(dev: &str) {
+    let t = Instant::now();
+    loop {
+        let out = Command::new("hdiutil").args(["detach", dev]).output().expect("cannot run hdiutil");
+        if out.status.success() {
+            return;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "hdiutil detach {dev}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// The value of `key` in a plist that diskutil wrote (a string or a
 /// number).
 #[cfg(target_os = "macos")]
@@ -392,27 +413,6 @@ fn random_io(ini: &mut Initiator, model: &mut Model, rng: &mut Rng, ops: usize) 
     }
 }
 
-/// Random writes and flushes only: while the disk is away, a read of what
-/// the cache lacks would wait for it.
-#[cfg(target_os = "macos")]
-fn write_only(ini: &mut Initiator, model: &mut Model, rng: &mut Rng, ops: usize) {
-    let blocks = (DISK / BLOCK) as u64;
-    for op in 0..ops {
-        if rng.below(10) == 0 {
-            ini.sync_cache().unwrap_or_else(|e| panic!("op {op}: flush: {e}"));
-            continue;
-        }
-        let len = 1 + rng.below(64);
-        let start = rng.below(blocks - len);
-        let (s, n) = (start as usize, len as usize);
-        let mut buf = vec![0u8; n * BLOCK];
-        rng.fill(&mut buf);
-        ini.write(start, &buf).unwrap_or_else(|e| panic!("op {op}: write at {start}: {e}"));
-        model.data[s * BLOCK..(s + n) * BLOCK].copy_from_slice(&buf);
-        model.known[s..s + n].fill(true);
-    }
-}
-
 #[test]
 fn a_drive_on_a_partition_keeps_its_data_through_a_kill_and_a_detach() {
     let must = std::env::var_os("CACHEDISK_TEST_AS_ROOT").is_some();
@@ -477,22 +477,28 @@ fn a_drive_on_a_partition_keeps_its_data_through_a_kill_and_a_detach() {
     random_io(&mut ini, &mut model, &mut rng, 200);
     model.verify_all(&mut ini, "after more I/O");
 
-    // 3. macOS: the disk image is detached while writes go on, as a disk
-    // that is pulled out, and attached again (maybe as another disk): the
-    // partition is found again, and the writes reach it.
+    // 3. macOS: serve is killed with writes in its cache, and the disk
+    // image is detached and attached again, maybe as another disk: serve
+    // finds the partition by its GUID wherever it is now, and every write
+    // is there. (macOS refuses to eject a disk while a partition of it is
+    // open, even with -force.)
     #[cfg(target_os = "macos")]
-    {
-        run("hdiutil", &["detach", "-force", &lab.dev], "");
-        write_only(&mut ini, &mut model, &mut rng, 100);
-        lab.wait_status("nas = down", 30);
+    let (server, ini) = {
+        random_io(&mut ini, &mut model, &mut rng, 100);
+        drop(ini);
+        server.kill();
+        detach_image(&lab.dev);
         attach(&lab.dir.join("disk.dmg"));
         lab.find_again();
-        lab.wait_status("nas = up", 60);
+        let server = lab.start(2);
         let log = server.log();
-        assert!(log.contains("opened the disk partition again"), "{log}");
-        random_io(&mut ini, &mut model, &mut rng, 200);
+        assert!(log.contains(&lab.part), "the log names the partition where it is now:\n{log}");
+        let mut ini = lab.login();
         model.verify_all(&mut ini, "after the disk came back");
-    }
+        random_io(&mut ini, &mut model, &mut rng, 200);
+        model.verify_all(&mut ini, "after more I/O on the disk that came back");
+        (server, ini)
+    };
     ini.logout().unwrap();
 
     // 4. Detach: everything is written back, the image is released, and

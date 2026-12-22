@@ -3,7 +3,8 @@
 # NAS (scripts/e2e-macos-nfs.sh), and the LaunchDaemon that runs serve
 # (scripts/e2e-macos-service.sh), on GitHub's macOS 15, 26 and 27 machines.
 # Also a drive on a partition of a disk image, as root (crates/cachedisk/
-# tests/disk.rs): data through a kill, the disk pulled and returned, detach.
+# tests/disk.rs): data through a kill, the disk image detached and attached
+# again while serve is down, detach.
 name: macOS end to end (NFS)
 
 on:
