@@ -280,10 +280,11 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
         if let Some((sb, pending)) = open_cache(&cfg).ok().and_then(|ssd| pending_log(&*ssd).ok()) {
             if pending.records > 0 && !discard_unwritten {
                 return Err(format!(
-                    "the write log of {} holds writes that have not reached the NAS yet ({}); run serve until \
+                    "the write log of {} holds writes that have not reached the {} yet ({}); run serve until \
                      they are written back (cache-info shows how far it got), or add --discard-unwritten to drop \
                      them",
                     path.display(),
+                    cfg.backend.place(),
                     fmt_pending(&pending)
                 ));
             }
@@ -297,16 +298,17 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
                 };
                 let released = release();
                 match released {
-                    Ok(Some(_)) => println!("Released the NAS volume from the old cache."),
+                    Ok(Some(_)) => println!("Released the {} from the old cache.", cfg.backend.noun()),
                     Ok(None) => {}
                     Err(e) => println!(
-                        "Could not check whether the NAS volume is tied to the old cache ({e}). If serve refuses \
-                         the volume later, run image-release --force."
+                        "Could not check whether the {} is tied to the old cache ({e}). If serve refuses the \
+                         volume later, run image-release --force.",
+                        cfg.backend.noun()
                     ),
                 }
             }
             if pending.records > 0 {
-                println!("Dropped writes that had not reached the NAS: {}.", fmt_pending(&pending));
+                println!("Dropped writes that had not reached the {}: {}.", cfg.backend.place(), fmt_pending(&pending));
             }
         }
         drop(lock);
@@ -382,9 +384,13 @@ pub fn cache_discard(args: &[String]) -> Result<(), String> {
     let ssd = open_cache(&cfg)?;
     let (_, pending) = pending_log(&*ssd).map_err(|e| format!("no valid cache: {e}"))?;
     if pending.records > 0 {
-        println!("The cache's write log holds writes that have not reached the NAS: {}.", fmt_pending(&pending));
+        println!(
+            "The cache's write log holds writes that have not reached the {}: {}.",
+            cfg.backend.place(),
+            fmt_pending(&pending)
+        );
     } else {
-        println!("The cache's write log holds nothing the NAS lacks.");
+        println!("The cache's write log holds nothing the {} lacks.", cfg.backend.place());
     }
     if !yes {
         return Err("nothing was changed; add --yes to drop the cache's contents (and the data above)".into());
@@ -418,10 +424,11 @@ pub fn image_grow(args: &[String]) -> Result<(), String> {
     let room = nas.size().saturating_sub(header.data_offset) / line * line;
     if room <= header.virtual_size {
         return Err(format!(
-            "the NAS volume ({}) has no room for a bigger drive than the {} it is: make the volume bigger on the \
-             NAS first",
+            "the {} ({}) has no room for a bigger drive than the {} it is: make the volume bigger on the {} first",
+            cfg.backend.noun(),
             fmt_size(nas.size()),
-            fmt_size(header.virtual_size)
+            fmt_size(header.virtual_size),
+            cfg.backend.place()
         ));
     }
     let (grown, _) = format::write_next_image(&*nas, &header, copy, |h| h.virtual_size = room)

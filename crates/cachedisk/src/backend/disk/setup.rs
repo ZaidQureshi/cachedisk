@@ -782,19 +782,56 @@ mod tests {
         assert_eq!(fingerprint(&e), fp, "what can be read with or without rights is left out");
     }
 
-    /// With root's rights, makes each kind of partition on the spare disk
-    /// that CACHEDISK_TEST_DISK names (a loop device of 4 GiB or more,
-    /// whose contents may go), and undoes it:
-    /// `CACHEDISK_TEST_DISK=loop1 cargo test -- --ignored spare_disk`.
+    /// A loop device on a sparse file of its own, let go at the end.
+    #[cfg(target_os = "linux")]
+    struct Spare {
+        dev: String,
+        image: std::path::PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Spare {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("losetup").args(["-d", &self.dev]).status();
+            let _ = std::fs::remove_file(&self.image);
+        }
+    }
+
+    /// With root's rights, makes each kind of partition on a loop device of
+    /// 4 GiB of its own, and undoes it. Needs root, losetup, sfdisk and
+    /// partx: skipped without them, unless CACHEDISK_TEST_AS_ROOT is set
+    /// (as in CI, which runs this test as root).
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore]
     fn makes_and_undoes_partitions_on_a_spare_disk() {
         use super::super::sys;
         use crate::backend::{BackendSetup, Reach, UndoStep};
         use cachedisk_engine::IoMode;
         use std::collections::BTreeMap;
-        let key = std::env::var("CACHEDISK_TEST_DISK").expect("CACHEDISK_TEST_DISK names the spare disk");
+        let must = std::env::var_os("CACHEDISK_TEST_AS_ROOT").is_some();
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: no arguments.
+        let root = unsafe { geteuid() } == 0;
+        let missing: Vec<&str> = ["losetup", "sfdisk", "partx"]
+            .into_iter()
+            .filter(|t| std::process::Command::new(t).arg("--version").output().is_err())
+            .collect();
+        if !root || !missing.is_empty() {
+            assert!(!must, "cannot run: root {root}, missing {missing:?}");
+            eprintln!("skipped: needs root (root: {root}) and {missing:?}");
+            return;
+        }
+        let image = std::env::temp_dir().join(format!("cachedisk-spare-{}.img", std::process::id()));
+        std::fs::File::create(&image).unwrap().set_len(4 << 30).unwrap();
+        let out = std::process::Command::new("losetup")
+            .args(["-f", "--show", "-P", image.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "losetup: {}", String::from_utf8_lossy(&out.stderr));
+        let spare = Spare { dev: String::from_utf8_lossy(&out.stdout).trim().to_string(), image };
+        let key = spare.dev.trim_start_matches("/dev/").to_string();
         let view = || sys::disks().unwrap().into_iter().find(|d| d.key == key).expect("the spare disk is listed");
         let pick = |prefix: &str| {
             let d = view();
@@ -825,20 +862,9 @@ mod tests {
             assert!(sys::open(id, IoMode::Handles(1)).is_err(), "the partition is gone again");
         };
 
-        // A blank disk to start with: no partition table.
-        let dev = format!("/dev/{key}");
-        {
-            use std::os::unix::fs::FileExt;
-            let f = std::fs::OpenOptions::new().write(true).open(&dev).unwrap();
-            let size = view().size;
-            let zeros = vec![0u8; 2 * MIB as usize];
-            f.write_all_at(&zeros, 0).unwrap();
-            f.write_all_at(&zeros, size - 2 * MIB).unwrap();
-            f.sync_all().unwrap();
-            let _ = std::process::Command::new("partx").args(["--delete", &dev]).status();
-        }
-
-        // The whole disk: a new GPT with one partition.
+        // The whole disk (blank: a new sparse file): a new GPT with one
+        // partition.
+        let dev = spare.dev.clone();
         let (id, undo) = reach(&pick("whole:"));
         println!("whole: {}", blank_ends(id));
         assert!(picks(&view())[0].starts_with("keep:"), "it is listed as cachedisk's");

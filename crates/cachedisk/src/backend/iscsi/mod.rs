@@ -198,6 +198,10 @@ impl Backend for Iscsi {
         "NAS volume"
     }
 
+    fn place(&self) -> &'static str {
+        "NAS"
+    }
+
     /// On Windows the disk is taken offline first if it is not already; on
     /// Linux and macOS cachedisk logs in to it, with an ISID of its own
     /// (not `serve`'s).

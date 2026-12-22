@@ -7,9 +7,13 @@
 # through pkexec and polkit: scripts/e2e-linux-setup.sh; a machine restart
 # with the drive in use, in a virtual machine: scripts/e2e-linux-reboot-vm.sh
 # runs scripts/e2e-linux-reboot.sh; prefetch's file mapping on ext4, XFS
-# and btrfs on partitions of a loop device (a test that needs root); and
+# and btrfs on partitions of a loop device (a test that needs root);
 # `cachedisk migrate` moving a drive that nasdisk 0.2.0, built from its tag,
-# set up: scripts/e2e-linux-migrate.sh.
+# set up: scripts/e2e-linux-migrate.sh; and drives on a partition of a disk
+# of this computer (the disk backend): partitions made and undone and the
+# data path on loop devices (tests that need root), then setup, a crash, a
+# disk pulled and returned, and remove on a scsi_debug disk:
+# scripts/e2e-linux-disk.sh.
 name: Linux end to end (NBD)
 
 on:
@@ -26,6 +30,7 @@ on:
       - 'scripts/e2e-linux-reboot.sh'
       - 'scripts/e2e-linux-reboot-vm.sh'
       - 'scripts/e2e-linux-migrate.sh'
+      - 'scripts/e2e-linux-disk.sh'
       - 'scripts/build-linux-docker.sh'
       - '.github/workflows/linux-e2e.yml'
   pull_request:
@@ -40,6 +45,7 @@ on:
       - 'scripts/e2e-linux-reboot.sh'
       - 'scripts/e2e-linux-reboot-vm.sh'
       - 'scripts/e2e-linux-migrate.sh'
+      - 'scripts/e2e-linux-disk.sh'
       - 'scripts/build-linux-docker.sh'
       - '.github/workflows/linux-e2e.yml'
   workflow_dispatch:
@@ -234,6 +240,56 @@ jobs:
           cat "$RUNNER_TEMP/setup-e2e/summary.md" || true
           for f in "$RUNNER_TEMP"/setup-e2e/*.txt; do echo "== $f"; sudo tail -n 60 "$f"; done || true
           sudo grep -vE 'INFO  last [0-9]+ s:' "$RUNNER_TEMP/setup-e2e/journal.txt" | tail -n 150 || true
+
+  disk:
+    name: Drives on a disk partition (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --release --locked -p cachedisk
+      - name: The kernel's NBD driver and scsi_debug
+        run: |
+          if ! sudo modprobe nbd || ! modinfo scsi_debug > /dev/null 2>&1; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+            sudo modprobe nbd
+          fi
+          modinfo scsi_debug | grep -E '^(filename|vermagic)'
+      - name: Partitions made and undone, and the data path, as root (loop devices)
+        run: |
+          unit=$(cargo test --release --locked -p cachedisk --bin cachedisk --no-run --message-format=json |
+            jq -r 'select(.profile.test == true and .target.name == "cachedisk") | .executable // empty' | tail -n 1)
+          e2e=$(cargo test --release --locked -p cachedisk --test disk --no-run --message-format=json |
+            jq -r 'select(.profile.test == true and .target.name == "disk") | .executable // empty' | tail -n 1)
+          echo "test programs: $unit $e2e"
+          sudo env CACHEDISK_TEST_AS_ROOT=1 "$unit" backend::disk:: --nocapture
+          sudo env CACHEDISK_TEST_AS_ROOT=1 "$e2e" --nocapture
+      - name: Set up, use, pull and remove a drive on a partition
+        run: sudo env PULL_TEST=yes scripts/e2e-linux-disk.sh target/release/cachedisk "$RUNNER_TEMP/disk-e2e"
+      - name: Summary and logs
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/disk-e2e/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+          cat "$RUNNER_TEMP/disk-e2e/summary.md" || true
+          for f in "$RUNNER_TEMP"/disk-e2e/*.txt; do echo "== $f"; sudo tail -n 40 "$f"; done || true
+          sudo grep -vE 'INFO  last [0-9]+ s:' "$RUNNER_TEMP/disk-e2e/journal.txt" | tail -n 150 || true
+          sudo dmesg | grep -iE 'nbd|ext4|scsi|sd[a-z]+|I/O error' | tail -n 60 || true
 
   migrate:
     name: Moving a drive nasdisk 0.2.0 set up (${{ matrix.os }})

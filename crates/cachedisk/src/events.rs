@@ -79,6 +79,9 @@ pub struct Alerts {
     active: [bool; 4],
     last: [Option<Instant>; 4],
     cache_errors: u64,
+    /// What the drive's backend calls its volume and the place it is on.
+    noun: &'static str,
+    place: &'static str,
 }
 
 impl Default for Alerts {
@@ -89,7 +92,13 @@ impl Default for Alerts {
 
 impl Alerts {
     pub fn new() -> Alerts {
-        Alerts { active: [false; 4], last: [None; 4], cache_errors: 0 }
+        Alerts::with_words("NAS volume", "NAS")
+    }
+
+    /// Alerts in the words of the drive's backend
+    /// ([`crate::backend::Backend::noun`] and `place`).
+    pub fn with_words(noun: &'static str, place: &'static str) -> Alerts {
+        Alerts { active: [false; 4], last: [None; 4], cache_errors: 0, noun, place }
     }
 
     /// The alerts to raise now, with their text, given the engine's state.
@@ -104,19 +113,21 @@ impl Alerts {
             let text = match kind {
                 Alert::NasDown if l.state == LinkState::Down && l.duration >= Duration::from_secs(30) && pct > 50.0 => {
                     Some(format!(
-                        "The NAS has not answered for {:.0} s ({}), and the write log is {pct:.0}% full. The drive \
-                         keeps working until the log is full; then writes wait for the NAS.",
+                        "The {place} has not answered for {:.0} s ({}), and the write log is {pct:.0}% full. The \
+                         drive keeps working until the log is full; then writes wait for the {place}.",
                         l.duration.as_secs_f64(),
-                        l.reason
+                        l.reason,
+                        place = self.place
                     ))
                 }
                 Alert::LogNearlyFull if pct > 90.0 => Some(format!(
-                    "The write log is {pct:.0}% full: writes are coming in faster than they reach the NAS, and \
-                     will soon wait for it."
+                    "The write log is {pct:.0}% full: writes are coming in faster than they reach the {}, and \
+                     will soon wait for it.",
+                    self.place
                 )),
                 Alert::Fenced if l.state == LinkState::Fenced => Some(format!(
-                    "cachedisk stopped writing to the NAS volume: {}. Cached data is still served; see the log.",
-                    l.reason
+                    "cachedisk stopped writing to the {}: {}. Cached data is still served; see the log.",
+                    self.noun, l.reason
                 )),
                 Alert::CacheErrors if new_errors > 0 => Some(format!(
                     "The cache device reported {new_errors} new I/O error(s) ({errors} in all). Check the SSD."

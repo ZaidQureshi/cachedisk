@@ -163,6 +163,10 @@ pub(crate) trait Backend: Send + Sync + fmt::Debug {
     /// volume").
     fn noun(&self) -> &'static str;
 
+    /// What messages call the place the volume is on: "NAS" ("everything
+    /// is on the NAS", "writes that have not reached the NAS").
+    fn place(&self) -> &'static str;
+
     /// Opens the volume for a command that uses it once (image-format,
     /// image-info, bench-nas), and describes it for the user.
     fn open(&self, how: OpenOptions) -> Result<(Arc<dyn Storage>, String), String>;
@@ -187,6 +191,14 @@ pub(crate) trait Backend: Send + Sync + fmt::Debug {
     /// Values that suit this volume.
     fn defaults(&self) -> Defaults {
         Defaults::default()
+    }
+
+    /// Whether the volume is reached over the network: then the drive's
+    /// service on Linux starts once the network is up (`network-online`),
+    /// without holding up the boot. Only systemd units ask this so far.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn needs_network(&self) -> bool {
+        true
     }
 
     /// Called about every second while a service waits for the volume,

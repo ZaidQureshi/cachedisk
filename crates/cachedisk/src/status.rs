@@ -129,6 +129,10 @@ pub struct StatusFile {
     backend: &'static str,
     volume: String,
     facts: Vec<(&'static str, String)>,
+    /// What the backend calls the volume and where it is, for the lines
+    /// written in words.
+    noun: &'static str,
+    place: &'static str,
     state: State,
     since: SystemTime,
     /// Written back bytes over time (for the rate over the last 10 s), and
@@ -155,6 +159,8 @@ impl StatusFile {
             backend: cfg.backend.kind().name(),
             volume: cfg.backend.id().value,
             facts: cfg.backend.facts(),
+            noun: cfg.backend.noun(),
+            place: cfg.backend.place(),
             state: State::Starting,
             since: SystemTime::now(),
             wb: VecDeque::new(),
@@ -251,7 +257,11 @@ impl StatusFile {
             s += "\n";
         };
         kv("name", &self.name);
-        kv("state", self.state.as_str());
+        let state = match self.state {
+            State::WaitingForNas => format!("waiting for the {}", self.noun),
+            s => s.as_str().to_string(),
+        };
+        kv("state", &state);
         kv("state_since", &fmt_time(self.since));
         kv("state_since_unix", &unix(self.since).to_string());
         kv("pid", &std::process::id().to_string());
@@ -341,7 +351,10 @@ impl StatusFile {
             kv("stop_refused_unix_ms", &unix_ms(*t).to_string());
         }
         if let Some(t) = self.detached {
-            kv("detached", &format!("{}: everything is on the NAS, and the volume is released", fmt_time(t)));
+            kv(
+                "detached",
+                &format!("{}: everything is on the {}, and the volume is released", fmt_time(t), self.place),
+            );
             kv("detached_unix_ms", &unix_ms(t).to_string());
         }
         if let Some(e) = &self.error {

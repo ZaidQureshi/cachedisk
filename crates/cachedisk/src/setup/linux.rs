@@ -254,7 +254,7 @@ fn really_blank(cfg: &Config) -> Result<bool, String> {
     let size = nas.size();
     let mut buf = vec![0u8; HEAD];
     for at in [0, size.saturating_sub(HEAD as u64)] {
-        nas.read_at(at, &mut buf).map_err(|e| format!("cannot read the NAS volume: {e}"))?;
+        nas.read_at(at, &mut buf).map_err(|e| format!("cannot read the {}: {e}", cfg.backend.noun()))?;
         if buf.iter().any(|&b| b != 0) {
             return Ok(false);
         }
@@ -772,7 +772,7 @@ pub(super) fn remove(r: &RemoveRequest) -> Result<String, String> {
         step("Starting the drive, to write everything back");
         systemd::start_units(&cfg, std::slice::from_ref(&i.service))?;
     }
-    step("Writing everything back to the NAS and releasing the volume");
+    step(&format!("Writing everything back to the {} and releasing the volume", cfg.backend.place()));
     crate::serve::detach(&with_conf(&conf, &[]))?;
     step("Removing the drive's service");
     systemd::command(&with_conf(&conf, &["uninstall"]))?;
@@ -803,7 +803,7 @@ pub(super) fn remove(r: &RemoveRequest) -> Result<String, String> {
     if let Some(d) = cfg.cache_path.parent().filter(|d| d.file_name().is_some_and(|n| n == "cachedisk")) {
         remove_empty_dir(d);
     }
-    Ok(format!("the drive {} is removed; its volume on the NAS keeps everything it holds", r.name))
+    Ok(format!("the drive {} is removed; its volume on the {} keeps everything it holds", r.name, cfg.backend.place()))
 }
 
 /// The local file system a path is on: the one whose root is the longest
@@ -887,7 +887,7 @@ pub(super) fn resize_cache(r: &ResizeRequest) -> Result<String, String> {
         step("Starting the drive, to write everything back");
         systemd::start_units(&cfg, std::slice::from_ref(&i.service))?;
     }
-    step("Writing everything back to the NAS and releasing the volume");
+    step(&format!("Writing everything back to the {} and releasing the volume", cfg.backend.place()));
     if let Err(e) = crate::serve::detach(&with_conf(&conf, &[])) {
         if running {
             let units: Vec<String> = std::iter::once(i.service.clone()).chain(mounted.iter().cloned()).collect();
@@ -966,7 +966,8 @@ pub(super) fn grow(r: &NameRequest) -> Result<String, String> {
         unmount_units(&i.service, &r.name)?;
         stop_drive(&cfg, &i.service)?;
     }
-    step("Growing the drive to fill its volume on the NAS");
+    let place = cfg.backend.place();
+    step(&format!("Growing the drive to fill its volume on the {place}"));
     if let Err(e) = crate::admin::image_grow(&c) {
         if running {
             if let Err(e) = start_drive(&cfg, &i.service) {
@@ -1003,9 +1004,9 @@ pub(super) fn grow(r: &NameRequest) -> Result<String, String> {
         stop_drive(&cfg, &i.service)?;
     }
     Ok(if grown {
-        format!("the drive {} and its file system now fill its volume on the NAS", r.name)
+        format!("the drive {} and its file system now fill its volume on the {place}", r.name)
     } else {
-        format!("the drive {} now fills its volume on the NAS", r.name)
+        format!("the drive {} now fills its volume on the {place}", r.name)
     })
 }
 

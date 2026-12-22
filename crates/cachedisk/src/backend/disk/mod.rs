@@ -156,6 +156,16 @@ impl Backend for Disk {
         "disk partition"
     }
 
+    fn place(&self) -> &'static str {
+        "disk"
+    }
+
+    /// A disk of this computer: its service starts without waiting for the
+    /// network.
+    fn needs_network(&self) -> bool {
+        false
+    }
+
     fn open(&self, _: OpenOptions) -> Result<(Arc<dyn Storage>, String), String> {
         let o = self.open_now()?;
         Ok((o.storage, o.desc))
