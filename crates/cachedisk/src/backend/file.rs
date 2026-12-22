@@ -91,6 +91,10 @@ impl Backend for File {
         "NAS volume"
     }
 
+    fn place(&self) -> &'static str {
+        "NAS"
+    }
+
     fn open(&self, _: OpenOptions) -> Result<(Arc<dyn Storage>, String), String> {
         let f = FileStorage::open(&self.path, self.sector)
             .map_err(|e| format!("cannot open {}: {e}", self.path.display()))?;

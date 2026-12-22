@@ -19,6 +19,49 @@
   and `volume` (its ID: the iSCSI volume's serial number, the file's
   path); the status file also gives `nas_portal` or `nas_path`. A setup
   request may say `backend = iscsi`.
+- New backend `disk`: a drive's data on a partition of another disk of
+  the same computer (an internal SSD or hard disk, a USB disk) in place
+  of a NAS volume, on Windows, Linux and macOS. The partition has
+  cachedisk's own GPT partition type (1CBECC3D-430E-450E-B7CC-65076847DD58)
+  and the name "cachedisk NAME", and the drive finds it by its unique
+  GUID (`disk_partition`), whichever port the disk is on. Windows writes
+  through the disk only inside the partition, which gets no drive letter
+  and no volume; Linux opens it exclusively (`O_EXCL`); macOS opens its
+  raw node with an exclusive lock and flushes the disk's own cache
+  (`DKIOCSYNCHRONIZE`). A disk that is pulled out and plugged in again,
+  or that fails requests for a while, is opened again, as a NAS that comes
+  back; until then, writes wait in the write log as they do for the NAS.
+- `cachedisk volumes disk` lists where a drive can go: free space on a
+  disk, a disk to be used whole, a partition to be replaced, and the
+  partitions of earlier drives, with what each would erase. It never
+  offers the disk the computer runs from, and refuses what is in use (a
+  mounted file system, swap, LVM, RAID or encryption). On Windows and
+  Linux, setup (`backend = disk` with the `disk_pick` that `volumes`
+  gave) makes the partition with the system's own tools and deletes it
+  again if setup fails; removing a drive leaves its partition and its
+  data, which a later setup can take back. On macOS, setup does not make
+  partitions yet: `diskutil addPartition` makes one of cachedisk's type.
+- New command `cachedisk backend-check -c CONFIG`: tests the volume a
+  drive's settings name, through its backend, against what cachedisk
+  needs of a volume: its sizes; that reads and writes land where they
+  should (the first and the last sector, 2 MiB in one request, single
+  sectors, buffers that are not aligned); 16 threads at once, with their
+  sectors side by side; flushes, flagged when they take no longer than a
+  write (as when they do not reach stable storage); opening it again; and
+  trims. With `--outage` it also asks you to cut the volume off and bring
+  it back, and checks that calls fail meanwhile and that it opens again
+  with what was flushed. It writes to the volume: it refuses one that
+  holds data unless given `--yes-destroy-data`, and writes zeros where it
+  wrote at the end. The iSCSI, disk and file backends pass it; whoever
+  writes another backend runs it until it passes.
+- Guides: [docs/backends.md](docs/backends.md) (the backends, their
+  settings, `backend-check`, and how to write a backend) and
+  [docs/disk.md](docs/disk.md) (a drive on a disk of the same computer).
+- Messages and the status file of a drive on a disk say "disk partition"
+  and "disk" where a NAS drive's say "NAS volume" and "NAS". On Linux,
+  the service of a drive on a disk does not wait for the network.
+- macOS: a cache on a raw device node (`/dev/rdiskN`) could not be
+  flushed (`ENOTTY`); it is now flushed with `DKIOCSYNCHRONIZE`.
 - Linux: direct reads of cache hits, as on Windows. A read whose data is
   all in the SSD cache is read from the cache file through an io_uring
   (Linux 5.11 or later) and answered by the connection's own completion

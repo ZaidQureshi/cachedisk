@@ -298,10 +298,12 @@ fn attach_locked(
     cfg.backend.note_connection(nas.connection());
     info!("cache: {} ({})", cfg.cache_path.display(), fmt_size(ssd.size()));
     #[cfg(windows)]
-    info!("I/O to the NAS disk and the cache file: {}", cfg.io);
+    info!("I/O to the {} and the cache file: {}", cfg.backend.noun(), cfg.io);
+    // Asked once the volume is open: what suits it can depend on what it
+    // is (a hard disk).
     let defaults = cfg.backend.defaults();
     let mut opts = Options {
-        fetch_unit: cfg.fetch_unit,
+        fetch_unit: cfg.fetch_unit.unwrap_or(defaults.fetch_unit),
         warm_start: cfg.warm_start,
         cache_writes: cfg.cache_writes,
         nas_wait: Duration::from_secs(cfg.nas_wait),
@@ -337,7 +339,7 @@ fn attach_locked(
             fmt_size(report.log_dirty_bytes)
         );
     } else {
-        info!("write-through: writes go straight to the NAS");
+        info!("write-through: writes go straight to the {}", cfg.backend.place());
     }
     engine.start().map_err(|e| format!("cannot start the background threads: {e}"))?;
 
@@ -363,12 +365,13 @@ fn attach_locked(
             info!("closed: the cache map was saved");
             if total.log.used > 0 {
                 info!(
-                    "{} of the write log is not yet on the NAS; writeback continues at the next start, and the \
+                    "{} of the write log is not yet on the {}; writeback continues at the next start, and the \
                      volume stays tied to this cache until then",
-                    fmt_size(total.log.used)
+                    fmt_size(total.log.used),
+                    cfg.backend.place()
                 );
             } else if detaching {
-                info!("detached: everything is on the NAS, and the volume is released");
+                info!("detached: everything is on the {}, and the volume is released", cfg.backend.place());
                 status.set_detached();
                 host.detached();
             }
@@ -1066,7 +1069,7 @@ pub fn detach(args: &[String]) -> Result<(), String> {
                                           first?); the rest is written back when it starts again"
                     .into()),
                 None => {
-                    println!("Detached: everything is on the NAS, and the volume is released.");
+                    println!("Detached: everything is on the {}, and the volume is released.", cfg.backend.place());
                     Ok(())
                 }
             };
@@ -1077,8 +1080,9 @@ pub fn detach(args: &[String]) -> Result<(), String> {
         let st = status::read_status(&cfg.status_path).unwrap_or_default();
         if st.get("state").map(String::as_str) == Some("detaching") && last_print.elapsed() >= Duration::from_secs(5) {
             println!(
-                "  {} left to write back; NAS {}",
+                "  {} left to write back; {} {}",
                 st.get("detach_left").map_or("?", |s| s),
+                cfg.backend.place(),
                 st.get("nas").map_or("?", |s| s)
             );
             last_print = Instant::now();

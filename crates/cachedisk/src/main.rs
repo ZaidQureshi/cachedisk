@@ -92,9 +92,9 @@ Commands:
                  volume or holds other data (only reads; needs no admin
                  rights)
   backends       List the backends, where a drive's data can live (iscsi:
-                 a NAS volume; file: a file, for tests), with their
-                 settings and what setup asks for each (needs no admin
-                 rights)
+                 a NAS volume; disk: a partition of a disk in this
+                 computer; file: a file, for tests), with their settings
+                 and what setup asks for each (needs no admin rights)
   volumes        List the volumes a backend could set a drive up on, with
                  what each holds: cachedisk volumes iscsi --nas-portal
                  ADDRESS is nas-find (only reads; needs no admin rights)
@@ -143,6 +143,10 @@ Commands:
                  written back (for a volume rolled back on the NAS)
   image-format   Format the NAS volume for cachedisk (DESTROYS ITS DATA)
   image-info     Show the NAS volume's header
+  backend-check  Test the volume, through its backend, against what
+                 cachedisk needs of one: its sizes, where reads and writes
+                 land, many threads at once, flushes, opening it again and
+                 trims (WRITES TO THE VOLUME, and leaves it blank)
   image-release  Untie the volume from a lost cache's write log
   image-grow     Make the drive as big as the NAS volume, once the volume
                  is bigger on the NAS (not while the drive is served; its
@@ -189,9 +193,10 @@ configuration file. Example:
 
 backend: where the drive's data lives, with that backend's own settings
 (cachedisk backends lists them): iscsi, a NAS volume found by nas_serial
-as above, or file, a file named by nas_path. Without it, nas_serial
-makes an iscsi drive and nas_path a file one; with it, a setting of
-another backend is an error.
+as above; disk, a partition of a disk in this computer named by
+disk_partition (its unique GUID); or file, a file named by nas_path.
+Without it, nas_serial makes an iscsi drive and nas_path a file one;
+with it, a setting of another backend is an error.
 
 names: the names the drive gives itself where other systems keep them,
 cachedisk (what setup writes) or nasdisk (the default, for drives set up
@@ -313,11 +318,12 @@ app-uninstall and migrate options:
   --pipe NAME           Read the request from, and write progress to, the
                         pipe the cachedisk app made (Windows)
   The request is key = value lines, up to a line \"end\". setup needs name,
-  nas_portal, nas_target and nas_serial (as nas-find shows them), cache_dir
-  (a file system local-disks lists), cache_size and mount_at (a drive
-  letter), and takes backend (iscsi, the only one setup makes drives on
-  for now), log_size (0), nas_chap_user with nas_chap_secret,
-  format (no; yes erases the volume and makes a new cachedisk volume),
+  cache_dir (a file system local-disks lists), cache_size, mount_at (a
+  drive letter) and the volume: backend (iscsi if not given, or disk) and
+  the keys cachedisk volumes BACKEND picks it by (iscsi: nas_portal,
+  nas_target and nas_serial, as nas-find shows them, and nas_chap_user
+  with nas_chap_secret; disk: disk_pick). It takes log_size (0), format
+  (no; yes erases the volume and makes a new cachedisk volume),
   erase_other_data (no; needed with format for a volume that holds other
   data), label (the name) and at_startup (yes). remove needs name and takes
   delete_cache (yes). resize-cache needs name and cache_size, and takes
@@ -351,8 +357,16 @@ image-format options:
   --label TEXT          A label stored in the header
   --no-discard          Do not trim the whole volume first
 
-image-format and image-info also take --any-bus, which allows a disk that
-is not an iSCSI disk.
+backend-check options:
+  --yes-destroy-data    Check a volume that holds data: the check writes
+                        over parts of it
+  --outage              Then ask you to cut the volume off and bring it
+                        back (pull the disk out, stop the NAS), and check
+                        that calls fail meanwhile and that it opens again
+                        with what was flushed before
+
+image-format, image-info and backend-check also take --any-bus, which
+allows a disk that is not an iSCSI disk.
 
 ram-target options (the connection uses serve's tcp_ defaults):
   --listen ADDR         Address to listen on (default 127.0.0.1:3260)
@@ -449,6 +463,7 @@ fn main() -> ExitCode {
         Some("nas-find") => backend::iscsi::nas_find(&args[1..]),
         Some("backends") => backend::backends(&args[1..]),
         Some("volumes") => backend::volumes(&args[1..]),
+        Some("backend-check") => backend::backend_check(&args[1..]),
         Some("setup") => setup::setup(&args[1..]),
         Some("setup-erase") => setup::setup_erase(&args[1..]),
         Some("remove") => setup::remove(&args[1..]),

@@ -4,6 +4,9 @@
 # it (checking what the app's icon by the clock shows), removes it, and sets
 # it up again on the same volume. scripts/e2e-windows-migrate.ps1 moves a
 # drive that nasdisk 0.2.0, built from its tag, set up to cachedisk.
+# scripts/e2e-windows-disk.ps1 sets a drive up on a partition of a virtual
+# disk (the disk backend), crashes it, pulls the disk and returns it,
+# removes it and sets it up again on the same partition.
 name: Windows end to end (setup)
 
 on:
@@ -17,6 +20,7 @@ on:
       - 'app/Cargo.*'
       - 'scripts/e2e-windows-setup.ps1'
       - 'scripts/e2e-windows-migrate.ps1'
+      - 'scripts/e2e-windows-disk.ps1'
       - '.github/workflows/windows-e2e.yml'
   pull_request:
     paths:
@@ -27,6 +31,7 @@ on:
       - 'app/Cargo.*'
       - 'scripts/e2e-windows-setup.ps1'
       - 'scripts/e2e-windows-migrate.ps1'
+      - 'scripts/e2e-windows-disk.ps1'
       - '.github/workflows/windows-e2e.yml'
   workflow_dispatch:
 
@@ -104,6 +109,39 @@ jobs:
           $out = "$env:RUNNER_TEMP/migrate-e2e"
           Get-Content "$out/summary.md" -ErrorAction SilentlyContinue | Add-Content $env:GITHUB_STEP_SUMMARY
           Get-ChildItem $out -File -ErrorAction SilentlyContinue | Where-Object Name -ne 'nas-secret.txt' | ForEach-Object {
+            "== $($_.Name)"
+            Get-Content $_.FullName -Tail 80 | Where-Object { $_ -notmatch 'INFO  last [0-9]+ s:' }
+          }
+
+  disk:
+    name: A drive on a disk partition (windows-2025)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --release --locked -p cachedisk
+      - name: End to end
+        shell: pwsh
+        run: scripts/e2e-windows-disk.ps1 -Exe target/release/cachedisk.exe -Out "$env:RUNNER_TEMP/disk-e2e"
+      - name: Summary and logs
+        if: always()
+        shell: pwsh
+        run: |
+          $out = "$env:RUNNER_TEMP/disk-e2e"
+          Get-Content "$out/summary.md" -ErrorAction SilentlyContinue | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-ChildItem $out -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.txt', '.log' } | ForEach-Object {
             "== $($_.Name)"
             Get-Content $_.FullName -Tail 80 | Where-Object { $_ -notmatch 'INFO  last [0-9]+ s:' }
           }

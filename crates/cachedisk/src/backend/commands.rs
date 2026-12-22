@@ -2,6 +2,8 @@
 //! has, and the volumes one of them could set a drive up on. The app builds
 //! its setup pages from them. Both need no admin rights and change nothing.
 
+#[cfg(test)]
+use super::VolumeId;
 use super::{kind, kind_names, kinds, AnswerKind, Answers, BackendKind, BackendSetup, Candidate, Found};
 use crate::admin::fmt_size;
 use crate::json::{obj, Json};
@@ -110,7 +112,8 @@ fn option(key: &str) -> String {
 pub(crate) fn volumes(args: &[String]) -> Result<(), String> {
     let (k, answers, as_json) = volumes_args(args, read_secret)?;
     let setup = k.setup().ok_or("no setup")?;
-    let found = setup.find(&answers)?;
+    let mut found = setup.find(&answers)?;
+    found.mark_in_use(&crate::drives::volumes_in_use());
     if as_json {
         print!("{}", found_json(k, &found).pretty());
     } else {
@@ -206,6 +209,7 @@ fn candidate_json(c: &Candidate) -> Json {
         .add("erases", c.erases.clone())
         .add("warnings", c.warnings.clone())
         .add("blocked", c.blocked.clone())
+        .add("in_use_by", c.in_use_by.clone())
 }
 
 fn found_text(f: &Found) -> String {
@@ -298,14 +302,14 @@ mod tests {
         assert!(e("iscsi --nas-portal n --nas-portal m").contains("twice"));
         assert!(e("iscsi --nas-portal").contains("needs a value"));
         assert!(e("file").contains("written by hand"));
-        assert!(e("floppy").contains("the backends are iscsi or file"));
+        assert!(e("floppy").contains("the backends are iscsi, disk or file"));
         assert!(e("").contains("name a backend"));
         assert!(e("iscsi file").contains("unexpected argument"));
     }
 
     #[test]
     fn found_volumes_in_json_and_words() {
-        let found = Found {
+        let mut found = Found {
             about: vec![("portal", "192.0.2.10:3260".into())],
             candidates: vec![
                 Candidate {
@@ -318,6 +322,8 @@ mod tests {
                     erases: Some("what it holds (an NTFS file system)".into()),
                     warnings: vec!["not thin".into()],
                     blocked: None,
+                    volume: Some(VolumeId { backend: "iscsi", value: "6589CFC".into() }),
+                    in_use_by: None,
                 },
                 Candidate {
                     pick: vec![("nas_target", "iqn.x:locked".into())],
@@ -329,12 +335,17 @@ mod tests {
                     erases: None,
                     warnings: Vec::new(),
                     blocked: Some("login refused".into()),
+                    volume: None,
+                    in_use_by: None,
                 },
             ],
         };
+        found.mark_in_use(&[("media".into(), VolumeId { backend: "iscsi", value: "6589cfc".into() })]);
         let k = kind("iscsi").unwrap();
         let j = found_json(k, &found).pretty();
         for want in [
+            "\"in_use_by\": \"media\"",
+            "\"blocked\": \"the drive media uses it\"",
             "\"backend\": \"iscsi\"",
             "\"portal\": \"192.0.2.10:3260\"",
             "\"nas_serial\": \"6589cfc\"",

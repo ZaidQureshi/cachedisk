@@ -25,7 +25,7 @@ pub(crate) use find::nas_find;
 
 use super::{
     any_value, AnswerKind, Answers, Backend, BackendKind, BackendSetup, Candidate, Contents, Found, OpenOptions, Pick,
-    PickSettings, Question, Setting, Settings, UndoStep, VolumeId,
+    PickSettings, Question, Reach, Setting, Settings, UndoStep, VolumeId,
 };
 use crate::lock::{self, Lock};
 use crate::names::Names;
@@ -196,6 +196,10 @@ impl Backend for Iscsi {
 
     fn noun(&self) -> &'static str {
         "NAS volume"
+    }
+
+    fn place(&self) -> &'static str {
+        "NAS"
     }
 
     /// On Windows the disk is taken offline first if it is not already; on
@@ -456,6 +460,8 @@ fn candidate(f: find::Found) -> Candidate {
                 },
                 contents: Ok(contents),
                 blocked,
+                volume: serial.map(|s| VolumeId { backend: KIND.name(), value: s }),
+                in_use_by: None,
             }
         }
         Err(e) => Candidate {
@@ -468,6 +474,8 @@ fn candidate(f: find::Found) -> Candidate {
             erases: None,
             warnings: Vec::new(),
             blocked: Some(e),
+            volume: None,
+            in_use_by: None,
         },
     }
 }
@@ -516,7 +524,7 @@ impl Pick for Picked {
 
     /// On Windows: logs in and waits for the disk. On Linux and macOS the
     /// login comes with opening the volume, right after.
-    fn reach(&self, undo: &mut Vec<UndoStep>) -> Result<(), String> {
+    fn reach(&self, _: &Reach, undo: &mut Vec<UndoStep>) -> Result<(), String> {
         #[cfg(windows)]
         {
             let (address, port) = portal(&self.portal)?;

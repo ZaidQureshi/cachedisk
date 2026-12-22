@@ -419,7 +419,7 @@ impl Request {
         }
         match (target, self.named.get(1)) {
             (Some(t), Some(n)) if !n.eq_ignore_ascii_case(t) => {
-                Err(format!("the command line names the NAS volume {n:?}, but the request {t:?}"))
+                Err(format!("the command line names the volume {n:?}, but the request {t:?}"))
             }
             _ => Ok(()),
         }
@@ -620,7 +620,7 @@ mod imp {
 #[cfg(windows)]
 pub(crate) mod imp {
     use super::*;
-    use crate::backend::UndoStep;
+    use crate::backend::{Reach, UndoStep};
     use crate::config::Config;
     use crate::drives::Installed;
     use crate::status::read_status;
@@ -885,6 +885,12 @@ pub(crate) mod imp {
         installed.iter().filter_map(|i| i.config.as_deref()).filter_map(|c| Config::load(c).ok()).collect()
     }
 
+    /// What a backend's steps must leave where it is: the new drive's
+    /// cache folder, and the other drives' caches.
+    fn protected(cache_dir: &Path, configs: &[Config]) -> Vec<PathBuf> {
+        [cache_dir.to_path_buf()].into_iter().chain(configs.iter().map(|c| c.cache_path.clone())).collect()
+    }
+
     /// The first loopback port from 3260 that no drive's settings name and
     /// nothing listens on.
     fn free_port(configs: &[Config]) -> Result<u16, String> {
@@ -1023,10 +1029,14 @@ pub(crate) mod imp {
             ["-c", &conf.display().to_string()].iter().chain(extra).map(|s| s.to_string()).collect()
         };
 
-        // The backend's steps (the login to the NAS), each undone with the
-        // rest if a later step fails.
+        // The backend's steps (the login to the NAS, the disk partition),
+        // each undone with the rest if a later step fails.
         let mut steps = Vec::new();
-        let reached = r.volume.reach(&mut steps);
+        let ask = |text: &str| confirm("Asking you before data is erased", text);
+        let protected = protected(&cache_dir, &configs);
+        let how =
+            Reach { drive: &r.name, may_erase: r.format && r.erase_other_data, protected: &protected, confirm: &ask };
+        let reached = r.volume.reach(&how, &mut steps);
         done.extend(steps.into_iter().map(Undo::Volume));
         reached?;
 
@@ -1208,11 +1218,12 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
             .ok_or_else(|| format!("there is no drive called {}", r.name))?;
         let conf = i.config.clone().ok_or_else(|| format!("the service {} names no settings file", i.service))?;
         let cfg = Config::load(&conf)?;
+        let place = cfg.backend.place();
         confirm(
             "Asking you before the drive is removed",
             &format!(
-                "Remove the drive {}?\n\nWhat it has not yet written to the NAS is written first, and its volume on \
-                 the NAS keeps everything it holds. {}",
+                "Remove the drive {}?\n\nWhat it has not yet written to the {place} is written first, and its volume \
+                 on the {place} keeps everything it holds. {}",
                 r.name,
                 if r.delete_cache {
                     "Its cache on this computer is deleted."
@@ -1234,7 +1245,7 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
             step("Starting the drive, to write everything back");
             crate::service::command(&args(&["start"]))?;
         }
-        step("Writing everything back to the NAS and releasing the volume");
+        step(&format!("Writing everything back to the {place} and releasing the volume"));
         crate::service::detach(&args(&[]))?;
         step("Removing the drive's service");
         crate::service::command(&args(&["uninstall"]))?;
@@ -1262,7 +1273,7 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
                 }
             }
         }
-        Ok(format!("the drive {} is removed; its volume on the NAS keeps everything it holds", r.name))
+        Ok(format!("the drive {} is removed; its volume on the {place} keeps everything it holds", r.name))
     }
 
     /// An installed drive by its name, and its settings file.
@@ -1395,7 +1406,7 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
             step("Starting the drive, to write everything back");
             crate::service::command(&args(&["start"]))?;
         }
-        step("Writing everything back to the NAS and releasing the volume");
+        step(&format!("Writing everything back to the {} and releasing the volume", cfg.backend.place()));
         crate::service::detach(&args(&[]))?;
 
         step(&format!("Making a new {} cache on {}", fmt_size(r.cache_size), disk.root.trim_end_matches('\\')));
@@ -1458,7 +1469,8 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
                 stopped?;
             }
         }
-        step("Growing the drive to fill its volume on the NAS");
+        let place = cfg.backend.place();
+        step(&format!("Growing the drive to fill its volume on the {place}"));
         if let Err(e) = crate::admin::image_grow(&c) {
             if mounted {
                 if let Err(e) = start() {
@@ -1487,7 +1499,7 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
         }
         Ok(match printed.lines().filter_map(|l| l.trim().parse::<u64>().ok()).next_back() {
             Some(size) => format!("the drive {} is now {}, and so is its file system", r.name, fmt_size(size)),
-            None => format!("the drive {} and its file system now fill its volume on the NAS", r.name),
+            None => format!("the drive {} and its file system now fill its volume on the {place}", r.name),
         })
     }
 
@@ -1592,7 +1604,7 @@ name = ignored after end
         assert_eq!(id, crate::backend::VolumeId { backend: "iscsi", value: "6589cfc000000a1b".into() });
         assert_eq!(with("backend = iSCSI").unwrap().volume.id(), id);
         assert!(with("backend = file").unwrap_err().contains("cannot set a drive up on the file backend"));
-        assert!(with("backend = floppy").unwrap_err().contains("backend must be iscsi or file"));
+        assert!(with("backend = floppy").unwrap_err().contains("backend must be iscsi, disk or file"));
     }
 
     #[test]
@@ -1632,7 +1644,7 @@ name = ignored after end
         assert!(req(&["games"]).names("media", None).unwrap_err().contains("names the drive \"games\""));
         assert!(req(&["media", "x"]).names("media", None).unwrap_err().contains("unexpected argument"));
         let e = req(&["media", "iqn.x:other"]).names("media", Some("iqn.x:media")).unwrap_err();
-        assert!(e.contains("NAS volume"), "{e}");
+        assert!(e.contains("names the volume \"iqn.x:other\""), "{e}");
         assert_eq!(req(&[]).no_names(), Ok(String::new()));
         assert!(req(&["x"]).no_names().is_err());
     }

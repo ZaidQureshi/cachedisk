@@ -27,10 +27,13 @@
 //! 10. One user at a time: [`Backend::lock`] keeps other cachedisk processes
 //!     on this computer off the volume.
 
+mod check;
 mod commands;
+pub(crate) mod disk;
 pub(crate) mod file;
 pub(crate) mod iscsi;
 
+pub(crate) use check::backend_check;
 pub(crate) use commands::{backends, volumes};
 
 use crate::json::{obj, Json};
@@ -45,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Every backend in this build. Adding one is one line here.
-static KINDS: [&dyn BackendKind; 2] = [&iscsi::KIND, &file::KIND];
+static KINDS: [&dyn BackendKind; 3] = [&iscsi::KIND, &disk::KIND, &file::KIND];
 
 /// Every backend in this build.
 pub(crate) fn kinds() -> &'static [&'static dyn BackendKind] {
@@ -78,6 +81,12 @@ pub(crate) fn setting(key: &str) -> Option<(&'static dyn BackendKind, &'static S
     kinds().iter().find_map(|k| k.settings().iter().find(|s| s.key == key).map(|s| (*k, s)))
 }
 
+/// Whether settings files from before there were backends can use this
+/// backend without naming it: iSCSI and file.
+pub(crate) fn is_legacy(kind: &dyn BackendKind) -> bool {
+    kind.name() == iscsi::KIND.name() || kind.name() == file::KIND.name()
+}
+
 /// The backend of a settings file without a `backend` line, from the keys
 /// it has: the files written before there were backends name an iSCSI disk
 /// with `nas_serial`, or a file with `nas_path`.
@@ -103,7 +112,6 @@ pub(crate) struct VolumeId {
 impl VolumeId {
     /// Whether both name the same volume (IDs are compared without regard
     /// to case: serial numbers and GUIDs are written either way).
-    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     pub fn same(&self, other: &VolumeId) -> bool {
         self.backend == other.backend && self.value.eq_ignore_ascii_case(&other.value)
     }
@@ -157,6 +165,10 @@ pub(crate) trait Backend: Send + Sync + fmt::Debug {
     /// volume").
     fn noun(&self) -> &'static str;
 
+    /// What messages call the place the volume is on: "NAS" ("everything
+    /// is on the NAS", "writes that have not reached the NAS").
+    fn place(&self) -> &'static str;
+
     /// Opens the volume for a command that uses it once (image-format,
     /// image-info, bench-nas), and describes it for the user.
     fn open(&self, how: OpenOptions) -> Result<(Arc<dyn Storage>, String), String>;
@@ -181,6 +193,14 @@ pub(crate) trait Backend: Send + Sync + fmt::Debug {
     /// Values that suit this volume.
     fn defaults(&self) -> Defaults {
         Defaults::default()
+    }
+
+    /// Whether the volume is reached over the network: then the drive's
+    /// service on Linux starts once the network is up (`network-online`),
+    /// without holding up the boot. Only systemd units ask this so far.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn needs_network(&self) -> bool {
+        true
     }
 
     /// Called about every second while a service waits for the volume,
@@ -392,6 +412,27 @@ pub(crate) struct Candidate {
     pub warnings: Vec<String>,
     /// Why it cannot be picked.
     pub blocked: Option<String>,
+    /// The volume it is already, if it is one (a drive set up here may use
+    /// it): `volumes` says which drive does.
+    pub volume: Option<VolumeId>,
+    /// The drive set up here that uses it (`volumes` fills it in).
+    pub in_use_by: Option<String>,
+}
+
+impl Found {
+    /// Marks the candidates that drives set up here use, from each drive's
+    /// name and volume: they cannot be picked.
+    pub fn mark_in_use(&mut self, in_use: &[(String, VolumeId)]) {
+        for c in &mut self.candidates {
+            let Some(v) = &c.volume else { continue };
+            if let Some((name, _)) = in_use.iter().find(|(_, id)| id.same(v)) {
+                // The drive using it is the reason, whatever else the
+                // backend saw (a partition its service holds open).
+                c.blocked = Some(format!("the drive {name} uses it"));
+                c.in_use_by = Some(name.clone());
+            }
+        }
+    }
 }
 
 /// The backend's part of a setup request: a volume picked for a new
@@ -418,11 +459,31 @@ pub(crate) trait Pick: fmt::Debug {
     }
 
     /// Admin steps once the settings are written, which make the volume
-    /// ready to open (iSCSI: log in to the NAS). Each change goes into
-    /// `undo` as it is made, also when a later one fails: setup undoes them
-    /// in reverse if it fails before the drive's service is installed. From
-    /// then on the service keeps the volume ready.
-    fn reach(&self, undo: &mut Vec<UndoStep>) -> Result<(), String>;
+    /// ready to open (iSCSI: log in to the NAS; disk: make the partition).
+    /// Each change goes into `undo` as it is made, also when a later one
+    /// fails: setup undoes them in reverse if it fails before the drive's
+    /// service is installed. From then on the service keeps the volume
+    /// ready.
+    fn reach(&self, how: &Reach, undo: &mut Vec<UndoStep>) -> Result<(), String>;
+}
+
+/// What setup tells a backend's admin steps.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+pub(crate) struct Reach<'a> {
+    /// The drive's name.
+    pub drive: &'a str,
+    /// Whether the request lets setup erase data that is there: format =
+    /// yes and erase_other_data = yes, and on Linux the setup-erase command
+    /// (or a terminal).
+    pub may_erase: bool,
+    /// What must stay where it is: the new drive's cache folder, and the
+    /// other drives' caches. A backend that erases or partitions a local
+    /// disk refuses to touch where they are.
+    pub protected: &'a [PathBuf],
+    /// Asks the person, with this text, before data is erased: Windows
+    /// shows its own box (User Account Control's prompt does not say what
+    /// goes); Linux's password prompt named the erase command already.
+    pub confirm: &'a dyn Fn(&str) -> Result<(), String>,
 }
 
 /// Something setup undoes if a later step fails.
@@ -437,7 +498,7 @@ pub(crate) struct PickSettings {
 }
 
 /// What a volume holds, as far as its first and last sectors tell.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Contents {
     /// Zeros where a partition table, a file system or a cachedisk header
     /// would be.
@@ -471,6 +532,27 @@ impl Contents {
             Contents::Cachedisk(h) => format!("a cachedisk volume, labelled {:?}", h.label),
             Contents::Other(what) => format!("holds other data ({what})"),
         }
+    }
+}
+
+/// What a volume holds, from its first and last MiB: a cachedisk volume (a
+/// valid header copy), blank (zeros; a GPT keeps a copy of itself in the
+/// last sectors), or something else.
+pub(crate) fn contents_of(first: &[u8], last: &[u8], block: usize) -> Contents {
+    let copies =
+        format::IMAGE_HEADER_OFFSETS.map(|at| match first.get(at as usize..at as usize + format::HEADER_SIZE) {
+            Some(b) => ImageHeader::decode(b),
+            None => Err(std::io::Error::other("short")),
+        });
+    if copies.iter().any(|c| c.is_ok()) {
+        if let Ok(format::ImageState::Formatted { header, .. }) = format::pick_image(copies) {
+            return Contents::Cachedisk(header);
+        }
+    }
+    if first.iter().chain(last).all(|&b| b == 0) {
+        Contents::Blank
+    } else {
+        Contents::Other(what_is(first, block))
     }
 }
 
@@ -525,7 +607,7 @@ mod tests {
         for k in ["name", "cache_path", "nas_wait", "volume_wait", "backend", "frontend"] {
             assert!(setting(k).is_none(), "{k}");
         }
-        assert_eq!(kind_names(), "iscsi or file");
+        assert_eq!(kind_names(), "iscsi, disk or file");
         assert!(kind("nbd").is_none());
     }
 

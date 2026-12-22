@@ -356,6 +356,7 @@ pub struct FileStorage {
     aligned: bool,
     bounce: BufPool,
     trim: TrimMode,
+    flush: FlushMode,
 }
 
 /// How a [`FileStorage`] on Windows issues its I/O. Elsewhere both modes use
@@ -406,6 +407,26 @@ pub(crate) enum TrimMode {
     Ignore,
     /// A raw Windows disk: IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES.
     #[cfg(windows)]
+    Disk,
+    /// A Linux block device: BLKDISCARD.
+    #[cfg(target_os = "linux")]
+    Discard,
+    /// A macOS disk: DKIOCUNMAP.
+    #[cfg(target_os = "macos")]
+    Unmap,
+}
+
+/// How [`FileStorage`] makes the writes that returned durable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlushMode {
+    /// fdatasync (Linux: for a block device it also flushes the device's
+    /// cache), F_FULLFSYNC on a macOS file, FlushFileBuffers on Windows
+    /// (for a disk it sends the disk a cache flush).
+    Data,
+    /// A macOS disk: its own synchronize request. On a device node fsync
+    /// returns without reaching the disk's cache and F_FULLFSYNC fails with
+    /// ENOTTY.
+    #[cfg(target_os = "macos")]
     Disk,
 }
 
@@ -482,7 +503,30 @@ impl FileStorage {
     }
 
     fn with_io(io: Io, size: u64, sector: u32, aligned: bool, trim: TrimMode) -> Self {
-        FileStorage { io, size, sector, aligned, bounce: BufPool::new(32, 16 << 20), trim }
+        FileStorage { io, size, sector, aligned, bounce: BufPool::new(32, 16 << 20), trim, flush: FlushMode::Data }
+    }
+
+    /// Another handle on the same open files, their descriptors duplicated:
+    /// what the files hold (an exclusive open, a lock) both share, and it
+    /// lasts until the last of them is closed.
+    pub fn try_clone(&self) -> io::Result<Self> {
+        let files = match &self.io {
+            Io::Handles(h) => h.files.iter().map(File::try_clone).collect::<io::Result<Vec<File>>>()?,
+            #[cfg(windows)]
+            Io::Overlapped(_) => {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "a handle for overlapped I/O is not cloned"))
+            }
+        };
+        let mut s = Self::with_io(Io::Handles(Handles::new(files)), self.size, self.sector, self.aligned, self.trim);
+        s.flush = self.flush;
+        Ok(s)
+    }
+
+    /// Makes writes durable the way `flush` says instead.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn with_flush(mut self, flush: FlushMode) -> Self {
+        self.flush = flush;
+        self
     }
 
     fn pread(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -615,10 +659,12 @@ impl Storage for FileStorage {
     }
 
     fn flush(&self) -> io::Result<()> {
-        match &self.io {
-            Io::Handles(h) => h.files[0].sync_data(),
+        match (&self.io, self.flush) {
+            (Io::Handles(h), FlushMode::Data) => h.files[0].sync_data(),
+            #[cfg(target_os = "macos")]
+            (Io::Handles(h), FlushMode::Disk) => crate::unix::synchronize(&h.files[0]),
             #[cfg(windows)]
-            Io::Overlapped(f) => f.flush(),
+            (Io::Overlapped(f), _) => f.flush(),
         }
     }
 
@@ -630,6 +676,14 @@ impl Storage for FileStorage {
             TrimMode::Disk => match &self.io {
                 Io::Handles(h) => h.with(|f| crate::win::trim_disk(&crate::win::Ioctl::Sync(f), off, len)),
                 Io::Overlapped(f) => crate::win::trim_disk(&crate::win::Ioctl::Overlapped(f), off, len),
+            },
+            #[cfg(target_os = "linux")]
+            TrimMode::Discard => match &self.io {
+                Io::Handles(h) => h.with(|f| crate::unix::discard(f, off, len)),
+            },
+            #[cfg(target_os = "macos")]
+            TrimMode::Unmap => match &self.io {
+                Io::Handles(h) => h.with(|f| crate::unix::unmap(f, off, len)),
             },
         }
     }
@@ -684,7 +738,15 @@ mod tests {
         assert!(b.iter().all(|&x| x == 9));
         assert!(f.write_at(100, &b).is_err());
         f.flush().unwrap();
+        // A clone shares the open file, and outlives the first handle.
+        let c = f.try_clone().unwrap();
+        assert_eq!((c.size(), c.sector_size()), (f.size(), f.sector_size()));
         drop(f);
+        c.write_at(0, &[7u8; 4096]).unwrap();
+        c.read_at(8192, &mut b).unwrap();
+        assert!(b.iter().all(|&x| x == 9));
+        c.flush().unwrap();
+        drop(c);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

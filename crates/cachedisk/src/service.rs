@@ -554,9 +554,10 @@ fn install(args: &[String]) -> Result<(), String> {
     }
     let s = Sc(h);
     let description = wide(format!(
-        "Serves the $disk drive {:?}: the NAS volume cached on {}. Stop it with cachedisk stop -c \"{}\" (it \
+        "Serves the $disk drive {:?}: the {} cached on {}. Stop it with cachedisk stop -c \"{}\" (it \
          refuses while a program has the drive open; Windows' own Stop is off for that reason).",
         cfg.name,
+        cfg.backend.noun(),
         cfg.cache_path.display(),
         config.display()
     ));
@@ -1008,7 +1009,7 @@ pub fn detach(args: &[String]) -> Result<(), String> {
                      written back when it starts again"
                 )),
                 None => {
-                    println!("Detached: everything is on the NAS, and the volume is released.");
+                    println!("Detached: everything is on the {}, and the volume is released.", cfg.backend.place());
                     Ok(())
                 }
             };
@@ -1018,8 +1019,9 @@ pub fn detach(args: &[String]) -> Result<(), String> {
         }
         if st.get("state").map(String::as_str) == Some("detaching") && last_print.elapsed() >= Duration::from_secs(5) {
             println!(
-                "  {} left to write back; NAS {}",
+                "  {} left to write back; {} {}",
                 st.get("detach_left").map_or("?", |s| s),
+                cfg.backend.place(),
                 st.get("nas").map_or("?", |s| s)
             );
             last_print = Instant::now();
@@ -1297,11 +1299,18 @@ struct ServiceHost {
     drive: Drive,
     alerts: Alerts,
     served: bool,
+    /// Where the backend's volume is, for messages ("NAS").
+    place: &'static str,
 }
 
 impl ServiceHost {
     fn new(cfg: &Config) -> Result<ServiceHost, String> {
-        Ok(ServiceHost { drive: Drive::new(cfg)?, alerts: Alerts::new(), served: false })
+        Ok(ServiceHost {
+            drive: Drive::new(cfg)?,
+            alerts: Alerts::with_words(cfg.backend.noun(), cfg.backend.place()),
+            served: false,
+            place: cfg.backend.place(),
+        })
     }
 }
 
@@ -1370,7 +1379,7 @@ impl Host for ServiceHost {
         events::report(
             Level::Info,
             events::DETACHED,
-            "cachedisk detached: everything is on the NAS, and the volume is released",
+            &format!("cachedisk detached: everything is on the {}, and the volume is released", self.place),
         );
     }
 }
