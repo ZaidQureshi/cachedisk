@@ -27,11 +27,13 @@
 //! 10. One user at a time: [`Backend::lock`] keeps other cachedisk processes
 //!     on this computer off the volume.
 
+mod check;
 mod commands;
 pub(crate) mod disk;
 pub(crate) mod file;
 pub(crate) mod iscsi;
 
+pub(crate) use check::backend_check;
 pub(crate) use commands::{backends, volumes};
 
 use crate::json::{obj, Json};

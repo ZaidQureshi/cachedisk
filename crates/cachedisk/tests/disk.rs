@@ -118,6 +118,9 @@ impl Lab {
         let c = lab.conf.to_str().unwrap();
         cachedisk_ok(&["chap-create", "-c", c]);
         cachedisk_ok(&["cache-create", "-c", c]);
+        // The new partition passes backend-check, which leaves it blank.
+        let check = cachedisk_ok(&["backend-check", "-c", c]);
+        assert!(check.contains("\nbackend-check passed"), "{check}");
         cachedisk_ok(&["image-format", "-c", c, "--yes-destroy-data", "--label", "e2e"]);
         lab.secret = fs::read_to_string(dir.join("chap.txt")).unwrap().trim().as_bytes().to_vec();
         lab
@@ -457,6 +460,8 @@ fn a_drive_on_a_partition_keeps_its_data_through_a_kill_and_a_detach() {
     let e = File::open(&lab.part).unwrap_err();
     assert_eq!(e.raw_os_error(), Some(EBUSY), "another open of {}: {e}", lab.part);
     let out = cachedisk(&["image-format", "-c", c, "--yes-destroy-data"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("in use"), "{out:?}");
+    let out = cachedisk(&["backend-check", "-c", c, "--yes-destroy-data"]);
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("in use"), "{out:?}");
 
     // 2. More I/O, then serve is killed without logging out: every

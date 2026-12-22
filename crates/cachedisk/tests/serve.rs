@@ -853,7 +853,14 @@ fn serve_logs_in_to_the_nas_itself() {
     let c = conf.to_str().unwrap();
     cachedisk_ok(&["chap-create", "-c", c]);
     cachedisk_ok(&["cache-create", "-c", c]);
+    // The NAS volume passes backend-check, which leaves it blank.
+    let check = cachedisk_ok(&["backend-check", "-c", c]);
+    assert!(check.contains("\nbackend-check passed") && check.contains("Its first and last MiB are blank."), "{check}");
     cachedisk_ok(&["image-format", "-c", c, "--yes-destroy-data", "--label", "e2e"]);
+    // Now it holds a drive: backend-check refuses it.
+    let out = cachedisk(&["backend-check", "-c", c]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("holds cachedisk volume") && err.contains("\"e2e\""), "{err}");
     // bench-nas reads the volume the way serve reaches it.
     let bench = cachedisk_ok(&["bench-nas", "-c", c, "--seconds", "1", "--threads", "2", "--block", "64K"]);
     assert!(bench.contains("2 streams of sequential 64.0 KiB reads") && bench.contains(" MiB/s, "), "{bench}");

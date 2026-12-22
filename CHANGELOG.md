@@ -41,6 +41,19 @@
   again if setup fails; removing a drive leaves its partition and its
   data, which a later setup can take back. On macOS, setup does not make
   partitions yet: `diskutil addPartition` makes one of cachedisk's type.
+- New command `cachedisk backend-check -c CONFIG`: tests the volume a
+  drive's settings name, through its backend, against what cachedisk
+  needs of a volume: its sizes; that reads and writes land where they
+  should (the first and the last sector, 2 MiB in one request, single
+  sectors, buffers that are not aligned); 16 threads at once, with their
+  sectors side by side; flushes, flagged when they take no longer than a
+  write (as when they do not reach stable storage); opening it again; and
+  trims. With `--outage` it also asks you to cut the volume off and bring
+  it back, and checks that calls fail meanwhile and that it opens again
+  with what was flushed. It writes to the volume: it refuses one that
+  holds data unless given `--yes-destroy-data`, and writes zeros where it
+  wrote at the end. The iSCSI, disk and file backends pass it; whoever
+  writes another backend runs it until it passes.
 - Messages and the status file of a drive on a disk say "disk partition"
   and "disk" where a NAS drive's say "NAS volume" and "NAS". On Linux,
   the service of a drive on a disk does not wait for the network.

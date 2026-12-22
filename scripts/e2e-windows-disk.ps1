@@ -28,6 +28,9 @@
                 are gone, the partition stays and volumes disk offers it to
                 keep, released
       keep      setup again on that partition keeps every file
+      check     backend-check passes on the partition, writing through the
+                whole disk only inside it: the NTFS partition beside it
+                keeps its file
 
     Needs administrator rights and the Microsoft iSCSI Initiator. It
     installs and removes the service cachedisk-e2edisk, writes to
@@ -336,6 +339,20 @@ try {
         $r = Invoke-Cachedisk 'remove-again' @('remove') "name = $Name`nend`n"
         Result ($r.Code -eq 0 -and -not (Get-Service $Service -ErrorAction SilentlyContinue)) 'remove again' (Outcome $r)
     }
+
+    # check: backend-check on the partition, by a settings file of its own.
+    # It holds the drive, so it is refused unless its data may go.
+    $CheckConf = Join-Path $Out 'check.conf'
+    "backend = disk`ndisk_partition = $guid`ncache_path = $(Join-Path $Out 'check-cache.bin')`nname = e2echeck`n" |
+        Set-Content $CheckConf
+    $r = Invoke-Cachedisk 'backend-check-refused' @('backend-check', '-c', $CheckConf)
+    Result ($r.Code -ne 0 -and $r.Err -match 'holds cachedisk volume') 'backend-check refuses a partition that holds a drive' $r.Err.Trim()
+    $r = Invoke-Cachedisk 'backend-check' @('backend-check', '-c', $CheckConf, '--yes-destroy-data')
+    $failed = @([regex]::Matches($r.Out, '(?m)^FAILED .*$') | ForEach-Object { $_.Value })
+    Result ($r.Code -eq 0 -and $r.Out -match '(?m)^backend-check passed') 'backend-check passes on the partition' $(if ($failed.Count) { $failed -join '; ' } else { (($r.Out -split "`n") | Where-Object { $_ -match '^(ok|warning) ' }) -join '; ' })
+    Result ((Get-Content "$DataAt\hello.txt" -ErrorAction SilentlyContinue) -eq 'neighbour') 'the NTFS partition beside it still has its file' $DataAt
+    $blank = Get-Picks | Where-Object { $_.pick.disk_pick -like "keep:*:*:$guid" } | Select-Object -First 1
+    Result ($blank -and $blank.contents.kind -eq 'blank') 'the partition reads as blank afterwards' $(if ($blank) { $blank.contents.kind } else { 'not listed' })
 } catch {
     Result $false 'the test ran to its end' "$($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)"
 } finally {
