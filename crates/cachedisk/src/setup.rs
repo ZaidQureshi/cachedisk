@@ -1119,8 +1119,7 @@ pub(crate) mod imp {
 
         let number = read_status(&cfg.status_path)?
             .get("drive")
-            .and_then(|d| d.strip_prefix("logged in, disk "))
-            .and_then(|n| n.trim().parse::<u32>().ok())
+            .and_then(|d| crate::drives::disk_number(d))
             .ok_or("the service does not say which disk the drive is")?;
         let letter = r.mount_at.trim_end_matches(':');
         let number = number.to_string();
@@ -1494,8 +1493,7 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
         step("Growing its file system");
         let number = read_status(&cfg.status_path)?
             .get("drive")
-            .and_then(|d| d.strip_prefix("logged in, disk "))
-            .and_then(|n| n.trim().parse::<u32>().ok())
+            .and_then(|d| crate::drives::disk_number(d))
             .ok_or("the drive grew, but the service does not say which disk it is, to grow its file system")?
             .to_string();
         let printed = powershell(GROW_FILE_SYSTEM, &[("CACHEDISK_DISK", number.as_str())]).map_err(|e| {
