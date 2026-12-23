@@ -800,7 +800,11 @@ impl Backend for System {
     fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
         let request = setup_request(plan)?;
         let command = setup_command(plan, Platform::this());
-        let named = [plan.name.as_str(), plan.volume.named.as_str()];
+        // The drive and the volume, as the password prompt shows them (a
+        // volume `volumes` gave no name is not named: setup says what it
+        // needs then).
+        let volume = Some(plan.volume.named.as_str()).filter(|n| !n.is_empty());
+        let named: Vec<&str> = std::iter::once(plan.name.as_str()).chain(volume).collect();
         crate::elevate::run_with_request(&self.cachedisk, command, &named, &request, progress)
     }
 
@@ -2163,6 +2167,8 @@ mod tests {
                     ("nas_target".into(), "iqn.2026-12.test:pipe".into()),
                     ("nas_serial".into(), "PIPETEST0001".into()),
                 ],
+                // As `volumes iscsi` names it: the target.
+                named: "iqn.2026-12.test:pipe".into(),
                 size_bytes: Some(TIB),
                 contents: contents("blank", ""),
                 ..Candidate::default()
