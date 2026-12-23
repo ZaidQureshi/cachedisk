@@ -340,7 +340,13 @@ function Invoke-Through-Pipe-Answering([string] $Name, [string[]] $Arguments, [s
     try {
         $r = Invoke-Through-Pipe $Name $Arguments $InputText
     } finally {
-        $said = (Receive-Job $job -Wait -AutoRemoveJob) -join ' '
+        # Not Receive-Job -Wait -AutoRemoveJob: once its removal of the job
+        # it had waited for failed ("The command cannot remove the job
+        # because it does not exist ..."), and $ErrorActionPreference = 'Stop'
+        # made that fatal. Whether the job is removed does not matter here.
+        $null = Wait-Job $job
+        $said = (Receive-Job $job) -join ' '
+        Remove-Job $job -Force -ErrorAction SilentlyContinue
     }
     "--- the box said`n$said" | Add-Content (Join-Path $Out ('{0:d2}-{1}.txt' -f $script:Runs, $Name))
     $r | Add-Member -NotePropertyName Box -NotePropertyValue $said -PassThru

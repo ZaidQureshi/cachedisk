@@ -204,6 +204,258 @@ fn run(s: Arc<cachedisk_engine::FileStorage>, o: &Opts, span: u64) -> Report {
     Report { reads: lat.len() as u64, secs, block: o.block, errors, lat }
 }
 
+/// `cachedisk bench-write FOLDER`: writes through the engine's write log as
+/// serve's write workers do, into a scratch cache file in FOLDER, with a
+/// stand-in for the NAS volume in memory: how many writes the log takes, and
+/// how long each takes inside the engine, apart from the iSCSI target and
+/// the initiator. It touches nothing but its own file, which it deletes.
+pub fn bench_write(args: &[String]) -> Result<(), String> {
+    let mut folder = None;
+    let mut o =
+        WriteOpts { threads: 8, block: 4096, span: 1 << 30, seconds: 10, log: 1 << 30, fua: false, sequential: false };
+    let mut mode = "overlapped".to_string();
+    let mut handles = 16usize;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let number = |v: &str| v.parse::<u64>().map_err(|_| format!("{a} needs a number"));
+        match a.as_str() {
+            "--threads" => o.threads = number(value(&mut it, a)?)? as usize,
+            "--block" => o.block = parse_size(value(&mut it, a)?)?,
+            "--span" => o.span = parse_size(value(&mut it, a)?)?,
+            "--seconds" => o.seconds = number(value(&mut it, a)?)?,
+            "--log" => o.log = parse_size(value(&mut it, a)?)?,
+            "--fua" => o.fua = true,
+            "--sequential" => o.sequential = true,
+            "--mode" => mode = value(&mut it, a)?.to_string(),
+            "--handles" => handles = number(value(&mut it, a)?)? as usize,
+            s if s.starts_with('-') => return Err(format!("unknown option {s:?}")),
+            s => {
+                if folder.replace(s.to_string()).is_some() {
+                    return Err("bench-write takes one folder".into());
+                }
+            }
+        }
+    }
+    let folder = std::path::PathBuf::from(folder.ok_or("bench-write needs a folder for its scratch file")?);
+    if !(1..=256).contains(&o.threads) {
+        return Err("--threads must be between 1 and 256".into());
+    }
+    if o.block == 0 || o.block % 4096 != 0 || o.block > 8 << 20 {
+        return Err("--block must be a multiple of 4K, at most 8M".into());
+    }
+    if o.span % o.block != 0 || o.span < o.block * o.threads as u64 || o.span > 1 << 40 {
+        return Err("--span must be a whole number of blocks, at least one per thread".into());
+    }
+    if !(16 << 20..=64 << 30).contains(&o.log) || o.log % (1 << 20) != 0 {
+        return Err("--log must be whole MiB, 16M to 64G".into());
+    }
+    if !(1..=3600).contains(&o.seconds) {
+        return Err("--seconds must be between 1 and 3600".into());
+    }
+    let mode = match mode.as_str() {
+        "overlapped" => IoMode::Overlapped,
+        "handles" if (1..=64).contains(&handles) => IoMode::Handles(handles),
+        "handles" => return Err("--handles must be between 1 and 64".into()),
+        _ => return Err("--mode must be handles or overlapped".into()),
+    };
+    if !folder.is_dir() {
+        return Err(format!("{} is not a folder", folder.display()));
+    }
+    let scratch = Scratch(folder.join(format!("cachedisk-bench-write-{}.bin", std::process::id())));
+    let engine = write_engine(&scratch.0, &o, mode)?;
+    println!(
+        "bench-write {}: {} thread{}, {} {} writes{} within {}, {} s; a {} write log in {} ({}); the NAS volume is in memory",
+        folder.display(),
+        o.threads,
+        if o.threads == 1 { "" } else { "s" },
+        fmt_size(o.block),
+        if o.sequential { "sequential" } else { "random" },
+        if o.fua { " with FUA" } else { "" },
+        fmt_size(o.span),
+        o.seconds,
+        fmt_size(o.log),
+        scratch.0.display(),
+        if cfg!(windows) { mode.to_string() } else { "positional I/O".to_string() }
+    );
+    let r = run_writes(&engine, &o);
+    let closed = engine.close();
+    drop(engine);
+    println!("{r}");
+    closed.map_err(|e| format!("closing the scratch cache failed: {e}"))
+}
+
+struct WriteOpts {
+    threads: usize,
+    block: u64,
+    span: u64,
+    seconds: u64,
+    log: u64,
+    fua: bool,
+    sequential: bool,
+}
+
+/// A file deleted when this goes out of scope.
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn random_uuid() -> Result<cachedisk_engine::Uuid, String> {
+    let mut b = [0u8; 16];
+    iscsi_target::random::fill(&mut b).map_err(|e| format!("no random numbers: {e}"))?;
+    Ok(cachedisk_engine::Uuid::from_random(b))
+}
+
+/// A write-back engine on a new cache file at `path`, the NAS volume in
+/// memory, with writeback running.
+fn write_engine(path: &Path, o: &WriteOpts, mode: IoMode) -> Result<Arc<cachedisk_engine::Engine>, String> {
+    use cachedisk_engine::{create_cache_with_log, format_image, Engine, ImageParams, MemStorage, Options};
+    fn fail<'a>(what: &'a str, path: &'a Path) -> impl FnOnce(std::io::Error) -> String + 'a {
+        move |e| format!("{what} {}: {e}", path.display())
+    }
+    // Room for the cache's own lines besides the log, as serve has.
+    let size = o.log + (256 << 20);
+    #[cfg(windows)]
+    let ssd = {
+        // Not create_cache_file: only SYSTEM and Administrators could open
+        // that one again, so an unelevated benchmark could not.
+        cachedisk_engine::win::create_scratch_cache_file(path, size).map_err(fail("cannot create", path))?;
+        cachedisk_engine::win::open_cache_file(path, mode).map_err(fail("cannot open", path))?
+    };
+    #[cfg(not(windows))]
+    let ssd = {
+        let _ = mode;
+        cachedisk_engine::unix::create_cache_file(path, size).map_err(fail("cannot create", path))?;
+        cachedisk_engine::unix::open_cache_file(path).map_err(fail("cannot open", path))?.0
+    };
+    create_cache_with_log(&ssd, random_uuid()?, o.log).map_err(fail("cannot set up a cache in", path))?;
+    ssd.flush().map_err(fail("cannot flush", path))?;
+    let nas = Arc::new(MemStorage::new(cachedisk_engine::format::IMAGE_DATA_OFFSET + o.span, 4096));
+    let p = ImageParams { image_uuid: random_uuid()?, virtual_size: None, label: "bench-write".into(), discard: false };
+    format_image(&*nas, &p).map_err(|e| format!("cannot format the volume in memory: {e}"))?;
+    cachedisk_engine::set_warning_sink(|m| eprintln!("warning: {m}"));
+    let (engine, report) =
+        Engine::open(nas, Arc::new(ssd), Options::default()).map_err(fail("cannot open a cache on", path))?;
+    if !report.write_back {
+        return Err("the scratch cache has no write log".into());
+    }
+    let engine = Arc::new(engine);
+    engine.start().map_err(|e| format!("cannot start writeback: {e}"))?;
+    Ok(engine)
+}
+
+struct WriteReport {
+    writes: u64,
+    errors: u64,
+    secs: f64,
+    block: u64,
+    /// Latencies in units of 100 ns, sorted.
+    lat: Vec<u32>,
+    stats: cachedisk_engine::Stats,
+}
+
+impl std::fmt::Display for WriteReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let per_s = self.writes as f64 / self.secs;
+        let ms = |v: u32| v as f64 / 1e4;
+        let pct = |p: f64| {
+            let i = ((self.lat.len() as f64 * p) as usize).min(self.lat.len().saturating_sub(1));
+            self.lat.get(i).map_or(0.0, |&v| ms(v))
+        };
+        let avg = self.lat.iter().map(|&v| v as f64).sum::<f64>() / self.lat.len().max(1) as f64 / 1e4;
+        let over = |limit_ms: u32| self.lat.len() - self.lat.partition_point(|&v| v < limit_ms * 10_000);
+        let s = &self.stats;
+        writeln!(
+            f,
+            "  {:.0} writes/s, {:.1} MiB/s; inside the engine avg {:.3} ms, p50 {:.3} ms, p99 {:.3} ms, p99.9 {:.3} ms, \
+             max {:.3} ms",
+            per_s,
+            per_s * self.block as f64 / (1u64 << 20) as f64,
+            avg,
+            pct(0.50),
+            pct(0.99),
+            pct(0.999),
+            self.lat.last().map_or(0.0, |&v| ms(v))
+        )?;
+        writeln!(
+            f,
+            "  writes that took 1 ms or more: {}, 4 ms or more: {}, 15 ms or more (a Windows timer tick): {}",
+            over(1),
+            over(4),
+            over(15)
+        )?;
+        write!(
+            f,
+            "  waited for log order {} times, for log space {}; SSD flushes {}, avg {:.3} ms; written back to the NAS {}",
+            s.log_order_waits,
+            s.log_waits,
+            s.log_flushes,
+            s.log_flush_ns as f64 / s.log_flushes.max(1) as f64 / 1e6,
+            fmt_size(s.wb_bytes)
+        )?;
+        if self.errors > 0 {
+            write!(f, "; {} WRITES FAILED", self.errors)?;
+        }
+        Ok(())
+    }
+}
+
+fn run_writes(engine: &Arc<cachedisk_engine::Engine>, o: &WriteOpts) -> WriteReport {
+    let blocks = o.span / o.block;
+    let measuring = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let workers: Vec<_> = (0..o.threads)
+        .map(|t| {
+            let (e, measuring, stop) = (engine.clone(), measuring.clone(), stop.clone());
+            let (block, fua, sequential, threads) = (o.block, o.fua, o.sequential, o.threads as u64);
+            std::thread::spawn(move || {
+                let mut rng = 0x9e37_79b9_7f4a_7c15u64 ^ ((t as u64 + 1) << 32);
+                let mut buf = AlignedBuf::zeroed(block as usize);
+                buf.fill(t as u8 + 1);
+                // Sequential: each thread its own stretch of the span.
+                let (start, per) = (t as u64 * (blocks / threads), blocks / threads);
+                let mut k = 0u64;
+                let mut lat: Vec<u32> = Vec::with_capacity(1 << 20);
+                let mut errors = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let b = if sequential { start + k % per } else { next(&mut rng) % blocks };
+                    k += 1;
+                    let t0 = Instant::now();
+                    let r = e.write(b * block, &buf, fua);
+                    let us10 = (t0.elapsed().as_nanos() / 100).min(u32::MAX as u128) as u32;
+                    if measuring.load(Ordering::Relaxed) {
+                        lat.push(us10);
+                        errors += r.is_err() as u64;
+                    }
+                }
+                (lat, errors)
+            })
+        })
+        .collect();
+    // One second of warm-up, then the measured part.
+    std::thread::sleep(Duration::from_secs(1));
+    let before = engine.stats();
+    measuring.store(true, Ordering::Relaxed);
+    let t0 = Instant::now();
+    std::thread::sleep(Duration::from_secs(o.seconds));
+    measuring.store(false, Ordering::Relaxed);
+    let secs = t0.elapsed().as_secs_f64();
+    let stats = engine.stats().since(&before);
+    stop.store(true, Ordering::Relaxed);
+    let (mut lat, mut errors) = (Vec::new(), 0);
+    for w in workers {
+        if let Ok((l, e)) = w.join() {
+            lat.extend(l);
+            errors += e;
+        }
+    }
+    lat.sort_unstable();
+    WriteReport { writes: lat.len() as u64, errors, secs, block: o.block, lat, stats }
+}
+
 /// `cachedisk bench-nas`: sequential reads straight from the NAS volume, the
 /// way serve logs in to it, so that serve's own cold reads can be compared
 /// with what the NAS and the network give. It only reads, and refuses while
@@ -230,7 +482,7 @@ pub fn bench_nas(args: &[String]) -> Result<(), String> {
     if !(1..=3600).contains(&seconds) {
         return Err("--seconds must be between 1 and 3600".into());
     }
-    let _lock = crate::lock::lock_nas(&cfg)?;
+    let _lock = crate::lock::lock_volume(&cfg)?;
     let (nas, desc) = crate::admin::open_nas(&cfg, false)?;
     // The virtual disk starts 1 MiB in.
     let end = span.map_or(nas.size(), |s| (s + (1 << 20)).min(nas.size())) / block * block;
@@ -288,6 +540,40 @@ pub fn bench_nas(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_through_a_scratch_cache_and_deletes_it() {
+        let dir = std::env::temp_dir().join(format!("cachedisk-bench-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let o = WriteOpts {
+            threads: 4,
+            block: 4096,
+            span: 16 << 20,
+            seconds: 1,
+            log: 16 << 20,
+            fua: false,
+            sequential: false,
+        };
+        let scratch = Scratch(dir.join("w.bin"));
+        let e = write_engine(&scratch.0, &o, IoMode::Overlapped).unwrap();
+        let r = run_writes(&e, &o);
+        e.close().unwrap();
+        drop(e);
+        assert!(r.writes > 0 && r.errors == 0, "{r}");
+        let text = r.to_string();
+        assert!(text.contains("writes/s") && text.contains("p99.9") && text.contains("log order"), "{text}");
+        drop(scratch);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the scratch file is gone");
+        // FUA and sequential writes too.
+        let o = WriteOpts { fua: true, sequential: true, ..o };
+        let scratch = Scratch(dir.join("w.bin"));
+        let e = write_engine(&scratch.0, &o, IoMode::Handles(2)).unwrap();
+        let r = run_writes(&e, &o);
+        e.close().unwrap();
+        assert!(r.writes > 0 && r.errors == 0 && r.stats.log_flushes > 0, "{r}");
+        drop((e, scratch));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn reads_a_file() {

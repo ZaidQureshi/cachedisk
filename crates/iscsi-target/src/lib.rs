@@ -11,6 +11,7 @@
 
 pub mod logging;
 
+pub mod aio;
 pub mod chap;
 pub mod conn;
 pub mod device;
@@ -31,7 +32,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub use device::{BlockDevice, DeviceFailure};
+pub use device::{BlockDevice, DeviceFailure, DirectRead, Piece, ReadEnd, Ticket};
 
 /// Static configuration of a target.
 #[derive(Clone, Debug)]
@@ -81,6 +82,25 @@ pub struct TargetConfig {
     /// busy anyway, and waiting would leave it idle. (Windows' initiator
     /// stalls when small responses arrive microseconds apart.)
     pub coalesce: Option<std::time::Duration>,
+    /// The least time from the end of one send of responses to the start
+    /// of the next. The writer waits for it, spinning, while more
+    /// responses join the batch; a batch that already holds 256 KiB goes
+    /// at once. `None`: no gap. On Windows' loopback, which does the
+    /// initiator's receive work inside our send call, responses that land
+    /// while the initiator is sending its next commands can hold its
+    /// connection up for 8 to 32 ms.
+    pub send_gap: Option<std::time::Duration>,
+    /// Serve the reads the device lets the target serve itself
+    /// ([`BlockDevice::direct`]) straight from its file: the connection's
+    /// threads read it with asynchronous I/O, with no worker in between.
+    /// Needs `workers` above 0; other reads still use the workers.
+    pub direct_reads: bool,
+    /// The most direct reads in flight on one connection: a plain read
+    /// that finds that many goes to the read workers instead. 0: no limit.
+    /// The connection's reader starts every direct read and its writer
+    /// ends every one, so with deep queues the workers, which read in
+    /// parallel, serve more reads.
+    pub direct_max: usize,
 }
 
 impl TargetConfig {
@@ -101,6 +121,9 @@ impl TargetConfig {
             send_buffer: None,
             send_chunk: 256 * 1024,
             coalesce: None,
+            send_gap: None,
+            direct_reads: false,
+            direct_max: 0,
         }
     }
 }
@@ -119,6 +142,17 @@ pub struct TargetStats {
     pub reads: u64,
     /// The part of `queued_ns` that reads spent waiting.
     pub read_queued_ns: u64,
+    /// Reads served straight from the device's file, not counted in
+    /// `commands`, and the time from planning each to queueing its
+    /// response, summed, in nanoseconds.
+    pub direct_reads: u64,
+    pub direct_ns: u64,
+    /// Plain reads that went to the read workers because `direct_max`
+    /// direct reads were in flight on their connection.
+    pub direct_full: u64,
+    /// Large reads that went to the read workers because other requests
+    /// were in flight (NBD).
+    pub direct_large: u64,
 }
 
 impl TargetStats {
@@ -130,6 +164,10 @@ impl TargetStats {
             queued_ns: self.queued_ns.wrapping_sub(earlier.queued_ns),
             reads: self.reads.wrapping_sub(earlier.reads),
             read_queued_ns: self.read_queued_ns.wrapping_sub(earlier.read_queued_ns),
+            direct_reads: self.direct_reads.wrapping_sub(earlier.direct_reads),
+            direct_ns: self.direct_ns.wrapping_sub(earlier.direct_ns),
+            direct_full: self.direct_full.wrapping_sub(earlier.direct_full),
+            direct_large: self.direct_large.wrapping_sub(earlier.direct_large),
         }
     }
 }
@@ -141,6 +179,9 @@ pub(crate) struct Counters {
     pub queued_ns: AtomicU64,
     pub reads: AtomicU64,
     pub read_queued_ns: AtomicU64,
+    pub direct_reads: AtomicU64,
+    pub direct_ns: AtomicU64,
+    pub direct_full: AtomicU64,
     pub wire: wire::WireCounters,
 }
 
@@ -205,6 +246,10 @@ impl Target {
             queued_ns: self.counters.queued_ns.load(Ordering::Relaxed),
             reads: self.counters.reads.load(Ordering::Relaxed),
             read_queued_ns: self.counters.read_queued_ns.load(Ordering::Relaxed),
+            direct_reads: self.counters.direct_reads.load(Ordering::Relaxed),
+            direct_ns: self.counters.direct_ns.load(Ordering::Relaxed),
+            direct_full: self.counters.direct_full.load(Ordering::Relaxed),
+            direct_large: 0,
         }
     }
 

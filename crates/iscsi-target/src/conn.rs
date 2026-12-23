@@ -3,8 +3,14 @@
 //! The reading thread parses PDUs, collects Data-Out, executes SCSI commands
 //! and hands everything it wants to send to a writer thread. Only the writer
 //! assigns StatSN, so status numbers always go out in order. A connection
-//! may share its session with others (see the `session` module).
+//! may share its session with others (see the `session` module). Reads the
+//! device can serve straight from a file skip the worker pools (see the
+//! `fast` module).
 
+mod fast;
+
+use crate::aio::Done;
+use crate::device::Piece;
 use crate::params::{self, Params};
 use crate::pdu::{self, op, reject, Bhs, RESERVED_TAG};
 use crate::scsi::{status, Outcome, Sense};
@@ -14,12 +20,13 @@ use crate::text;
 use crate::wire;
 use crate::{debug, info, trace, warn, Target};
 use aligned_buf::{AlignedBuf, BufPool};
-use std::collections::HashMap;
+use fast::Fast;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SendError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -153,8 +160,101 @@ impl Flow {
 /// for more responses: sending it keeps the connection busy for a while.
 const COALESCE_MAX_BYTES: usize = 256 * 1024;
 
-fn lock(flow: &Mutex<Flow>) -> MutexGuard<'_, Flow> {
-    flow.lock().unwrap_or_else(|e| e.into_inner())
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a finished command needs to come off the connection's books.
+#[derive(Clone)]
+struct Books {
+    target: Arc<Target>,
+    pool: Arc<BufPool>,
+    running: Arc<Running>,
+    seq: Arc<Seq>,
+    flow: Arc<Mutex<Flow>>,
+}
+
+impl Books {
+    /// Takes a command that ran on a pool, or was read directly, off the
+    /// books before its response goes out, so that the initiator may reuse
+    /// the ITT as soon as it sees the response. Returns the response, or
+    /// `None` if task management aborted the command (the response is then
+    /// dropped, and counts as sent); and the task management responses that
+    /// waited for this command last, to release once its response is queued.
+    fn finish(&self, itt: u32, out: Out) -> (Option<Out>, Vec<Arc<Fence>>) {
+        let (aborted, fences) = {
+            let mut tasks = self.running.lock();
+            let r = tasks.finished(itt);
+            self.seq.running.fetch_sub(1, Ordering::AcqRel);
+            r
+        };
+        if aborted {
+            self.drop_response(out);
+            lock(&self.flow).done(1, Instant::now());
+            return (None, fences);
+        }
+        (Some(out), fences)
+    }
+
+    /// Takes back the data buffer of a response that is not sent.
+    fn drop_response(&self, out: Out) {
+        if let Out::Scsi { data, .. } = out {
+            self.pool.put(data);
+        }
+    }
+}
+
+/// The sending side of the writer's channel. With direct reads the writer
+/// sleeps on their completion queue rather than on the channel, so a send,
+/// and the drop of a sender, wake it.
+struct Tx {
+    tx: Option<Sender<Out>>,
+    fast: Option<Arc<Fast>>,
+}
+
+impl Tx {
+    fn send(&self, out: Out) -> Result<(), SendError<Out>> {
+        let r = self.tx.as_ref().expect("a sender is only taken when dropped").send(out);
+        if let Some(f) = &self.fast {
+            f.poke();
+        }
+        r
+    }
+}
+
+impl Clone for Tx {
+    fn clone(&self) -> Self {
+        Tx { tx: self.tx.clone(), fast: self.fast.clone() }
+    }
+}
+
+impl Drop for Tx {
+    fn drop(&mut self) {
+        // The sender goes first, so that the writer, once woken, finds the
+        // channel closed when this was the last one.
+        drop(self.tx.take());
+        if let Some(f) = &self.fast {
+            f.poke();
+        }
+    }
+}
+
+/// The connection's direct reads, when the target serves reads that way and
+/// the device offers them.
+fn direct_reads(target: &Target, session_type: SessionType, peer: SocketAddr) -> Option<Arc<Fast>> {
+    if !target.config.direct_reads || session_type != SessionType::Normal || target.readers.is_none() {
+        return None;
+    }
+    match Fast::open(target.lun.device())? {
+        Ok(f) => {
+            debug!("{}: reads of cached data go straight to the cache file", peer);
+            Some(Arc::new(f))
+        }
+        Err(e) => {
+            warn!("{}: cannot open the cache file for direct reads; reads go through the worker pool: {}", peer, e);
+            None
+        }
+    }
 }
 
 /// The connection's socket as the reader sees it: counts the read calls.
@@ -247,7 +347,16 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
     };
     let pool = Arc::new(BufPool::new(64, 32 * 1024 * 1024));
     let flow = Arc::new(Mutex::new(Flow::default()));
+    let books = Books {
+        target: target.clone(),
+        pool: pool.clone(),
+        running: running.clone(),
+        seq: seq.clone(),
+        flow: flow.clone(),
+    };
+    let fast = direct_reads(&target, login.session_type, peer);
     let (tx, rx) = mpsc::channel::<Out>();
+    let tx = Tx { tx: Some(tx), fast: fast.clone() };
     let writer = Writer {
         w: SendQueue::new(stream.try_clone()?, target.config.send_chunk),
         stat_sn: login.stat_sn,
@@ -257,6 +366,10 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         pool: pool.clone(),
         target: target.clone(),
         flow: flow.clone(),
+        fast: fast.clone(),
+        books: books.clone(),
+        pending: VecDeque::new(),
+        done: Vec::new(),
     };
     let wh = std::thread::Builder::new().name("iscsi-writer".into()).spawn(move || writer.run(rx))?;
 
@@ -275,6 +388,8 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         arrived: Instant::now(),
         flow: flow.clone(),
         mcs,
+        fast: fast.clone(),
+        pieces: Vec::new(),
     };
     let res = ffp.run(&mut rd);
     if let Err(e) = &res {
@@ -302,6 +417,11 @@ pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
         Ok(Err(e)) => debug!("{}: writer stopped: {}", peer, e),
         Err(_) => warn!("{}: writer thread panicked", peer),
         Ok(Ok(())) => {}
+    }
+    if let Some(f) = &fast {
+        // The writer may have left with direct reads in flight (after a
+        // send error, or a logout); their buffers must outlive them.
+        f.drain(&books);
     }
     let _ = stream.shutdown(Shutdown::Both);
     info!("{}: connection closed", peer);
@@ -762,7 +882,7 @@ struct Ffp {
     session_type: SessionType,
     seq: Arc<Seq>,
     pool: Arc<BufPool>,
-    tx: Sender<Out>,
+    tx: Tx,
     pending: HashMap<u32, Pending>,
     next_ttt: u32,
     local: SocketAddr,
@@ -772,6 +892,10 @@ struct Ffp {
     flow: Arc<Mutex<Flow>>,
     /// Set in a session that may have several connections.
     mcs: Option<Mcs>,
+    /// The connection's direct reads, if it has them.
+    fast: Option<Arc<Fast>>,
+    /// Scratch space for the pieces of a direct read.
+    pieces: Vec<Piece>,
 }
 
 fn nanos(d: Duration) -> u64 {
@@ -1157,33 +1281,33 @@ impl Ffp {
             return;
         }
         self.seq.running.fetch_add(1, Ordering::AcqRel);
-        let (target, pool, running, seq, tx, cdb) =
-            (self.target.clone(), self.pool.clone(), self.running.clone(), self.seq.clone(), self.tx.clone(), *cdb);
-        let flow = self.flow.clone();
         let reads = reads_medium(cdb[0]);
+        if let (true, true, Some(fast)) = (reads, is_read, &self.fast) {
+            let max = self.target.config.direct_max;
+            if max > 0 && fast.jobs() >= max {
+                // This connection's threads have enough to do: the
+                // workers read in parallel.
+                self.target.counters.direct_full.fetch_add(1, Ordering::Relaxed);
+            } else if fast.start(&self.target, &self.pool, itt, lun, cdb, edtl, ready, &mut self.pieces) {
+                return;
+            }
+        }
+        let books = Books {
+            target: self.target.clone(),
+            pool: self.pool.clone(),
+            running: self.running.clone(),
+            seq: self.seq.clone(),
+            flow: self.flow.clone(),
+        };
+        let (tx, cdb) = (self.tx.clone(), *cdb);
         let workers = if reads { &self.target.readers } else { &self.target.workers };
         let workers = workers.as_ref().expect("checked above");
         let handed = Instant::now();
         workers.spawn(move || {
             let started = Instant::now();
-            let out = catch_unwind(AssertUnwindSafe(|| {
-                execute(&target, &pool, itt, lun, &cdb, &dout, is_read, edtl, None, ready)
-            }))
-            .unwrap_or_else(|_| {
-                crate::error!("command {:02x?} panicked", &cdb[..10]);
-                scsi_out(
-                    itt,
-                    lun,
-                    Outcome::check(Sense::INTERNAL_TARGET_FAILURE),
-                    AlignedBuf::new(),
-                    is_read,
-                    edtl,
-                    (0, 0),
-                    ready,
-                )
-            });
-            pool.put(dout);
-            let c = &target.counters;
+            let out = run_command(&books.target, &books.pool, itt, lun, &cdb, &dout, is_read, edtl, ready);
+            books.pool.put(dout);
+            let c = &books.target.counters;
             let queued = nanos(started - handed);
             c.commands.fetch_add(1, Ordering::Relaxed);
             c.queued_ns.fetch_add(queued, Ordering::Relaxed);
@@ -1192,20 +1316,8 @@ impl Ffp {
                 c.reads.fetch_add(1, Ordering::Relaxed);
                 c.read_queued_ns.fetch_add(queued, Ordering::Relaxed);
             }
-            // Forget the task before its response goes out, so the initiator
-            // may reuse the ITT as soon as it sees the response.
-            let (aborted, fences) = {
-                let mut tasks = running.lock();
-                let r = tasks.finished(itt);
-                seq.running.fetch_sub(1, Ordering::AcqRel);
-                r
-            };
-            if aborted {
-                if let Out::Scsi { data, .. } = out {
-                    pool.put(data);
-                }
-                lock(&flow).done(1, Instant::now());
-            } else {
+            let (out, fences) = books.finish(itt, out);
+            if let Some(out) = out {
                 let _ = tx.send(out);
             }
             // Task management responses that waited for this command last.
@@ -1501,6 +1613,28 @@ fn execute(
     scsi_out(itt, lun, outcome, din, is_read, edtl, residual, ready)
 }
 
+/// Runs a command on a worker thread: [`execute`], with a panic turned
+/// into a CHECK CONDITION.
+#[allow(clippy::too_many_arguments)]
+fn run_command(
+    target: &Target,
+    pool: &BufPool,
+    itt: u32,
+    lun: u64,
+    cdb: &[u8; 16],
+    dout: &[u8],
+    is_read: bool,
+    edtl: u32,
+    ready: Instant,
+) -> Out {
+    catch_unwind(AssertUnwindSafe(|| execute(target, pool, itt, lun, cdb, dout, is_read, edtl, None, ready)))
+        .unwrap_or_else(|_| {
+            crate::error!("command {:02x?} panicked", &cdb[..10]);
+            let failure = Outcome::check(Sense::INTERNAL_TARGET_FAILURE);
+            scsi_out(itt, lun, failure, AlignedBuf::new(), is_read, edtl, (0, 0), ready)
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scsi_out(
     itt: u32,
@@ -1526,6 +1660,22 @@ struct Writer {
     pool: Arc<BufPool>,
     target: Arc<Target>,
     flow: Arc<Mutex<Flow>>,
+    /// The connection's direct reads, whose completions the writer collects.
+    fast: Option<Arc<Fast>>,
+    books: Books,
+    /// Responses of direct reads that have ended, to send.
+    pending: VecDeque<Out>,
+    /// Scratch space for completions.
+    done: Vec<Done>,
+}
+
+/// What [`Writer::next`] found.
+enum Next {
+    Msg(Out),
+    /// Nothing yet (when not waiting).
+    Empty,
+    /// The channel is closed and no direct read is left.
+    Closed,
 }
 
 impl Writer {
@@ -1540,15 +1690,26 @@ impl Writer {
     fn pump(&mut self, rx: &Receiver<Out>) -> io::Result<()> {
         // When each SCSI response of the batch being sent was ready to run.
         let mut ready: Vec<Instant> = Vec::new();
-        while let Ok(msg) = rx.recv() {
+        // When the last send ended, for the send gap.
+        let mut sent: Option<Instant> = None;
+        loop {
+            let msg = match self.next(rx, true) {
+                Next::Msg(m) => m,
+                Next::Empty => continue,
+                Next::Closed => return Ok(()),
+            };
             let start = Instant::now();
             let mut close = self.take(msg, &mut ready)?;
             if !close {
                 close = self.gather(rx, &mut ready, start)?;
             }
+            if let (false, Some(gap), Some(sent)) = (close, self.target.config.send_gap, sent) {
+                close = self.hold(rx, &mut ready, sent + gap)?;
+            }
             let pool = &self.pool;
             self.w.send(|b| pool.put(b))?;
             let now = Instant::now();
+            sent = Some(now);
             let wire = &self.target.counters.wire;
             wire.send.record(now - start);
             if !ready.is_empty() {
@@ -1563,7 +1724,64 @@ impl Writer {
                 return Ok(());
             }
         }
-        Ok(())
+    }
+
+    /// The next message to send: from the channel, or the response of a
+    /// direct read that has ended. With `block`, waits for one, sleeping on
+    /// the direct reads' completion queue when the connection has them.
+    fn next(&mut self, rx: &Receiver<Out>, block: bool) -> Next {
+        loop {
+            if let Some(m) = self.pending.pop_front() {
+                return Next::Msg(m);
+            }
+            let Some(fast) = self.fast.clone() else {
+                let r = if block { rx.recv().map_err(|_| TryRecvError::Disconnected) } else { rx.try_recv() };
+                return match r {
+                    Ok(m) => Next::Msg(m),
+                    Err(TryRecvError::Empty) => Next::Empty,
+                    Err(TryRecvError::Disconnected) => Next::Closed,
+                };
+            };
+            match rx.try_recv() {
+                Ok(m) => return Next::Msg(m),
+                // Direct reads still in flight are answered first, as the
+                // commands on the pools are.
+                Err(TryRecvError::Disconnected) if fast.jobs() == 0 => return Next::Closed,
+                Err(_) => {}
+            }
+            self.collect(&fast, None);
+            if !self.pending.is_empty() {
+                continue;
+            }
+            if !block {
+                return Next::Empty;
+            }
+            // Sleep until a read completes or a sender pokes: announce it,
+            // then look once more at what a poke would be about.
+            fast.sleep();
+            match rx.try_recv() {
+                Ok(m) => {
+                    fast.awake();
+                    return Next::Msg(m);
+                }
+                Err(TryRecvError::Disconnected) if fast.jobs() == 0 => {
+                    fast.awake();
+                    return Next::Closed;
+                }
+                Err(_) => {}
+            }
+            if !fast.has_posted() {
+                self.collect(&fast, Some(None));
+            }
+            fast.awake();
+        }
+    }
+
+    /// Ends the direct reads whose last piece has completed, waiting for a
+    /// completion first with `block`; their responses join `pending`.
+    fn collect(&mut self, fast: &Arc<Fast>, block: Option<Option<Duration>>) {
+        let pending = &mut self.pending;
+        fast.collect(&mut self.done, block, &self.books, &mut |out| pending.push_back(out));
     }
 
     /// Adds to the batch being sent the messages that are ready. With
@@ -1580,15 +1798,15 @@ impl Writer {
             None => None,
         };
         loop {
-            match rx.try_recv() {
-                Ok(m) => {
+            match self.next(rx, false) {
+                Next::Msg(m) => {
                     if self.take(m, ready)? {
                         return Ok(true);
                     }
                     continue;
                 }
-                Err(TryRecvError::Disconnected) => return Ok(false),
-                Err(TryRecvError::Empty) => {}
+                Next::Closed => return Ok(false),
+                Next::Empty => {}
             }
             let Some((until, n)) = wait_for else {
                 return Ok(false);
@@ -1598,6 +1816,33 @@ impl Writer {
             }
             std::hint::spin_loop();
         }
+    }
+
+    /// Keeps the batch until `until`, spinning, while the messages that are
+    /// ready join it: the send gap. A batch that holds 256 KiB, or grows to
+    /// it, goes at once. Returns true when the connection should close.
+    fn hold(&mut self, rx: &Receiver<Out>, ready: &mut Vec<Instant>, until: Instant) -> io::Result<bool> {
+        let began = Instant::now();
+        if began >= until || self.w.len() >= COALESCE_MAX_BYTES {
+            return Ok(false);
+        }
+        let mut close = false;
+        while Instant::now() < until && self.w.len() < COALESCE_MAX_BYTES {
+            match self.next(rx, false) {
+                Next::Msg(m) => {
+                    if self.take(m, ready)? {
+                        close = true;
+                        break;
+                    }
+                }
+                // What is in the batch still goes; the next call finds
+                // the channel closed.
+                Next::Closed => break,
+                Next::Empty => std::hint::spin_loop(),
+            }
+        }
+        self.target.counters.wire.gap.record(began.elapsed());
+        Ok(close)
     }
 
     /// Takes a message from the reader or a worker into the batch, timing

@@ -135,6 +135,9 @@ pub struct WireCounters {
     /// From a command being ready to run (it has arrived, with all of its
     /// data) to its response having been handed to the socket.
     pub turnaround: Hist,
+    /// Waits before a send for the send gap since the previous one
+    /// (`TargetConfig::send_gap`).
+    pub gap: Hist,
     /// Read calls on the sockets.
     pub socket_reads: AtomicU64,
     /// SCSI command PDUs received.
@@ -148,6 +151,7 @@ impl WireCounters {
             writer_wait: self.writer_wait.snapshot(),
             send: self.send.snapshot(),
             turnaround: self.turnaround.snapshot(),
+            gap: self.gap.snapshot(),
             socket_reads: self.socket_reads.load(Ordering::Relaxed),
             scsi_pdus: self.scsi_pdus.load(Ordering::Relaxed),
         }
@@ -161,6 +165,7 @@ pub struct WireStats {
     pub writer_wait: HistSnap,
     pub send: HistSnap,
     pub turnaround: HistSnap,
+    pub gap: HistSnap,
     pub socket_reads: u64,
     pub scsi_pdus: u64,
 }
@@ -172,6 +177,7 @@ impl WireStats {
             writer_wait: self.writer_wait.since(&earlier.writer_wait),
             send: self.send.since(&earlier.send),
             turnaround: self.turnaround.since(&earlier.turnaround),
+            gap: self.gap.since(&earlier.gap),
             socket_reads: self.socket_reads.wrapping_sub(earlier.socket_reads),
             scsi_pdus: self.scsi_pdus.wrapping_sub(earlier.scsi_pdus),
         }
@@ -179,7 +185,7 @@ impl WireStats {
 
     /// One line part for a statistics line.
     pub fn describe(&self) -> String {
-        format!(
+        let mut s = format!(
             "{} commands in {} socket reads; pauses with nothing to do: {}; command to response sent: {}; \
              responses waiting for the writer: {}; send batches: {}",
             self.scsi_pdus,
@@ -188,7 +194,11 @@ impl WireStats {
             self.turnaround.describe(),
             self.writer_wait.describe(),
             self.send.describe()
-        )
+        );
+        if self.gap.count() > 0 {
+            s += &format!("; waits for the send gap: {}", self.gap.describe());
+        }
+        s
     }
 }
 

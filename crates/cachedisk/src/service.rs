@@ -6,7 +6,7 @@
 
 use crate::admin::parse_args;
 use crate::config::Config;
-use crate::drive::{Drive, NasLoginState};
+use crate::drive::Drive;
 use crate::drives::{config_arg, drive_of, split_command_line, Installed};
 use crate::events::{self, Alerts, Level};
 use crate::serve::{self, Cx, Host};
@@ -554,9 +554,10 @@ fn install(args: &[String]) -> Result<(), String> {
     }
     let s = Sc(h);
     let description = wide(format!(
-        "Serves the $disk drive {:?}: the NAS volume cached on {}. Stop it with cachedisk stop -c \"{}\" (it \
+        "Serves the $disk drive {:?}: the {} cached on {}. Stop it with cachedisk stop -c \"{}\" (it \
          refuses while a program has the drive open; Windows' own Stop is off for that reason).",
         cfg.name,
+        cfg.backend.noun(),
         cfg.cache_path.display(),
         config.display()
     ));
@@ -1008,7 +1009,7 @@ pub fn detach(args: &[String]) -> Result<(), String> {
                      written back when it starts again"
                 )),
                 None => {
-                    println!("Detached: everything is on the NAS, and the volume is released.");
+                    println!("Detached: everything is on the {}, and the volume is released.", cfg.backend.place());
                     Ok(())
                 }
             };
@@ -1018,8 +1019,9 @@ pub fn detach(args: &[String]) -> Result<(), String> {
         }
         if st.get("state").map(String::as_str) == Some("detaching") && last_print.elapsed() >= Duration::from_secs(5) {
             println!(
-                "  {} left to write back; NAS {}",
+                "  {} left to write back; {} {}",
                 st.get("detach_left").map_or("?", |s| s),
+                cfg.backend.place(),
                 st.get("nas").map_or("?", |s| s)
             );
             last_print = Instant::now();
@@ -1295,18 +1297,19 @@ fn service_body() -> Result<(), String> {
 /// The service around the served disk.
 struct ServiceHost {
     drive: Drive,
-    nas_login: NasLoginState,
     alerts: Alerts,
     served: bool,
+    /// Where the backend's volume is, for messages ("NAS").
+    place: &'static str,
 }
 
 impl ServiceHost {
     fn new(cfg: &Config) -> Result<ServiceHost, String> {
         Ok(ServiceHost {
             drive: Drive::new(cfg)?,
-            nas_login: NasLoginState::new(),
-            alerts: Alerts::new(),
+            alerts: Alerts::with_words(cfg.backend.noun(), cfg.backend.place()),
             served: false,
+            place: cfg.backend.place(),
         })
     }
 }
@@ -1317,7 +1320,7 @@ impl Host for ServiceHost {
     }
 
     fn waiting_for_nas(&mut self, cfg: &Config, _why: &str, normal: bool) -> Option<String> {
-        cfg.nas_login.as_ref().and_then(|login| self.nas_login.tick(login, normal))
+        cfg.backend.bring_up(normal)
     }
 
     fn state(&mut self, state: State) {
@@ -1376,7 +1379,7 @@ impl Host for ServiceHost {
         events::report(
             Level::Info,
             events::DETACHED,
-            "cachedisk detached: everything is on the NAS, and the volume is released",
+            &format!("cachedisk detached: everything is on the {}, and the volume is released", self.place),
         );
     }
 }

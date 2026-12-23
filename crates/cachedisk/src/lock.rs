@@ -1,9 +1,9 @@
-//! Keeps two cachedisk processes from using the same cache or NAS volume at
+//! Keeps two cachedisk processes from using the same cache or volume at
 //! once: each would overwrite the other's cache slots, or keep cached copies
 //! of blocks the other changed. The locks go away when the process ends,
 //! however it ends.
 
-use crate::config::{Config, NasSource};
+use crate::config::Config;
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -34,15 +34,20 @@ pub fn lock_cache(cfg: &Config) -> Result<Lock, String> {
     lock_file(&cfg.cache_path).map_err(|e| lock_error(&what, e))
 }
 
-/// Locks the NAS volume.
-pub fn lock_nas(cfg: &Config) -> Result<Lock, String> {
-    match &cfg.nas {
-        NasSource::Path { path, .. } => {
-            let what = format!("the NAS volume {}", path.display());
-            lock_file(path).map_err(|e| lock_error(&what, e))
-        }
-        NasSource::Serial(serial) => lock_name(serial),
-    }
+/// Locks the drive's volume, as its backend does.
+pub fn lock_volume(cfg: &Config) -> Result<Lock, String> {
+    cfg.backend.lock()
+}
+
+/// Locks a volume that is a file (`what` names it in messages).
+pub(crate) fn lock_path(path: &Path, what: &str) -> Result<Lock, String> {
+    lock_file(path).map_err(|e| lock_error(what, e))
+}
+
+/// Locks the NAS volume with this serial number (the iSCSI backend's lock,
+/// whose name stays what it was before the rename).
+pub(crate) fn lock_name(serial: &str) -> Result<Lock, String> {
+    lock_named("nasdisk-nas", serial, &format!("the NAS volume {serial}"))
 }
 
 fn lock_error(what: &str, e: io::Error) -> String {
@@ -70,15 +75,15 @@ fn lock_file(path: &Path) -> io::Result<Lock> {
     Ok(Lock { _inner: f })
 }
 
-/// A lock file for the NAS volume with this serial number (the volume has
-/// no file of its own here), in /run/lock where it exists (shared by every
-/// user and kept out of systemd's private /tmp), else in /tmp; on macOS in
-/// /var/tmp, since macOS deletes what /tmp has not read for three days, a
-/// held lock file too.
+/// A lock for a volume that has no file of its own here, named `prefix-`
+/// and the letters and digits of `key`: a lock file in /run/lock where it
+/// exists (shared by every user and kept out of systemd's private /tmp),
+/// else in /tmp; on macOS in /var/tmp, since macOS deletes what /tmp has
+/// not read for three days, a held lock file too.
 #[cfg(unix)]
-fn lock_name(serial: &str) -> Result<Lock, String> {
+pub(crate) fn lock_named(prefix: &str, key: &str, what: &str) -> Result<Lock, String> {
     use std::os::unix::fs::OpenOptionsExt;
-    let clean: String = serial.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
+    let clean: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
     let dir = if cfg!(target_os = "macos") {
         Path::new("/private/var/tmp")
     } else if Path::new("/run/lock").is_dir() {
@@ -86,8 +91,7 @@ fn lock_name(serial: &str) -> Result<Lock, String> {
     } else {
         Path::new("/tmp")
     };
-    let path = dir.join(format!("nasdisk-nas-{clean}.lock"));
-    let what = format!("the NAS volume {serial}");
+    let path = dir.join(format!("{prefix}-{clean}.lock"));
     // Created readable by all, so that any user's cachedisk can lock it; a
     // file someone else made is opened without O_CREAT, which a sticky
     // directory refuses (fs.protected_regular).
@@ -98,7 +102,7 @@ fn lock_name(serial: &str) -> Result<Lock, String> {
             Err(e) => return Err(format!("cannot create the lock file {}: {e}", path.display())),
         }
     }
-    lock_file(&path).map_err(|e| lock_error(&what, e))
+    lock_file(&path).map_err(|e| lock_error(what, e))
 }
 
 #[cfg(windows)]
@@ -186,26 +190,25 @@ fn lock_file(path: &Path) -> io::Result<Lock> {
     Ok(Lock { _inner: Inner::File(f) })
 }
 
-/// A machine-wide named mutex for the NAS disk with this serial number:
-/// the disk has no file to lock.
+/// A machine-wide named mutex for a volume that has no file to lock,
+/// named `prefix-` and the letters and digits of `key`.
 #[cfg(windows)]
-fn lock_name(serial: &str) -> Result<Lock, String> {
+pub(crate) fn lock_named(prefix: &str, key: &str, what: &str) -> Result<Lock, String> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
-    let clean: String = serial.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let name: Vec<u16> =
-        std::ffi::OsStr::new(&format!("Global\\nasdisk-nas-{clean}")).encode_wide().chain([0]).collect();
+    let clean: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let name: Vec<u16> = std::ffi::OsStr::new(&format!("Global\\{prefix}-{clean}")).encode_wide().chain([0]).collect();
     // SAFETY: a NUL-terminated name and default security.
     let h = unsafe { ffi::CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     // SAFETY: reads the calling thread's last error.
     let err = unsafe { ffi::GetLastError() };
     if h.is_null() {
-        return Err(format!("cannot lock the NAS volume {serial}: {}", io::Error::from_raw_os_error(err as i32)));
+        return Err(format!("cannot lock {what}: {}", io::Error::from_raw_os_error(err as i32)));
     }
     // SAFETY: h is a new handle that nothing else owns.
     let owned = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(h) };
     if err == ffi::ERROR_ALREADY_EXISTS {
-        return Err(busy(&format!("the NAS volume {serial}")));
+        return Err(busy(what));
     }
     Ok(Lock { _inner: Inner::Mutex(owned) })
 }

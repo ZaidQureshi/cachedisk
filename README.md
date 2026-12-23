@@ -47,6 +47,10 @@ the size.
 - **Rides out NAS reboots and network drops**: cached reads and writes keep
   working, and the drive picks the NAS up again when it returns.
 - **TRIM all the way to the NAS**, so deleted files free pool space.
+- **No NAS needed**: a drive can also keep its data on a partition of a
+  big, slow disk in the same computer, or on any NBD server. Where a drive's
+  data lives is a [backend](docs/backends.md), and adding another is one
+  module of the program.
 - **An app** to set drives up, mount, resize and remove them (Windows; on
   Linux and macOS it lists, mounts and unmounts), and a command line for
   everything.
@@ -155,7 +159,9 @@ Full tables, latencies and how to run the same tests:
                                                                            ▼
                        cachedisk serve: the same engine on every system
                          ├─ SSD write log + read cache (file or partition)
-                         └─ NAS: an iSCSI volume on TrueNAS (a sparse zvol)
+                         └─ the volume, by its backend: an iSCSI volume on a
+                            NAS (a sparse zvol on TrueNAS), a partition of
+                            another disk, or an NBD server's export
 ```
 
 On Windows, \$disk reaches the NAS volume through Windows' own iSCSI
@@ -188,6 +194,13 @@ Windows the loopback target listens on 127.0.0.1 only.
 | Guide | [docs/install.md](docs/install.md) | [docs/linux.md](docs/linux.md) | [docs/macos.md](docs/macos.md) |
 
 Only TrueNAS has been tested as the NAS.
+
+The NAS volume is one backend of several: a drive's data can also live in
+a partition of another disk of the same computer, a big hard disk behind
+a small SSD ([docs/disk.md](docs/disk.md)), or on an export of any NBD
+server, such as nbdkit or qemu-nbd ([docs/nbd.md](docs/nbd.md)).
+[docs/backends.md](docs/backends.md) lists the backends and shows how to
+write another.
 
 ## Install
 
@@ -364,6 +377,14 @@ the disk \$disk serves has the vendor `CACHEDSK` (`NASDISK` for drives set
 up before \$disk was renamed) and a serial number derived from the
 volume's UUID, and the trial scripts identify disks by vendor, serial
 number and size and refuse to touch anything else.
+
+A drive on a disk of the same computer lives in a partition of
+\$disk's own type (`1CBECC3D-430E-450E-B7CC-65076847DD58`), which no
+system mounts, and is found by that partition's unique GUID. Setup never
+offers the disk the computer runs from, refuses a disk in use (a mounted
+file system, swap, LVM, RAID or encryption), and makes partitions with
+the system's own tools; on Windows \$disk writes to the disk only inside
+the partition.
 
 Share each NAS volume with one computer only: two computers using the same
 volume destroy its contents.

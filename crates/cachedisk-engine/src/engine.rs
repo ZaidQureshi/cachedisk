@@ -23,6 +23,11 @@
 //! need blocks another read is filling wait for that fill instead of
 //! fetching the same data again.
 //!
+//! A read whose every block is in the read cache can also be planned with
+//! [`Engine::plan_hits`] and read from the SSD by the caller itself, with
+//! its own asynchronous I/O, then ended with [`Engine::finish_hits`]; its
+//! lines stay pinned in between, as they do during [`Engine::read`].
+//!
 //! # Persistence
 //!
 //! A clean shutdown saves the cache map after flushing the SSD, and the next
@@ -42,6 +47,7 @@ use crate::link::{fault_error, Class, Due, Fault, FixedNas, LinkOptions, LinkSta
 use crate::log::{self, Entry, Header, Kind, Ring, LOG_ALIGN, MAX_RECORD_DATA, RECORD_HEADER};
 use crate::storage::Storage;
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -62,6 +68,9 @@ const MIB: u64 = 1 << 20;
 /// A cache flush this slow is logged: every write that waits for a flush
 /// (a COMMIT, a FUA write) waits that long.
 const SLOW_CACHE_FLUSH: Duration = Duration::from_secs(2);
+/// How long `close` waits for the reads planned with [`Engine::plan_hits`]
+/// to be finished before it goes on without them.
+const HITS_WAIT: Duration = Duration::from_secs(10);
 
 /// The virtual disk's logical block size: all I/O is a multiple of it.
 pub const LOGICAL_BLOCK: u64 = 512;
@@ -117,6 +126,24 @@ pub struct Options {
     /// How often the background thread reads the volume header back to
     /// check that the volume is still the one attached (zero: never).
     pub nas_check_interval: Duration,
+    /// What the engine's messages call the volume and the place it is on.
+    pub names: Names,
+}
+
+/// What messages call the volume and the place it is on, as its backend
+/// names them: "the NAS did not answer", "the disk partition is blank".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Names {
+    /// The place: "NAS", "disk", "NBD server".
+    pub place: &'static str,
+    /// The volume: "NAS volume", "disk partition", "NBD export".
+    pub noun: &'static str,
+}
+
+impl Default for Names {
+    fn default() -> Self {
+        Names { place: "NAS", noun: "NAS volume" }
+    }
 }
 
 impl Default for Options {
@@ -139,6 +166,7 @@ impl Default for Options {
             nas_fail_fast: Duration::from_secs(120),
             nas_probe_interval: Duration::from_secs(1),
             nas_check_interval: Duration::from_secs(10),
+            names: Names::default(),
         }
     }
 }
@@ -301,6 +329,9 @@ counters! {
     /// written to the SSD (also in `fill_bytes`).
     prefetch_nas_bytes,
     prefetch_fill_bytes,
+    /// Of `read_ops`, the reads planned with [`Engine::plan_hits`] and read
+    /// from the SSD by the caller.
+    direct_reads,
 }
 
 /// The write log's state (all zero for a write-through cache).
@@ -419,6 +450,51 @@ struct Moved {
     failed: Vec<u64>,
 }
 
+/// One piece of a read planned with [`Engine::plan_hits`]: `len` bytes at
+/// `dev_off` on the cache device are the bytes at `at` of the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HitPiece {
+    pub dev_off: u64,
+    pub at: usize,
+    pub len: usize,
+}
+
+/// How a read planned with [`Engine::plan_hits`] ended.
+#[derive(Debug)]
+pub enum HitEnd {
+    /// Every piece was read.
+    Read,
+    /// A piece could not be read. The planned blocks are dropped from the
+    /// cache, so that the request, made again with [`Engine::read`], gets
+    /// them from the NAS.
+    Failed(io::Error),
+    /// The data is not needed any more (its connection went away).
+    Dropped,
+}
+
+/// A read whose every block is in the read cache, planned with
+/// [`Engine::plan_hits`]. Its lines stay pinned until it is given to
+/// [`Engine::finish_hits`], which must happen exactly once.
+#[must_use = "a planned read must be ended with Engine::finish_hits"]
+#[derive(Debug)]
+pub struct HitPlan {
+    off: u64,
+    bytes: u64,
+    /// The pinned slots, and the blocks the read takes from each.
+    slots: Vec<(u32, u64)>,
+    pieces: u32,
+    started: Instant,
+}
+
+impl Drop for HitPlan {
+    fn drop(&mut self) {
+        // finish_hits takes the slots.
+        if !std::thread::panicking() {
+            debug_assert!(self.slots.is_empty(), "a planned cache read was never finished");
+        }
+    }
+}
+
 enum Order<'a> {
     Shared(#[allow(dead_code)] RwLockReadGuard<'a, ()>),
     Exclusive(#[allow(dead_code)] RwLockWriteGuard<'a, ()>),
@@ -474,6 +550,9 @@ struct LogState {
     tail: u64,
     /// Records reads are using: start -> count.
     pins: BTreeMap<u64, u32>,
+    /// Writers whose record is written but waits for an earlier one, by the
+    /// end of their record (see [`LogState::released`]).
+    order_waiters: BTreeMap<u64, Arc<Waiter>>,
     /// `close` has begun: writes waiting for space give up.
     closing: bool,
     /// The writeback thread should exit.
@@ -484,6 +563,29 @@ impl LogState {
     fn advance_complete(&mut self) {
         let first_busy = self.in_flight.keys().next().copied().unwrap_or(self.head);
         self.complete = first_busy.min(self.broken.unwrap_or(u64::MAX));
+    }
+
+    /// Takes the writers waiting for log order that may go now: those whose
+    /// record is complete, and those that can never be (after a failure),
+    /// with what each gets. Wake them once the engine lock is released.
+    fn released(&mut self) -> Vec<(Arc<Waiter>, io::Result<u64>)> {
+        if self.order_waiters.is_empty() {
+            return Vec::new();
+        }
+        let (complete, broken) = (self.complete, self.broken);
+        let mut out = Vec::new();
+        self.order_waiters.retain(|&end, w| {
+            let r = if end <= complete {
+                Ok(end)
+            } else if broken.is_some_and(|b| b < end) {
+                Err(broken_error())
+            } else {
+                return true;
+            };
+            out.push((w.clone(), r));
+            false
+        });
+        out
     }
 
     /// Moves the tail up to the verified point, as far as pinned records
@@ -505,6 +607,8 @@ struct State {
     dirty: DirtyMap,
     log: LogState,
     wb: writeback::Writeback,
+    /// Reads planned with [`Engine::plan_hits`] and not yet finished.
+    hits: u64,
 }
 
 /// An SSD cache in front of a NAS volume.
@@ -521,6 +625,8 @@ pub struct Engine {
     state: Mutex<State>,
     /// A fill finished.
     filled: Condvar,
+    /// The last read planned with [`Engine::plan_hits`] was finished.
+    hits_done: Condvar,
     /// Log space was freed, or `close` began.
     space: Condvar,
     /// Log records completed, an SSD flush finished, or writeback should
@@ -550,6 +656,42 @@ pub struct Engine {
     /// [`Engine::set_keep_reads`]).
     keep_reads: AtomicBool,
     opts: Options,
+}
+
+/// Where a writer waits for the records before its own: one per thread,
+/// reused, as a thread appends one record at a time.
+#[derive(Default)]
+struct Waiter {
+    done: Mutex<Option<io::Result<u64>>>,
+    cv: Condvar,
+}
+
+impl Waiter {
+    fn wait(&self) -> io::Result<u64> {
+        let mut d = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(r) = d.take() {
+                return r;
+            }
+            d = self.cv.wait(d).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn wake(&self, r: io::Result<u64>) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        self.cv.notify_one();
+    }
+}
+
+thread_local! {
+    static WAITER: Arc<Waiter> = Arc::new(Waiter::default());
+}
+
+/// Wakes writers taken with [`LogState::released`].
+fn release(waiters: Vec<(Arc<Waiter>, io::Result<u64>)>) {
+    for (w, r) in waiters {
+        w.wake(r);
+    }
 }
 
 fn closed_error() -> io::Error {
@@ -654,7 +796,7 @@ impl Engine {
         let nas = device.open()?;
         let nas_sector = nas.sector_size() as u64;
         if !nas_sector.is_power_of_two() || !(512..=4096).contains(&nas_sector) {
-            return Err(invalid(format!("NAS sector size {nas_sector} is not supported")));
+            return Err(invalid(format!("the {}'s sector size {nas_sector} is not supported", opts.names.noun)));
         }
         let unit = opts.fetch_unit as u64;
         if unit % 4096 != 0 || unit == 0 || LINE % unit != 0 {
@@ -668,10 +810,14 @@ impl Engine {
         }
 
         let probe = nas.clone();
-        let read = crate::link::with_deadline(opts.nas_wait, move || format::read_image(&*probe))
-            .ok_or_else(|| fault_error(Fault::NasWaiting, "the NAS did not answer when its volume header was read"))?;
+        let read = crate::link::with_deadline(opts.nas_wait, move || format::read_image(&*probe)).ok_or_else(|| {
+            fault_error(
+                Fault::NasWaiting,
+                format!("the {} did not answer when its volume header was read", opts.names.place),
+            )
+        })?;
         let (image, image_copy) = match read? {
-            ImageState::Blank => return Err(invalid("the NAS volume is blank; format it first")),
+            ImageState::Blank => return Err(invalid(format!("the {} is blank; format it first", opts.names.noun))),
             ImageState::Formatted { header, copy } => (header, copy),
         };
         let fits = image.data_offset.checked_add(image.virtual_size).is_some_and(|e| e <= nas.size());
@@ -822,6 +968,7 @@ impl Engine {
             probe_interval: opts.nas_probe_interval,
             check_interval: opts.nas_check_interval,
             write_back,
+            names: opts.names,
         };
         let link = NasLink::new(device, nas, image, image_copy, link_opts);
         let (cache_uuid, log_tail) = (sb.cache_uuid, sb.log_tail);
@@ -881,8 +1028,9 @@ impl Engine {
             unit_blocks: (unit >> BLOCK_SHIFT) as u32,
             image: img,
             sb: Mutex::new(sb),
-            state: Mutex::new(State { index, dirty, log: logst, wb }),
+            state: Mutex::new(State { index, dirty, log: logst, wb, hits: 0 }),
             filled: Condvar::new(),
+            hits_done: Condvar::new(),
             space: Condvar::new(),
             progress: Condvar::new(),
             order: RwLock::new(()),
@@ -1042,6 +1190,147 @@ impl Engine {
 
     fn slot_offset(&self, slot: u32, block: u64) -> u64 {
         self.ssd_data + slot as u64 * LINE + (block << BLOCK_SHIFT)
+    }
+
+    /// A new handle on the cache device for reading the pieces of reads
+    /// planned with [`Engine::plan_hits`] (see [`Storage::reader`]), or
+    /// `None` when the cache device is not a file.
+    pub fn cache_reader(&self) -> Option<io::Result<File>> {
+        self.ssd.reader()
+    }
+
+    /// Plans a read of `len` bytes at `off` that the read cache holds
+    /// entirely, for a caller that reads the cache device itself (with
+    /// [`Engine::cache_reader`] and I/O of its own): pins the lines and
+    /// puts in `pieces` where the request's bytes are on the cache device,
+    /// adjacent pieces merged. `None` when the read is not such a read: not
+    /// in whole 4 KiB blocks, beyond the end of the disk, with a block
+    /// missing from the cache or being filled, with data in the write log,
+    /// or after [`Engine::close`]; [`Engine::read`] serves those.
+    ///
+    /// The caller reads every piece, then gives the plan to
+    /// [`Engine::finish_hits`], also when it gives up. A write that overlaps
+    /// the read while it is in flight may or may not be seen, as with
+    /// [`Engine::read`].
+    pub fn plan_hits(&self, off: u64, len: u64, pieces: &mut Vec<HitPiece>) -> Option<HitPlan> {
+        pieces.clear();
+        let block = 1u64 << BLOCK_SHIFT;
+        let end = off.checked_add(len)?;
+        if len == 0 || off % block != 0 || len % block != 0 || end > self.virtual_size {
+            return None;
+        }
+        let started = Instant::now();
+        // close() waits for the plans counted in `hits` once it has closed
+        // the gate; a plan is counted before the gate is let go. Once close()
+        // has begun, try_read fails at once: a plan never waits for it.
+        let Ok(gate) = self.gate.try_read() else { return None };
+        if *gate {
+            return None;
+        }
+        let (first, last) = (off >> LINE_SHIFT, (end - 1) >> LINE_SHIFT);
+        let mut st = self.lock();
+        let st = &mut *st;
+        if self.wlog.is_some() && st.dirty.overlaps(off, end) {
+            return None;
+        }
+        let idx = &mut st.index;
+        // As plan_read decides for a read whose every block is a hit, but
+        // all lines are checked before any is pinned.
+        let mut slots = Vec::with_capacity((last - first + 1) as usize);
+        for line in first..=last {
+            let need = block_mask(line, off, end);
+            if idx.busy(line).is_some_and(|b| b.filling & need != 0) {
+                return None;
+            }
+            let s = idx.lookup(line)?;
+            if idx.slot(s).valid & need != need {
+                return None;
+            }
+            slots.push((s, need));
+        }
+        let keep = self.keep_reads.load(Relaxed);
+        for (line, &(s, need)) in (first..=last).zip(&slots) {
+            idx.pin(s);
+            idx.touch(s, need);
+            if keep {
+                idx.keep(s);
+            }
+            // `need` is one run of blocks: the request is contiguous.
+            let b0 = need.trailing_zeros() as u64;
+            let n = need.count_ones() as u64;
+            let dev_off = self.slot_offset(s, b0);
+            let at = ((line << LINE_SHIFT) + (b0 << BLOCK_SHIFT) - off) as usize;
+            let len = (n << BLOCK_SHIFT) as usize;
+            match pieces.last_mut() {
+                Some(p) if p.dev_off + p.len as u64 == dev_off => p.len += len,
+                _ => pieces.push(HitPiece { dev_off, at, len }),
+            }
+        }
+        st.hits += 1;
+        drop(gate);
+        Some(HitPlan { off, bytes: len, slots, pieces: pieces.len() as u32, started })
+    }
+
+    /// Ends a read planned with [`Engine::plan_hits`]: unpins its lines and
+    /// counts it. A failed read drops the planned blocks from the cache.
+    pub fn finish_hits(&self, mut plan: HitPlan, end: HitEnd) {
+        let slots = std::mem::take(&mut plan.slots);
+        let took = nanos(plan.started);
+        {
+            let mut st = self.lock();
+            for &(s, need) in &slots {
+                if let HitEnd::Failed(_) = end {
+                    st.index.drop_blocks(s, need);
+                }
+                st.index.unpin(s);
+            }
+            st.hits -= 1;
+            if st.hits == 0 {
+                self.hits_done.notify_all();
+            }
+        }
+        match end {
+            HitEnd::Read => {
+                let st = &self.st;
+                st.read_ops.fetch_add(1, Relaxed);
+                st.direct_reads.fetch_add(1, Relaxed);
+                st.read_bytes.fetch_add(plan.bytes, Relaxed);
+                st.read_ns.fetch_add(took, Relaxed);
+                st.hit_bytes.fetch_add(plan.bytes, Relaxed);
+                st.ssd_read_bytes.fetch_add(plan.bytes, Relaxed);
+                // The pieces were read at the same time: each took about as
+                // long as the whole read.
+                st.ssd_reads.fetch_add(plan.pieces as u64, Relaxed);
+                st.ssd_read_ns.fetch_add(took * plan.pieces as u64, Relaxed);
+            }
+            HitEnd::Failed(e) => {
+                self.st.ssd_read_errors.fetch_add(1, Relaxed);
+                self.warn(|| {
+                    format!(
+                        "cache read of {} bytes at {} of the disk failed, reading the {} instead: {e}",
+                        plan.bytes, plan.off, self.opts.names.place
+                    )
+                });
+            }
+            HitEnd::Dropped => {}
+        }
+    }
+
+    /// Waits, up to [`HITS_WAIT`], for the reads planned with
+    /// [`Engine::plan_hits`] to be finished (`close`, with the gate closed).
+    fn wait_for_hits(&self) {
+        let deadline = Instant::now() + HITS_WAIT;
+        let mut st = self.lock();
+        while st.hits > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                let n = st.hits;
+                drop(st);
+                self.warn(|| format!("{n} cache reads were still in flight at close; closing without them"));
+                return;
+            }
+            st = self.hits_done.wait_timeout(st, deadline - now).expect("cache engine lock poisoned").0;
+        }
     }
 
     /// Reads `buf.len()` bytes of the virtual disk at `off`. Both must be
@@ -1222,7 +1511,11 @@ impl Engine {
                     Err(e) => {
                         self.st.ssd_read_errors.fetch_add(1, Relaxed);
                         self.warn(|| {
-                            format!("cache read of {} bytes at {at} failed, reading the NAS instead: {e}", ve - vs)
+                            format!(
+                                "cache read of {} bytes at {at} failed, reading the {} instead: {e}",
+                                ve - vs,
+                                self.opts.names.place
+                            )
                         });
                         moved.failed[i] |= bits(b0, b1);
                         self.nas_read(cs, dst, due)?;
@@ -1483,7 +1776,7 @@ impl Engine {
                 if gone || now >= deadline {
                     let why = match link.state {
                         LinkState::Up => "writeback has not freed space in time".to_string(),
-                        _ => format!("the NAS is not reachable ({})", link.reason),
+                        _ => format!("the {} is not reachable ({})", self.opts.names.place, link.reason),
                     };
                     let fault = if gone { Fault::NasDown } else { Fault::NasWaiting };
                     return Err(fault_error(fault, format!("the write log is full: {why}")));
@@ -1519,7 +1812,16 @@ impl Engine {
         h.encode(&mut buf);
         let r = cfg.ring.write(&*self.ssd, lsn, &buf);
         drop(buf);
-        {
+        // Writes complete in log order. Recovery replays only the unbroken
+        // start of the log, and if this process dies while Windows keeps
+        // running, Windows still counts on every write it was told had
+        // completed, flushed or not. So a record is acknowledged only once
+        // every record before it is on the device too. A writer that has
+        // to wait for that waits on its own: the writer that completes the
+        // records before it wakes it, and nobody else.
+        let rec_end = lsn + rec_len;
+        let me = WAITER.with(Arc::clone);
+        let (released, waits, broken) = {
             let mut st = self.lock();
             let st = &mut *st;
             st.log.in_flight.remove(&lsn);
@@ -1534,8 +1836,15 @@ impl Engine {
             }
             st.log.advance_complete();
             end_write(&mut st.index, off, end);
-        }
+            let broken = st.log.broken.is_some_and(|b| b < rec_end);
+            let waits = r.is_ok() && !broken && st.log.complete < rec_end;
+            if waits {
+                st.log.order_waiters.insert(rec_end, me.clone());
+            }
+            (st.log.released(), waits, broken)
+        };
         self.progress.notify_all();
+        release(released);
         if let Err(e) = r {
             self.st.ssd_write_errors.fetch_add(1, Relaxed);
             self.warn(|| format!("write log record at {lsn} failed; the log takes no more writes: {e}"));
@@ -1543,23 +1852,14 @@ impl Engine {
         }
         self.st.log_records.fetch_add(1, Relaxed);
         self.st.log_bytes.fetch_add(data.map_or(0, |d| d.len() as u64), Relaxed);
-        // Writes complete in log order. Recovery replays only the unbroken
-        // start of the log, and if this process dies while Windows keeps
-        // running, Windows still counts on every write it was told had
-        // completed, flushed or not. So a record is acknowledged only once
-        // every record before it is on the device too.
-        let end = lsn + rec_len;
-        let mut st = self.lock();
-        if st.log.complete < end {
-            self.st.log_order_waits.fetch_add(1, Relaxed);
-            while st.log.complete < end {
-                if st.log.broken.is_some_and(|b| b < end) {
-                    return Err(broken_error());
-                }
-                st = self.progress.wait(st).expect("cache engine lock poisoned");
-            }
+        if broken {
+            return Err(broken_error());
         }
-        Ok(end)
+        if waits {
+            self.st.log_order_waits.fetch_add(1, Relaxed);
+            return me.wait();
+        }
+        Ok(rec_end)
     }
 
     /// Closes the epoch and makes every record reserved so far durable.
@@ -1613,8 +1913,10 @@ impl Engine {
                 Err(e) => {
                     let d = st.log.durable;
                     st.log.broken = Some(st.log.broken.map_or(d, |b| b.min(d)));
+                    let released = st.log.released();
                     drop(st);
                     self.progress.notify_all();
+                    release(released);
                     self.warn(|| format!("cache flush failed; the log takes no more writes: {e}"));
                     return Err(cache_error("flushing the cache device failed", e));
                 }
@@ -1665,7 +1967,7 @@ impl Engine {
         if let Err(e) = r {
             self.st.trim_errors.fetch_add(1, Relaxed);
             if self.link.state() == LinkState::Up {
-                self.warn(|| format!("NAS trim of {} bytes at {} failed: {e}", a1 - a0, a0));
+                self.warn(|| format!("{} trim of {} bytes at {} failed: {e}", self.opts.names.place, a1 - a0, a0));
             }
         }
         Ok(())
@@ -1691,6 +1993,7 @@ impl Engine {
             return Ok(());
         }
         *closed = true;
+        self.wait_for_hits();
         self.stop_writeback();
         self.link.stop_monitor();
         let mut clean_generation = None;
@@ -1715,7 +2018,12 @@ impl Engine {
                 log_failed = Some(e);
             }
             if let Err(e) = self.final_verify() {
-                self.warn(|| format!("could not flush the NAS at close (writeback continues at the next start): {e}"));
+                self.warn(|| {
+                    format!(
+                        "could not flush the {} at close (writeback continues at the next start): {e}",
+                        self.opts.names.place
+                    )
+                });
             }
             let (verified, head) = {
                 let st = self.lock();
@@ -1874,7 +2182,7 @@ pub fn format_image(nas: &dyn Storage, p: &ImageParams) -> io::Result<ImageHeade
         )));
     }
     if nas.sector_size() as u64 > 4096 {
-        return Err(invalid("the NAS volume's sectors are larger than 4 KiB"));
+        return Err(invalid("the volume's sectors are larger than 4 KiB"));
     }
     if p.discard {
         nas.trim(IMAGE_DATA_OFFSET, size)?;

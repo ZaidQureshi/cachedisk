@@ -394,9 +394,13 @@ else
 fi
 (cd "$MNT" && exec setpriv --reuid="$UID1" --regid="$GID1" --init-groups sleep 300) &
 HOLDER=$!
-# Until it is sleep, the process is still root's shell or setpriv, which
-# the account's unmount cannot see.
-wait_for 5 sh -c "[ \"\$(cat /proc/$HOLDER/comm)\" = sleep ] && [ \"\$(readlink /proc/$HOLDER/cwd)\" = '$MNT' ]"
+# Ready once the process is sleep, run by $U1. Its folder is on the drive as
+# soon as the subshell has changed to it, but until setpriv has run sleep,
+# $U1 cannot read which folder the process is in (it is root's, then not
+# readable while its account changes), so $U1's unmount said "by a program
+# of another account?" instead of naming sleep.
+wait_for 5 sh -c "[ \"\$(readlink /proc/$HOLDER/cwd)\" = '$MNT' ] && [ \"\$(cat /proc/$HOLDER/comm)\" = sleep ] &&
+  [ \"\$(stat -c %u /proc/$HOLDER)\" = '$UID1' ]"
 run_as "$U1" "$EXE" unmount "$NAME" < /dev/null > "$OUT/unmount-busy.txt" 2>&1
 rc=$?
 if [ $rc != 0 ] && grep -q "in use at $MNT by sleep (process $HOLDER)" "$OUT/unmount-busy.txt" && mountpoint -q "$MNT" &&

@@ -32,7 +32,8 @@
 //! Without `--yes` it only says what it would do. The app runs it with
 //! `--pipe NAME`, after asking.
 
-use crate::config::{Config, NasSource};
+use crate::backend;
+use crate::config::Config;
 use crate::setup::{finish, no_keys, read_request, step};
 use std::ffi::OsString;
 use std::fs;
@@ -40,9 +41,14 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(windows)]
 use std::time::Duration;
 
-/// The settings that hold paths.
-const PATH_KEYS: [&str; 6] =
-    ["cache_path", "chap_secret_file", "nas_chap_secret_file", "status_path", "log_path", "nas_path"];
+/// The settings that hold paths, besides the backends' own (those with
+/// [`backend::Setting::path`]).
+const PATH_KEYS: [&str; 4] = ["cache_path", "chap_secret_file", "status_path", "log_path"];
+
+/// Whether the setting `key` holds a path.
+fn is_path_key(key: &str) -> bool {
+    PATH_KEYS.contains(&key) || backend::setting(key).is_some_and(|(_, s)| s.path)
+}
 
 /// The line that keeps a drive's names.
 const KEEP_NAMES: &str = "names = nasdisk  # set up before the rename: keeps the names other systems know it by";
@@ -205,13 +211,10 @@ fn moved(path: &Path, moves: &[Move]) -> Option<PathBuf> {
 }
 
 /// The paths of a drive's files, as its settings name them.
-fn paths_of(c: &Config) -> Vec<&Path> {
-    let mut out = vec![c.cache_path.as_path(), c.status_path.as_path(), c.log_path.as_path()];
-    out.extend(c.chap_secret_file.as_deref());
-    out.extend(c.nas_login.as_ref().and_then(|l| l.chap.as_ref()).map(|(_, f)| f.as_path()));
-    if let NasSource::Path { path, .. } = &c.nas {
-        out.push(path);
-    }
+fn paths_of(c: &Config) -> Vec<PathBuf> {
+    let mut out = vec![c.cache_path.clone(), c.status_path.clone(), c.log_path.clone()];
+    out.extend(c.chap_secret_file.clone());
+    out.extend(c.backend.paths());
     out
 }
 
@@ -228,7 +231,7 @@ fn rewrite(text: &str, moves: &[Move]) -> String {
         if let Some((k, v)) = setting.split_once('=') {
             let (k, v) = (k.trim(), v.trim());
             has_names |= k == "names";
-            if PATH_KEYS.contains(&k) && !v.is_empty() {
+            if is_path_key(k) && !v.is_empty() {
                 if let Some(to) = moved(Path::new(v), moves) {
                     let eq = setting.find('=').unwrap_or(0) + 1;
                     let start = eq + setting[eq..].find(v).unwrap_or(0);
@@ -338,8 +341,8 @@ fn plan(old: Vec<Old>, leftovers: os::Leftovers) -> Result<Plan, String> {
     }
     let mut folders: Vec<PathBuf> = Vec::new();
     for (o, conf_now, _, cfg) in &found {
-        let paths = [o.config.as_path(), conf_now.as_path()].into_iter().chain(paths_of(cfg));
-        for f in paths.filter_map(|p| old_folder(p, &roots)) {
+        let paths = [o.config.clone(), conf_now.clone()].into_iter().chain(paths_of(cfg));
+        for f in paths.filter_map(|p| old_folder(&p, &roots)) {
             if !folders.iter().any(|g| same_path(g, &f)) {
                 folders.push(f);
             }
@@ -354,8 +357,8 @@ fn plan(old: Vec<Old>, leftovers: os::Leftovers) -> Result<Plan, String> {
             .map_err(|e| format!("the new settings of {} would not work: {e}", o.name))?;
         // Every path where the move takes it, and the drive's own name.
         for (a, b) in paths_of(&cfg_now).into_iter().zip(paths_of(&cfg_new)) {
-            let want = moved(a, &moves).unwrap_or_else(|| a.to_path_buf());
-            if !same_path(&want, b) {
+            let want = moved(&a, &moves).unwrap_or_else(|| a.clone());
+            if !same_path(&want, &b) {
                 return Err(format!(
                     "cannot change the paths in {}: {} would become {}, not {}",
                     conf_now.display(),

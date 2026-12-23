@@ -381,6 +381,7 @@ impl Server {
             queued_ns: n.queued_ns.load(Relaxed),
             reads: n.reads.load(Relaxed),
             read_queued_ns: n.read_queued_ns.load(Relaxed),
+            ..TargetStats::default()
         }
     }
 

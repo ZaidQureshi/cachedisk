@@ -29,8 +29,8 @@ pub mod win;
 
 pub use engine::{
     create_cache, create_cache_with_log, discard_cache, format_image, pending_log, release_image, set_warning_sink,
-    CacheCount, DiscardReport, Engine, ImageParams, LogStats, OpenReport, Options, PendingLog, Prefetched, Stats, Step,
-    MAX_PREFETCH,
+    CacheCount, DiscardReport, Engine, HitEnd, HitPiece, HitPlan, ImageParams, LogStats, Names, OpenReport, Options,
+    PendingLog, Prefetched, Stats, Step, MAX_PREFETCH,
 };
 pub use format::Uuid;
 pub use index::IndexStats;

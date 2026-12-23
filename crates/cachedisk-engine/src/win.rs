@@ -46,6 +46,9 @@ const IOCTL_DISK_GET_DISK_ATTRIBUTES: u32 = 0x0007_00f0;
 const IOCTL_DISK_SET_DISK_ATTRIBUTES: u32 = 0x0007_c0f4;
 const IOCTL_DISK_UPDATE_DRIVE_SIZE: u32 = 0x0007_c0c8;
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = 0x0007_0050;
+const IOCTL_DISK_SET_DRIVE_LAYOUT_EX: u32 = 0x0007_c054;
+const IOCTL_DISK_UPDATE_PROPERTIES: u32 = 0x0007_0140;
 const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
 const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
 const STORAGE_DEVICE_PROPERTY: u32 = 0;
@@ -128,6 +131,7 @@ extern "system" {
     fn SetFileValidData(file: *mut c_void, length: i64) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn ReOpenFile(original: *mut c_void, access: u32, share: u32, flags: u32) -> *mut c_void;
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
     fn FindFirstVolumeW(name: *mut u16, len: u32) -> *mut c_void;
     fn FindNextVolumeW(find: *mut c_void, name: *mut u16, len: u32) -> i32;
@@ -342,6 +346,10 @@ pub(crate) struct OverlappedFile {
 }
 
 impl OverlappedFile {
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
     fn new(file: File) -> Self {
         // Completions need not signal the file handle itself: requests wait
         // on their own events. Best effort.
@@ -534,6 +542,25 @@ fn details(f: &File, number: u32, d: Descriptor) -> io::Result<DiskInfo> {
         offline: attrs & DISK_ATTRIBUTE_OFFLINE != 0,
         read_only: attrs & DISK_ATTRIBUTE_READ_ONLY != 0,
     })
+}
+
+/// Who made a disk and how it is connected.
+#[derive(Clone, Debug)]
+pub struct DiskIdentity {
+    pub vendor: String,
+    pub product: String,
+    /// The unit serial number (SCSI VPD page 0x80).
+    pub serial: String,
+    /// STORAGE_BUS_TYPE: NVMe 17, SATA 11, SAS 10, USB 7, iSCSI 9, ...
+    pub bus_type: u32,
+}
+
+/// A disk's vendor, product, serial number and bus, answered from what
+/// Windows kept when the disk arrived: the disk is sent nothing, so this
+/// never waits on a disk whose target is away. Needs no special rights.
+pub fn disk_identity(number: u32) -> io::Result<DiskIdentity> {
+    let d = descriptor(&open_query(number)?)?;
+    Ok(DiskIdentity { vendor: d.vendor, product: d.product, serial: d.serial, bus_type: d.bus_type })
 }
 
 /// Asks Windows about one physical disk. Needs no special rights.
@@ -791,6 +818,234 @@ pub fn update_disk_size(number: u32) -> io::Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------- drive layout --
+
+/// A partition table's style.
+pub const PARTITION_STYLE_MBR: u32 = 0;
+pub const PARTITION_STYLE_GPT: u32 = 1;
+pub const PARTITION_STYLE_RAW: u32 = 2;
+
+/// The layout's header (DRIVE_LAYOUT_INFORMATION_EX up to its first
+/// entry) and one entry (PARTITION_INFORMATION_EX), on 64-bit Windows.
+const LAYOUT_HEAD: usize = 48;
+const LAYOUT_ENTRY: usize = 144;
+
+/// A disk's partition table, as Windows read it.
+#[derive(Clone, Debug)]
+pub struct DriveLayout {
+    /// [`PARTITION_STYLE_MBR`], [`PARTITION_STYLE_GPT`] or
+    /// [`PARTITION_STYLE_RAW`] (no partition table).
+    pub style: u32,
+    /// GPT: the disk's GUID, as the table stores it. MBR: the disk's
+    /// signature in the first four bytes.
+    pub disk_id: [u8; 16],
+    /// GPT: the bytes partitions can use, from the first one.
+    pub usable_offset: u64,
+    pub usable_length: u64,
+    pub partitions: Vec<LayoutPartition>,
+}
+
+/// A partition in a [`DriveLayout`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutPartition {
+    /// Windows' number for it: `\\?\HarddiskNPartitionM`.
+    pub number: u32,
+    pub offset: u64,
+    pub length: u64,
+    /// GPT: the type GUID and the partition's unique GUID, as the table
+    /// stores them (the first three fields little-endian).
+    pub gpt_type: [u8; 16],
+    pub gpt_id: [u8; 16],
+    pub gpt_attributes: u64,
+    /// GPT: the partition's name.
+    pub name: String,
+    /// MBR: the partition type byte.
+    pub mbr_type: u8,
+}
+
+/// IOCTL_DISK_GET_DRIVE_LAYOUT_EX, as Windows returns it.
+fn layout_bytes(f: &File) -> io::Result<Vec<u8>> {
+    let mut size = LAYOUT_HEAD + LAYOUT_ENTRY * 16;
+    loop {
+        let mut b = vec![0u8; size];
+        match ioctl(f, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], &mut b) {
+            Ok(n) => {
+                b.truncate(n);
+                return Ok(b);
+            }
+            Err(e)
+                if matches!(e.raw_os_error(), Some(c) if c as u32 == ERROR_INSUFFICIENT_BUFFER || c as u32 == ERROR_MORE_DATA)
+                    && size < 1 << 20 =>
+            {
+                size *= 2
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn parse_layout(b: &[u8]) -> io::Result<DriveLayout> {
+    if b.len() < LAYOUT_HEAD {
+        return Err(io::Error::other(format!("the drive layout is {} bytes", b.len())));
+    }
+    let style = le32(b, 0);
+    let count = le32(b, 4) as usize;
+    let mut disk_id = [0u8; 16];
+    let (mut usable_offset, mut usable_length) = (0, 0);
+    match style {
+        PARTITION_STYLE_GPT => {
+            disk_id.copy_from_slice(&b[8..24]);
+            usable_offset = le64(b, 24);
+            usable_length = le64(b, 32);
+        }
+        PARTITION_STYLE_MBR => disk_id[..4].copy_from_slice(&b[8..12]),
+        _ => {}
+    }
+    let mut partitions = Vec::new();
+    for i in 0..count {
+        let at = LAYOUT_HEAD + LAYOUT_ENTRY * i;
+        let Some(e) = b.get(at..at + LAYOUT_ENTRY) else { break };
+        let length = le64(e, 16);
+        // An MBR layout lists its empty slots too.
+        if length == 0 {
+            continue;
+        }
+        let gpt = le32(e, 0) == PARTITION_STYLE_GPT;
+        let name: Vec<u16> =
+            e[72..144].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+        partitions.push(LayoutPartition {
+            number: le32(e, 24),
+            offset: le64(e, 8),
+            length,
+            gpt_type: if gpt { e[32..48].try_into().unwrap() } else { [0; 16] },
+            gpt_id: if gpt { e[48..64].try_into().unwrap() } else { [0; 16] },
+            gpt_attributes: if gpt { le64(e, 64) } else { 0 },
+            name: if gpt { String::from_utf16_lossy(&name) } else { String::new() },
+            mbr_type: if gpt { 0 } else { e[32] },
+        });
+    }
+    Ok(DriveLayout { style, disk_id, usable_offset, usable_length, partitions })
+}
+
+/// A disk's partition table. Needs no special rights, and sends the disk
+/// nothing (Windows answers from what it read).
+pub fn drive_layout(number: u32) -> io::Result<DriveLayout> {
+    parse_layout(&layout_bytes(&open_query(number)?)?)
+}
+
+/// Gives a GPT partition, found by its number and checked to be still at
+/// `offset` with type `gpt_type`, a new unique GUID and name: Windows
+/// rewrites the table, and leaves the disk's other partitions as they are
+/// (mounted ones stay mounted). Needs administrator rights.
+pub fn set_partition_id(
+    number: u32,
+    partition: u32,
+    offset: u64,
+    gpt_type: [u8; 16],
+    id: [u8; 16],
+    name: &str,
+) -> io::Result<()> {
+    let w: Vec<u16> = name.encode_utf16().collect();
+    if w.len() > 36 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a GPT partition name holds at most 36 characters"));
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(disk_path(number))?;
+    let mut b = layout_bytes(&f)?;
+    if b.len() < LAYOUT_HEAD || le32(&b, 0) != PARTITION_STYLE_GPT {
+        return Err(io::Error::other(format!("disk {number} has no GPT partition table")));
+    }
+    let count = le32(&b, 4) as usize;
+    let entry = (0..count)
+        .map(|i| LAYOUT_HEAD + LAYOUT_ENTRY * i)
+        .filter(|at| at + LAYOUT_ENTRY <= b.len())
+        .find(|&at| le32(&b, at + 24) == partition && le64(&b, at + 16) != 0)
+        .ok_or_else(|| io::Error::other(format!("disk {number} has no partition {partition}")))?;
+    if le64(&b, entry + 8) != offset || b[entry + 32..entry + 48] != gpt_type {
+        return Err(io::Error::other(format!("partition {partition} of disk {number} is no longer the one made")));
+    }
+    b[entry + 48..entry + 64].copy_from_slice(&id);
+    for k in 0..36 {
+        let c = w.get(k).copied().unwrap_or(0).to_le_bytes();
+        b[entry + 72 + 2 * k..entry + 74 + 2 * k].copy_from_slice(&c);
+    }
+    // RewritePartition.
+    b[entry + 28] = 1;
+    ioctl(&f, IOCTL_DISK_SET_DRIVE_LAYOUT_EX, &b, &mut [])?;
+    // Has Windows read the table again; the change above stands without it.
+    let _ = ioctl(&f, IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+    Ok(())
+}
+
+/// Whether reads on a disk pay for seeking: a hard disk. `None` if the
+/// disk does not say. Needs no special rights.
+pub fn disk_seek_penalty(number: u32) -> Option<bool> {
+    let f = open_query(number).ok()?;
+    seek_penalty(&f)
+}
+
+fn seek_penalty(f: &File) -> Option<bool> {
+    let mut q = [0u8; 12];
+    q[0..4].copy_from_slice(&STORAGE_DEVICE_SEEK_PENALTY_PROPERTY.to_le_bytes());
+    q[4..8].copy_from_slice(&PROPERTY_STANDARD_QUERY.to_le_bytes());
+    // DEVICE_SEEK_PENALTY_DESCRIPTOR: Version, Size, IncursSeekPenalty.
+    let mut out = [0u8; 12];
+    match ioctl(f, IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut out) {
+        Ok(n) if n >= 9 => Some(out[8] != 0),
+        _ => None,
+    }
+}
+
+/// A volume Windows knows, and where it lies on the physical disks.
+#[derive(Clone, Debug)]
+pub struct VolumeExtents {
+    /// `\\?\Volume{...}`, without the trailing backslash.
+    pub device: String,
+    /// Disk number, offset and length of each piece of it.
+    pub extents: Vec<(u32, u64, u64)>,
+}
+
+/// Every volume Windows knows, with its extents. Needs no special rights.
+pub fn volume_extents() -> io::Result<Vec<VolumeExtents>> {
+    let mut name = [0u16; 64];
+    // SAFETY: the buffer's length is passed.
+    let find = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
+    if find as isize == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut out = Vec::new();
+    loop {
+        let device = until_nul(&name).trim_end_matches('\\').to_string();
+        let extents = extents_of(&device).unwrap_or_default();
+        out.push(VolumeExtents { device, extents });
+        // SAFETY: as above, with the handle FindFirstVolumeW returned.
+        if unsafe { FindNextVolumeW(find, name.as_mut_ptr(), name.len() as u32) } == 0 {
+            break;
+        }
+    }
+    // SAFETY: closes the search handle.
+    unsafe { FindVolumeClose(find) };
+    Ok(out)
+}
+
+/// A volume's extents: disk number, offset, length.
+fn extents_of(device: &str) -> io::Result<Vec<(u32, u64, u64)>> {
+    let f = OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(device)?;
+    // VOLUME_DISK_EXTENTS: NumberOfDiskExtents, then from 8 the extents of
+    // 24 bytes (DiskNumber, StartingOffset at 8, ExtentLength at 16).
+    let mut out = vec![0u8; 8 + 24 * 32];
+    let n = ioctl(&f, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out)?;
+    let count = if n >= 4 { le32(&out, 0) as usize } else { 0 };
+    Ok((0..count)
+        .map(|i| 8 + i * 24)
+        .filter(|at| at + 24 <= n)
+        .map(|at| (le32(&out, at), le64(&out, at + 8), le64(&out, at + 16)))
+        .collect())
+}
+
 /// Opens a physical disk for raw unbuffered I/O that many requests can use
 /// at once. Needs administrator rights.
 pub fn open_disk(number: u32, mode: IoMode) -> io::Result<FileStorage> {
@@ -952,14 +1207,7 @@ pub fn create_cache_file(path: &Path, size: u64, progress: &mut dyn FnMut(u64)) 
             file.sync_all()?;
             return Ok(Allocation::ValidDataSet);
         }
-        let zeros = crate::align::AlignedBuf::zeroed(8 << 20);
-        let mut at = 0u64;
-        while at < size {
-            let n = (size - at).min(zeros.len() as u64) as usize;
-            std::os::windows::fs::FileExt::seek_write(&file, &zeros[..n], at)?;
-            at += n as u64;
-            progress(at);
-        }
+        zero_fill(&file, size, progress)?;
         file.sync_all()?;
         Ok(Allocation::ZeroFilled)
     })();
@@ -968,6 +1216,69 @@ pub fn create_cache_file(path: &Path, size: u64, progress: &mut dyn FnMut(u64)) 
         let _ = std::fs::remove_file(path);
     }
     result
+}
+
+/// Creates a zero-filled cache file of `size` bytes for a benchmark: like
+/// [`create_cache_file`], except that the account that creates it can open
+/// it again even when it does not run elevated (an unelevated administrator
+/// holds the Administrators group only to deny). Being readable by its
+/// owner, it is always zero-filled, never given old disk contents.
+pub fn create_scratch_cache_file(path: &Path, size: u64) -> io::Result<()> {
+    if size % 4096 != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the cache file size must be a multiple of 4 KiB"));
+    }
+    let file = create_with_sddl(
+        path,
+        "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)",
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED | FILE_FLAG_NO_BUFFERING,
+    )?;
+    let result = (|| {
+        file.set_len(size)?;
+        zero_fill(&file, size, &mut |_| {})?;
+        file.sync_all()
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+/// Writes zeros over the first `size` bytes of `file` (a multiple of 4 KiB),
+/// which may be open without buffering.
+fn zero_fill(file: &File, size: u64, progress: &mut dyn FnMut(u64)) -> io::Result<()> {
+    let zeros = crate::align::AlignedBuf::zeroed(8 << 20);
+    let mut at = 0u64;
+    while at < size {
+        let n = (size - at).min(zeros.len() as u64) as usize;
+        std::os::windows::fs::FileExt::seek_write(file, &zeros[..n], at)?;
+        at += n as u64;
+        progress(at);
+    }
+    Ok(())
+}
+
+/// A new handle on the file `f` is open on, for unbuffered overlapped
+/// reads, that shares it for reading and writing with every other handle.
+/// It is a file object of its own, so binding it to an I/O completion port
+/// and cancelling its requests leave the other handles alone; and, being
+/// unbuffered, it does not make NTFS serialize the unbuffered reads of the
+/// other handles, as a buffered handle that reads does.
+pub(crate) fn reopen_for_overlapped_reads(f: &File) -> io::Result<File> {
+    // SAFETY: f's handle is valid for the call; the result is checked.
+    let h = unsafe {
+        ReOpenFile(
+            f.as_raw_handle(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+        )
+    };
+    if h.is_null() || h as isize == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new handle that nothing else owns.
+    Ok(unsafe { File::from_raw_handle(h) })
 }
 
 /// Opens the cache file for unbuffered I/O that many requests can use at
@@ -1090,6 +1401,55 @@ mod tests {
             drop(s);
             std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
         }
+    }
+
+    /// The handle for reads planned with Engine::plan_hits: unbuffered,
+    /// overlapped, read only, and it sees what the cache's own handles
+    /// write.
+    #[test]
+    fn the_cache_file_hands_out_an_unbuffered_reader() {
+        for (tag, mode) in [("reader-overlapped", IoMode::Overlapped), ("reader-handles", IoMode::Handles(2))] {
+            let p = temp_file(tag, 1 << 20);
+            let s = open_cache_file(&p, mode).unwrap();
+            let mut a = AlignedBuf::zeroed(8192);
+            a.fill(0x5a);
+            s.write_at(65536, &a).unwrap();
+            let r = OverlappedFile::new(s.reader().expect("no reader").unwrap());
+            let mut b = AlignedBuf::zeroed(8192);
+            r.read_at(65536, &mut b).unwrap();
+            assert!(b.iter().all(|&x| x == 0x5a), "{mode}");
+            // Unbuffered: a read that is not in whole sectors fails (100
+            // bytes are not whole sectors of any disk).
+            assert!(r.read_at(100, &mut b[..100]).is_err(), "{mode}");
+            // Read only.
+            assert!(r.write_at(0, &a).is_err(), "{mode}");
+            // A second one, while the first is open.
+            let r2 = OverlappedFile::new(s.reader().expect("no reader").unwrap());
+            r2.read_at(69632, &mut b[..4096]).unwrap();
+            assert!(b[..4096].iter().all(|&x| x == 0x5a), "{mode}");
+            drop((r, r2, s));
+            std::fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        }
+    }
+
+    /// A benchmark's scratch cache file: zero-filled, opened again by the
+    /// account that made it, never made over an existing file.
+    #[test]
+    fn a_scratch_cache_file_is_zeroed_and_opens_again() {
+        let dir = std::env::temp_dir().join(format!("cachedisk-win-scratch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("s.bin");
+        create_scratch_cache_file(&p, 4 << 20).unwrap();
+        let s = open_cache_file(&p, IoMode::Overlapped).unwrap();
+        assert_eq!(s.size(), 4 << 20);
+        let mut b = AlignedBuf::zeroed(1 << 20);
+        b.fill(0xee);
+        s.read_at(3 << 20, &mut b).unwrap();
+        assert!(b.iter().all(|&x| x == 0));
+        drop(s);
+        assert!(create_scratch_cache_file(&p, 4 << 20).is_err(), "an existing file is never replaced");
+        assert!(create_scratch_cache_file(&dir.join("odd.bin"), 4097).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -1381,13 +1741,7 @@ pub fn volumes_on_disk(number: u32) -> io::Result<Vec<String>> {
 
 /// The physical disks a volume has extents on.
 fn volume_disks(device: &str) -> io::Result<Vec<u32>> {
-    let f = OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(device)?;
-    // VOLUME_DISK_EXTENTS: NumberOfDiskExtents, then from 8 the extents of
-    // 24 bytes (DiskNumber, StartingOffset at 8, ExtentLength at 16).
-    let mut out = vec![0u8; 8 + 24 * 32];
-    let n = ioctl(&f, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out)?;
-    let count = if n >= 4 { le32(&out, 0) as usize } else { 0 };
-    Ok((0..count).map(|i| 8 + i * 24).filter(|at| at + 24 <= n).map(|at| le32(&out, at)).collect())
+    Ok(extents_of(device)?.into_iter().map(|(disk, _, _)| disk).collect())
 }
 
 /// Flushes a volume's file system and dismounts it, whether or not files
@@ -1424,6 +1778,7 @@ extern "system" {
     fn GetDiskFreeSpaceExW(dir: *const u16, free_to_caller: *mut u64, total: *mut u64, total_free: *mut u64) -> i32;
     fn GetVolumePathNamesForVolumeNameW(volume: *const u16, names: *mut u16, len: u32, returned: *mut u32) -> i32;
     fn GetVolumeNameForVolumeMountPointW(mount_point: *const u16, volume: *mut u16, len: u32) -> i32;
+    fn GetVolumePathNameW(path: *const u16, root: *mut u16, len: u32) -> i32;
 }
 
 /// The strings of a list of NUL-terminated ones that ends in an empty one.
@@ -1511,6 +1866,24 @@ pub fn volume_space(root: &str) -> io::Result<VolumeSpace> {
     Ok(VolumeSpace { label: until_nul(&label), file_system: until_nul(&fs), size: total, free })
 }
 
+/// Where the volume holding `path` lies on the physical disks: disk
+/// number, offset and length of each piece of it. Needs no special rights.
+pub fn path_extents(path: &Path) -> io::Result<Vec<(u32, u64, u64)>> {
+    let w = wide(path.as_os_str());
+    let mut root = vec![0u16; 1024];
+    // SAFETY: a NUL-terminated path; the buffer's length is passed.
+    if unsafe { GetVolumePathNameW(w.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut volume = [0u16; 64];
+    // SAFETY: the root GetVolumePathNameW wrote, NUL-terminated; the
+    // buffer's length is passed.
+    if unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    extents_of(until_nul(&volume).trim_end_matches('\\'))
+}
+
 /// What a drive letter's volume is stored on.
 #[derive(Clone, Debug)]
 pub struct DriveStorage {
@@ -1536,15 +1909,7 @@ pub fn drive_storage(root: &str) -> io::Result<DriveStorage> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(format!("\\\\.\\{letter}"))?;
     let d = descriptor(&f)?;
-    let mut q = [0u8; 12];
-    q[0..4].copy_from_slice(&STORAGE_DEVICE_SEEK_PENALTY_PROPERTY.to_le_bytes());
-    q[4..8].copy_from_slice(&PROPERTY_STANDARD_QUERY.to_le_bytes());
-    // DEVICE_SEEK_PENALTY_DESCRIPTOR: Version, Size, IncursSeekPenalty.
-    let mut out = [0u8; 12];
-    let seek_penalty = match ioctl(&f, IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut out) {
-        Ok(n) if n >= 9 => Some(out[8] != 0),
-        _ => None,
-    };
+    let seek_penalty = seek_penalty(&f);
     let mut volume = [0u16; 64];
     let w = wide(OsStr::new(&format!("{letter}\\")));
     // SAFETY: the buffer's length is passed.

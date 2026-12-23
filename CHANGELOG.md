@@ -2,6 +2,165 @@
 
 ## Unreleased
 
+- Backends: where a drive's data lives is now its backend's, behind one
+  interface in the code (`crates/cachedisk/src/backend`), so that other
+  kinds of volume can be added. The NAS volume over iSCSI is the `iscsi`
+  backend and a file the `file` one; both work as before. A drive's
+  settings may say `backend = iscsi` or `backend = file`; without it,
+  `nas_serial` makes an iSCSI drive and `nas_path` a file one, so every
+  settings file written so far reads the same. With a `backend` line, a
+  setting of another backend is an error. `volume_wait` and
+  `volume_fail_fast` are other names for `nas_wait` and `nas_fail_fast`.
+- New commands: `cachedisk backends` lists the backends, their settings
+  and what setup asks for each; `cachedisk volumes iscsi --nas-portal
+  ADDRESS` lists the volumes a NAS offers, as `nas-find` does (which
+  stays). Both take `--json`, for the app.
+- `drives --json` and the status file also give each drive's `backend`
+  and `volume` (its ID: the iSCSI volume's serial number, the file's
+  path); the status file also gives `nas_portal` or `nas_path`. A setup
+  request may say `backend = iscsi`.
+- New backend `disk`: a drive's data on a partition of another disk of
+  the same computer (an internal SSD or hard disk, a USB disk) in place
+  of a NAS volume, on Windows, Linux and macOS. The partition has
+  cachedisk's own GPT partition type (1CBECC3D-430E-450E-B7CC-65076847DD58)
+  and the name "cachedisk NAME", and the drive finds it by its unique
+  GUID (`disk_partition`), whichever port the disk is on. Windows writes
+  through the disk only inside the partition, which gets no drive letter
+  and no volume; Linux opens it exclusively (`O_EXCL`); macOS opens its
+  raw node with an exclusive lock and flushes the disk's own cache
+  (`DKIOCSYNCHRONIZE`). A disk that is pulled out and plugged in again,
+  or that fails requests for a while, is opened again, as a NAS that comes
+  back; until then, writes wait in the write log as they do for the NAS.
+- `cachedisk volumes disk` lists where a drive can go: free space on a
+  disk, a disk to be used whole, a partition to be replaced, and the
+  partitions of earlier drives, with what each would erase. It never
+  offers the disk the computer runs from, and refuses what is in use (a
+  mounted file system, swap, LVM, RAID or encryption). On Windows and
+  Linux, setup (`backend = disk` with the `disk_pick` that `volumes`
+  gave) makes the partition with the system's own tools and deletes it
+  again if setup fails; removing a drive leaves its partition and its
+  data, which a later setup can take back. On macOS, setup does not make
+  partitions yet: `diskutil addPartition` makes one of cachedisk's type.
+- New command `cachedisk backend-check -c CONFIG`: tests the volume a
+  drive's settings name, through its backend, against what cachedisk
+  needs of a volume: its sizes; that reads and writes land where they
+  should (the first and the last sector, 2 MiB in one request, single
+  sectors, buffers that are not aligned); 16 threads at once, with their
+  sectors side by side; flushes, flagged when they take no longer than a
+  write (as when they do not reach stable storage); opening it again; and
+  trims. With `--outage` it also asks you to cut the volume off and bring
+  it back, and checks that calls fail meanwhile and that it opens again
+  with what was flushed. It writes to the volume: it refuses one that
+  holds data unless given `--yes-destroy-data`, and writes zeros where it
+  wrote at the end. The iSCSI, disk, nbd and file backends pass it (nbd
+  with nbdkit and qemu-nbd); whoever writes another backend runs it until
+  it passes.
+- New backend `nbd`: a drive's data on an export of an NBD server
+  (nbdkit, qemu-nbd, nbd-server or any other that speaks the Network
+  Block Device protocol), so that cachedisk reaches storage it has no
+  backend of its own for, on Windows, Linux and macOS. `nbd_address`
+  names the server (`host[:port]`, port 10809 by default, or on Linux and
+  macOS `unix:/path`), `nbd_export` the export (the server's default one
+  without it). The export must take flushes; one that is read-only or
+  needs requests of more than 4 KiB is refused, and trims go out only if
+  the server takes them. Requests share one connection, many in flight,
+  in pieces no larger than the server takes. A server that goes away is
+  an outage, as a NAS that goes down: writes wait in the write log, and
+  the drive connects again once the server is back. No timer cuts a
+  connection the server still holds writes of; after a connection ended
+  with writes in flight, and after start, writes wait `nbd_settle`
+  seconds (5) first, since a server can carry out a write after its
+  client is gone: nbdkit and qemu-nbd both let such a write land after a
+  newer one sent on a new connection, in a test with a backend whose
+  writes took 1.5 s. `cachedisk volumes nbd --nbd-address ADDRESS` lists
+  the exports and what each holds; setup takes `backend = nbd` with
+  `nbd_address` and `nbd_export`. NBD has no login and is not encrypted
+  here: the server belongs on this computer or a network you trust, and
+  `volumes` warns about any other.
+- Guides: [docs/backends.md](docs/backends.md) (the backends, their
+  settings, `backend-check`, and how to write a backend),
+  [docs/disk.md](docs/disk.md) (a drive on a disk of the same computer)
+  and [docs/nbd.md](docs/nbd.md) (a drive on an NBD export, with servers
+  to use and the settle time), also on the website.
+- Messages and the status file of a drive on a disk say "disk partition"
+  and "disk" where a NAS drive's say "NAS volume" and "NAS". On Linux,
+  the service of a drive on a disk does not wait for the network.
+- macOS: a cache on a raw device node (`/dev/rdiskN`) could not be
+  flushed (`ENOTTY`); it is now flushed with `DKIOCSYNCHRONIZE`.
+- Linux: direct reads of cache hits, as on Windows. A read whose data is
+  all in the SSD cache is read from the cache file through an io_uring
+  (Linux 5.11 or later) and answered by the connection's own completion
+  thread, with no read worker in between; the connection's thread hands
+  the kernel the reads of all the requests it has taken in with one
+  system call, and the replies of reads that end together go out in one
+  call. On by default (`direct_reads`), at most 16 in flight per
+  connection, as on Windows (`direct_reads_max`); a read of more than
+  64 KiB is read directly only while at most one other request is in
+  flight, since with more the workers send large replies faster. Where
+  io_uring is missing or forbidden the workers read, as before. On a
+  20-core Arm machine with an NVMe SSD (fio, averages of 3 rounds),
+  against `direct_reads = no`: 4 KiB reads from 4 jobs at queue depth 32,
+  390,911/s against 306,089; 1 MiB reads through the page cache,
+  3,344 MiB/s against 2,258; 4 KiB reads at queue depth 4 and 32, 2% more
+  with about 30% less CPU; 1 MiB reads with direct I/O about the same.
+- macOS: `scripts/speed-macos.sh` measures reads of cached data through
+  the drive and compares settings. On GitHub's Macs 32 workers showed no
+  clear gain over 8, which stays the default.
+- Docs: Windows' worker loopback mode with `iscsi_connections = 4`
+  (install.md, Configure). On a Windows 11 PC it made cached reads about
+  a third faster than 0.4.0's defaults (4 KiB at QD8 53,731 reads/s
+  against 39,062; 1 MiB at QD8 6,355 MiB/s against 4,660), at a higher
+  CPU cost for deep queues. It is a Windows-wide setting for IPv4
+  loopback; the guide shows how to switch and how to go back.
+- Setup and resize refuse a write log that leaves the cache less room for
+  cached data than the log holds, before they change anything, and say
+  the biggest log that fits: a little under half of the cache, since the
+  cache also holds its map (1022 MiB for a 2 GiB cache). Before, setup
+  took a log of exactly half the cache, which `cache-create` then
+  refused, after setup had made the drive's partition (it removed it
+  again). The app's write log slider stops there too: 3 GiB for an 8 GiB
+  cache, not 4.
+- The messages of a drive on a disk or an NBD server name it: "disk link
+  down: cannot open the disk partition again: ...", "the NBD server did
+  not answer within 15.0 s", where they said NAS. A drive on a NAS volume
+  says what it said before, except "the NAS volume" where it said "the
+  NAS disk". The statistics lines keep their counters' names.
+- The \$disk app comes to Linux, as the `cachedisk-app` package (.deb,
+  .rpm and Arch, x86-64 and ARM64) beside the program's, with a menu entry
+  and icon. It sets drives up, mounts and unmounts them, resizes their
+  cache, grows and removes them; each change runs `cachedisk` through
+  pkexec, so the desktop's password prompt says what it does, and mounting
+  a drive you set up asks for nothing. A new drive gets ext4 or XFS and a
+  folder such as `/mnt/NAME`. The app is light or dark as the desktop is set,
+  draws GNOME's title bar on Wayland and keeps to one window. The Linux
+  archives hold it too; run from there, its password prompt is polkit's
+  generic one, so erasing a volume that holds data is left to `sudo
+  cachedisk setup-erase` in a terminal (through pkexec, `setup-erase` now
+  erases only as the packaged `/usr/bin/cachedisk`).
+- A change (setup, remove, resize-cache, grow, migrate) no longer stops
+  part way when nothing reads what it prints any more, as when the app's
+  window closes while it runs, on Linux and Windows: it finishes, or
+  undoes what it did, as it would have.
+
+## 0.4.0
+
+Faster cached reads on Windows: with the new defaults, 4 KiB reads at
+queue depth 8 from the SSD cache are twice as fast as with 0.3.0, and
+the connection's 8 to 32 ms stalls are half as frequent.
+
+- Windows: new defaults for the loopback connection to the initiator:
+  a 60 us gap between sends (`tcp_send_gap_us`, new), no coalescing
+  (`tcp_coalesce_us = 0`, was 100; it stays 100 when the gap is turned
+  off), 32 read workers (`workers`, was 8) and direct reads of cache hits
+  (`direct_reads`, new), at most 16 in flight per connection
+  (`direct_reads_max`). A drive whose configuration sets any of these
+  keeps its value. On a Windows 11 PC (DiskSpd, random reads from the
+  SSD cache, averages of two rounds), against 0.3.0's defaults: 4 KiB at
+  QD1 9,075 reads/s (7,281), QD4 24,636 (25,677), QD8 41,879 (20,935;
+  p99 0.28 ms, was 9.6 ms), QD32 93,325 (69,034); 64 KiB at QD8
+  1,568 MiB/s (1,134); 1 MiB at QD8 4,780 MiB/s (4,309). From 4 threads
+  at QD32, 4 KiB reads went from 103,489/s to about 211,000 with the
+  limit of 16 direct reads (one round).
 - Linux gets the commands the app runs to set up and look after a drive:
   `cachedisk setup` (and `setup-erase`), `mount`, `unmount`, `allow-mount`,
   `resize-cache`, `grow` and `remove`. Each takes its request on standard
@@ -32,22 +191,32 @@
 - Windows: when the app asks cachedisk to erase a NAS volume or to remove a
   drive, cachedisk asks once more, in a Yes/No box of its own, before it
   does.
-- The \$disk app comes to Linux, as the `cachedisk-app` package (.deb,
-  .rpm and Arch, x86-64 and ARM64) beside the program's, with a menu entry
-  and icon. It sets drives up, mounts and unmounts them, resizes their
-  cache, grows and removes them; each change runs `cachedisk` through
-  pkexec, so the desktop's password prompt says what it does, and mounting
-  a drive you set up asks for nothing. A new drive gets ext4 or XFS and a
-  folder such as `/mnt/NAME`. The app is light or dark as the desktop is set,
-  draws GNOME's title bar on Wayland and keeps to one window. The Linux
-  archives hold it too; run from there, its password prompt is polkit's
-  generic one, so erasing a volume that holds data is left to `sudo
-  cachedisk setup-erase` in a terminal (through pkexec, `setup-erase` now
-  erases only as the packaged `/usr/bin/cachedisk`).
-- A change (setup, remove, resize-cache, grow, migrate) no longer stops
-  part way when nothing reads what it prints any more, as when the app's
-  window closes while it runs, on Linux and Windows: it finishes, or
-  undoes what it did, as it would have.
+- New setting `direct_reads` (iSCSI; yes on Windows, no elsewhere):
+  reads whose data is all in the SSD cache are read from the cache file
+  by the connection's own threads, with asynchronous I/O (an I/O
+  completion port on Windows), and answered from there, without a worker
+  thread in between; the pieces of a large read are read at once. A read
+  that fails there is served the usual way, from the NAS. The statistics
+  lines count them as `direct reads`. Past `direct_reads_max` direct
+  reads in flight on a connection (16 by default, 0 for no limit), reads
+  go to the read workers, which read in parallel, and the statistics
+  lines count them as `more to the workers past the limit`: with one
+  thread starting every direct read, 4 threads x QD32 stopped at about
+  164k reads/s on the test PC with no limit.
+- New setting `tcp_send_gap_us` (iSCSI; 60 on Windows, 0 elsewhere): the
+  least time between two sends of responses on a connection, while the
+  responses that become ready join the next one; a batch of 256 KiB or
+  more goes at once. On Windows' loopback, responses landing while the
+  initiator sends its next commands stall its connection for 8 to 32 ms.
+  The statistics lines count the waits as `waits for the send gap`.
+- Write-back: a write whose record reached the SSD before an earlier one
+  now waits for that one alone. Before, every record that landed woke
+  every waiting write, which then went back to sleep.
+- New command `cachedisk bench-write FOLDER`: writes through the write log
+  into a scratch cache file, with the NAS volume in memory, and reports
+  writes per second, latency inside the engine (with the writes of 1, 4
+  and 15 ms or more counted), waits for log order and space, and SSD
+  flushes.
 
 ## 0.3.0
 

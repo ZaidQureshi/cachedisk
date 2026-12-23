@@ -12,6 +12,7 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod accounts;
 mod admin;
+mod backend;
 mod bench;
 mod config;
 mod control;
@@ -30,10 +31,6 @@ mod localdisks;
 mod lock;
 mod migrate;
 mod names;
-mod nas;
-#[cfg_attr(windows, allow(dead_code))]
-mod nas_iscsi;
-mod nasfind;
 #[cfg(target_os = "linux")]
 mod nbd;
 #[cfg(unix)]
@@ -95,6 +92,14 @@ Commands:
                  size, serial number and whether it is blank, a cachedisk
                  volume or holds other data (only reads; needs no admin
                  rights)
+  backends       List the backends, where a drive's data can live (iscsi:
+                 a NAS volume; disk: a partition of a disk in this
+                 computer; nbd: an export of an NBD server; file: a file,
+                 for tests), with their settings and what setup asks for
+                 each (needs no admin rights)
+  volumes        List the volumes a backend could set a drive up on, with
+                 what each holds: cachedisk volumes iscsi --nas-portal
+                 ADDRESS is nas-find (only reads; needs no admin rights)
   setup          Set a drive up in one go, from a request on standard input
                  (the cachedisk app's way in; Windows and Linux): log in to
                  the NAS volume, format it if asked, create the cache,
@@ -140,6 +145,10 @@ Commands:
                  written back (for a volume rolled back on the NAS)
   image-format   Format the NAS volume for cachedisk (DESTROYS ITS DATA)
   image-info     Show the NAS volume's header
+  backend-check  Test the volume, through its backend, against what
+                 cachedisk needs of one: its sizes, where reads and writes
+                 land, many threads at once, flushes, opening it again and
+                 trims (WRITES TO THE VOLUME, and leaves it blank)
   image-release  Untie the volume from a lost cache's write log
   image-grow     Make the drive as big as the NAS volume, once the volume
                  is bigger on the NAS (not while the drive is served; its
@@ -153,6 +162,9 @@ Commands:
                  it writes)
   bench-read     Time random reads from a file the way serve reads its
                  cache file (only reads)
+  bench-write    Time writes through the write log into a scratch cache
+                 file in a folder, with the NAS volume in memory (writes
+                 only its own file, and deletes it)
   bench-nas      Time sequential reads straight from the NAS volume, as
                  serve reaches it (only reads; not while serve runs)
   read-tree      Time reading every file under a folder with several
@@ -168,10 +180,10 @@ The commands that take a request may name the drive after the command
 then shows them; from a terminal, remove, grow, mount, unmount and
 allow-mount need nothing more: cachedisk mount media.
 
-All commands but drives, local-disks, nas-find, setup, setup-erase,
+All commands but drives, local-disks, nas-find, backends, volumes, setup, setup-erase,
 remove, resize-cache, grow, mount, unmount, allow-mount, app-install,
 app-uninstall, migrate, list-disks, ram-target, probe-flush, bench-read,
-read-tree, prefetch and games need --config FILE (or -c FILE), the
+bench-write, read-tree, prefetch and games need --config FILE (or -c FILE), the
 configuration file. Example:
 
   nas_serial = 0123456789abcdef    # the NAS volume's SCSI serial number
@@ -180,6 +192,17 @@ configuration file. Example:
   name = steam
   names = cachedisk
   chap_secret_file = C:\\ProgramData\\cachedisk\\loopback-chap.txt  # Windows only
+
+backend: where the drive's data lives, with that backend's own settings
+(cachedisk backends lists them): iscsi, a NAS volume found by nas_serial
+as above; disk, a partition of a disk in this computer named by
+disk_partition (its unique GUID); nbd, an export of the NBD server at
+nbd_address (nbd_export names it, if not the default one; nbd_settle,
+5 seconds, is how long writes wait after a connection ended with writes
+in flight, and after start, so that the server carries out the ones it
+has first); or file, a file named by nas_path. Without it, nas_serial
+makes an iscsi drive and nas_path a file one; with it, a setting of
+another backend is an error.
 
 names: the names the drive gives itself where other systems keep them,
 cachedisk (what setup writes) or nasdisk (the default, for drives set up
@@ -195,14 +218,15 @@ cachedisk), allowed_pids (default 4 on Windows; any turns the connection
 check off), allowed_services (default MSiSCSI on Windows: the
 initiator's service, whose process opens its connections), workers
 (threads for reads, and as many for the other disk commands: 32 with
-frontend nbd, 8 otherwise), io (overlapped, or handles: how the NAS disk
+frontend nbd and on Windows, 8 otherwise), io (overlapped, or handles: how the NAS disk
 and the cache file are read and written on Windows), handles (16, only
 with io = handles), fetch_unit (64K), stats_interval (60 seconds),
 warm_start (yes), log_size (0: the size of the write log cache-create
 makes; 0 makes a write-through cache, where writes go straight to the
 NAS), nas_wait (15: seconds a request that needs the NAS waits for it
-before Windows is told to retry, at most 20), nas_fail_fast (120:
-seconds without the NAS after which such requests fail at once),
+before Windows is told to retry, at most 20; also volume_wait),
+nas_fail_fast (120: seconds without the NAS after which such requests
+fail at once; also volume_fail_fast),
 status_path and log_path (default NAME.status and NAME.log beside the
 configuration file: the status file, and the service's log),
 mount_users (Linux and macOS: accounts, separated by commas, that may
@@ -222,13 +246,25 @@ file's folder.
 
 The loopback connection to the initiator (iscsi): tcp_send_buffer (8M on
 Windows, auto elsewhere; auto lets the system size it, or 64K to 64M),
-tcp_coalesce_us (100 on Windows, 0 elsewhere; up to 10000: wait that
-many microseconds for the responses of the commands running and send
-them together, as Windows' initiator stalls when responses arrive
-microseconds apart), tcp_send_chunk (256K; 4K to 64M: the most one
-send call carries, in whole PDUs) and iscsi_connections (1; up to 8:
-connections per session, which the target allows and the Windows
-service opens for the drive).
+tcp_send_gap_us (60 on Windows, 0 elsewhere; up to 1000: the least time
+between two sends of responses, while more responses join the next one,
+as Windows' initiator can stall when responses arrive while it sends its
+next commands), tcp_coalesce_us (0, but 100 on Windows with
+tcp_send_gap_us = 0; up to 10000: wait that many microseconds for the
+responses of the commands running and send them together, as Windows'
+initiator stalls when responses arrive microseconds apart),
+tcp_send_chunk (256K; 4K to 64M: the most one send call carries, in
+whole PDUs) and iscsi_connections (1; up to 8: connections per session,
+which the target allows and the Windows service opens for the drive).
+
+Direct reads (iscsi, and nbd on Linux 5.11 or later): direct_reads (yes
+on Windows and Linux, no on macOS: reads wholly in the SSD cache, in
+whole 4 KiB blocks, are read from the cache file by the connection's own
+threads with asynchronous I/O, io_uring on Linux, not by a worker) and
+direct_reads_max (16; 0 for no limit, up to 4096: the most direct reads
+in flight on a connection, more go to the workers; on Linux a read of
+more than 64 KiB is read directly only while at most one other request
+is in flight).
 
 Replies (nbd and nfs): reply_batching (yes: replies of up to 64 KiB of
 data that are ready while another one is being sent go out together, in
@@ -262,8 +298,13 @@ service start options:
   --wait SECONDS        How long to wait for the drive (default 180;
                         Windows)
 
-status, drives, local-disks and nas-find options:
+status, drives, local-disks, nas-find, backends and volumes options:
   --json                Print JSON, for programs such as the cachedisk app
+
+volumes BACKEND options: one for each question the backend asks (cachedisk
+backends lists them), such as --nas-portal ADDRESS[:PORT] and --nas-chap-user
+USER for iscsi; a secret (nas_chap_secret) is read from the first line
+of standard input.
 
 nas-find options:
   --portal ADDRESS[:PORT]  The NAS's iSCSI portal (port 3260 by default)
@@ -283,10 +324,13 @@ app-uninstall and migrate options:
   --pipe NAME           Read the request from, and write progress to, the
                         pipe the cachedisk app made (Windows)
   The request is key = value lines, up to a line \"end\". setup needs name,
-  nas_portal, nas_target and nas_serial (as nas-find shows them), cache_dir
-  (a file system local-disks lists), cache_size and mount_at (a drive
-  letter), and takes log_size (0), nas_chap_user with nas_chap_secret,
-  format (no; yes erases the volume and makes a new cachedisk volume),
+  cache_dir (a file system local-disks lists), cache_size, mount_at (a
+  drive letter) and the volume: backend (iscsi if not given, disk or nbd)
+  and the keys cachedisk volumes BACKEND picks it by (iscsi: nas_portal,
+  nas_target and nas_serial, as nas-find shows them, and nas_chap_user
+  with nas_chap_secret; disk: disk_pick; nbd: nbd_address and
+  nbd_export). It takes log_size (0), format (no; yes erases the volume
+  and makes a new cachedisk volume),
   erase_other_data (no; needed with format for a volume that holds other
   data), label (the name) and at_startup (yes). remove needs name and takes
   delete_cache (yes). resize-cache needs name and cache_size, and takes
@@ -320,8 +364,16 @@ image-format options:
   --label TEXT          A label stored in the header
   --no-discard          Do not trim the whole volume first
 
-image-format and image-info also take --any-bus, which allows a disk that
-is not an iSCSI disk.
+backend-check options:
+  --yes-destroy-data    Check a volume that holds data: the check writes
+                        over parts of it
+  --outage              Then ask you to cut the volume off and bring it
+                        back (pull the disk out, stop the NAS), and check
+                        that calls fail meanwhile and that it opens again
+                        with what was flushed before
+
+image-format, image-info and backend-check also take --any-bus, which
+allows a disk that is not an iSCSI disk.
 
 ram-target options (the connection uses serve's tcp_ defaults):
   --listen ADDR         Address to listen on (default 127.0.0.1:3260)
@@ -367,6 +419,19 @@ bench-read FILE options:
   --aligned             Read into 4 KiB-aligned buffers (by default the
                         buffers are unaligned and copied, as in serve)
 
+bench-write FOLDER options:
+  --threads N           Writes at once (default 8, as serve's write workers)
+  --block SIZE          Write size (default 4K)
+  --span SIZE           Write within the first SIZE of the disk (default 1G;
+                        the NAS volume in memory takes that much memory)
+  --log SIZE            The write log's size (default 1G; the scratch file
+                        is 256M bigger)
+  --seconds N           How long to write, after 1 s of warm-up (default 10)
+  --fua                 Each write is durable when it ends (FUA)
+  --sequential          Each thread writes its own stretch in order
+  --mode MODE           handles or overlapped (default overlapped; see io)
+  --handles N           Handles for --mode handles (default 16)
+
 bench-nas options:
   --threads N           Sequential streams at once (default 4)
   --block SIZE          Read size (default 1M)
@@ -402,7 +467,10 @@ fn main() -> ExitCode {
         Some("status") => status::status(&args[1..]),
         Some("drives") => drives::drives(&args[1..]),
         Some("local-disks") => localdisks::local_disks(&args[1..]),
-        Some("nas-find") => nasfind::nas_find(&args[1..]),
+        Some("nas-find") => backend::iscsi::nas_find(&args[1..]),
+        Some("backends") => backend::backends(&args[1..]),
+        Some("volumes") => backend::volumes(&args[1..]),
+        Some("backend-check") => backend::backend_check(&args[1..]),
         Some("setup") => setup::setup(&args[1..]),
         Some("setup-erase") => setup::setup_erase(&args[1..]),
         Some("remove") => setup::remove(&args[1..]),
@@ -446,6 +514,7 @@ fn main() -> ExitCode {
         Some("probe-flush") => probe::probe_flush(&args[1..]),
         Some("bench-read") => bench::bench_read(&args[1..]),
         Some("bench-nas") => bench::bench_nas(&args[1..]),
+        Some("bench-write") => bench::bench_write(&args[1..]),
         Some("read-tree") => readtree::read_tree(&args[1..]),
         Some("prefetch") => prefetch::prefetch(&args[1..]),
         Some("games") => games::games(&args[1..]),
@@ -614,7 +683,7 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     // The loopback settings the service uses on Windows.
     if cfg!(windows) {
         cfg.send_buffer = Some(config::DEFAULT_SEND_BUFFER);
-        cfg.coalesce = Some(std::time::Duration::from_micros(config::DEFAULT_COALESCE_US.into()));
+        cfg.send_gap = Some(std::time::Duration::from_micros(config::DEFAULT_SEND_GAP_US.into()));
     }
     let target = Target::new(cfg, dev);
 

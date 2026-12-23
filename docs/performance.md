@@ -66,7 +66,9 @@ connection on 127.0.0.1 to `cachedisk serve`, which reads the cache file and
 answers. The initiator's 64 KiB receive window and one connection are
 what limit large reads; many small reads at once wait on the same
 connection. `iscsi_connections` (several connections per session) did not
-help on this machine: see [install.md](install.md).
+help on this machine with Windows' inline loopback handling; with its
+worker loopback mode, four connections made 0.4.0 about a third faster:
+see [install.md](install.md).
 
 ## Microbenchmarks (Linux)
 
@@ -108,3 +110,8 @@ most.
 - Prefetch: `cachedisk prefetch FOLDER`, then `cachedisk read-tree FOLDER
   --threads 8 --unbuffered` (Windows) and `cachedisk status -c FILE` for the
   share of reads the SSD answered.
+- The write log alone: `cachedisk bench-write FOLDER` writes through the
+  engine into a scratch cache file in FOLDER, with the NAS volume in memory,
+  and shows how long each write takes inside the engine (the slow ones
+  counted apart), how often writes waited for log order or space, and the
+  SSD flushes. It does not touch a drive, and deletes its file.

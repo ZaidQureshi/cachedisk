@@ -3,14 +3,13 @@
 //! Windows service runs the same code with a [`Host`] that logs the drive
 //! in and out and reports to the Service Control Manager.
 
-use crate::admin::{fmt_size, open_cache, parse_args};
-use crate::config::{read_chap_secret, Config, Frontend, NasSource};
+use crate::admin::{fmt_size, noun_line, open_cache, parse_args};
+use crate::config::{read_chap_secret, Config, Frontend};
 use crate::device::EngineDevice;
 use crate::lock;
-use crate::nas::nas_device;
 use crate::shutdown::{self, Reason};
 use crate::status::{self, State, StatusFile};
-use cachedisk_engine::{Engine, LinkState, LinkStatus, NasDevice, Options, Stats};
+use cachedisk_engine::{Engine, LinkState, LinkStatus, Names, NasDevice, Options, Stats};
 use iscsi_target::chap::ChapCredentials;
 use iscsi_target::{error, info, logging, warn, Target, TargetConfig, TargetStats};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
@@ -211,11 +210,12 @@ fn open_nas_volume(
     let mut last = String::new();
     let mut since: Option<Instant> = None;
     let mut warned = false;
+    let noun = cfg.backend.noun();
     loop {
-        match nas_device(cfg, isid_seed) {
+        match cfg.backend.device(isid_seed) {
             Ok(x) => {
                 if let Some(t) = since {
-                    info!("the NAS volume is there, after waiting {} s", t.elapsed().as_secs());
+                    info!("the {noun} is there, after waiting {} s", t.elapsed().as_secs());
                 }
                 return Ok(Some(x));
             }
@@ -223,8 +223,8 @@ fn open_nas_volume(
                 let waited = since.get_or_insert_with(Instant::now).elapsed();
                 let note = wait_note(waited, e != last, warned);
                 match note {
-                    WaitNote::Info => info!("waiting for the NAS volume: {e}"),
-                    WaitNote::Warn => warn!("waiting for the NAS volume: {e}"),
+                    WaitNote::Info => info!("waiting for the {noun}: {e}"),
+                    WaitNote::Warn => warn!("waiting for the {noun}: {e}"),
                     WaitNote::Nothing | WaitNote::StillWaiting => {}
                 }
                 last = e.clone();
@@ -236,7 +236,7 @@ fn open_nas_volume(
                 if note == WaitNote::StillWaiting {
                     warned = true;
                     warn!(
-                        "still waiting for the NAS volume after {} s: {e}{}",
+                        "still waiting for the {noun} after {} s: {e}{}",
                         waited.as_secs(),
                         login.map(|l| format!("; {l}")).unwrap_or_default()
                     );
@@ -244,16 +244,15 @@ fn open_nas_volume(
                 shutdown::sleep(Duration::from_secs(1));
                 match shutdown::reason() {
                     Some(Reason::Detach) => {
-                        let why = format!(
-                            "the NAS volume is not there yet, and the log can only be written back to it ({e})"
-                        );
+                        let why =
+                            format!("the {noun} is not there yet, and the log can only be written back to it ({e})");
                         status.stop_refused(&why);
                         status.set_state(State::WaitingForNas, None);
                         host.refused(Reason::Detach, &why);
                         shutdown::clear(Reason::Detach);
                     }
                     Some(_) => {
-                        info!("stopped while waiting for the NAS volume");
+                        info!("stopped while waiting for the {noun}");
                         return Ok(None);
                     }
                     None => {}
@@ -275,7 +274,7 @@ fn attach_and_serve(cfg: &Config, host: &mut dyn Host, status: &mut StatusFile) 
             None
         }
     };
-    let _locks = (lock::lock_nas(cfg)?, lock::lock_cache(cfg)?);
+    let _locks = (lock::lock_volume(cfg)?, lock::lock_cache(cfg)?);
     let result = attach_locked(cfg, chap, host, status);
     // While the locks are held: a stop or detach command that finds the
     // cache free reads how this serve ended.
@@ -295,26 +294,28 @@ fn attach_locked(
     let Some((nas, desc)) = open_nas_volume(cfg, cache_id.as_ref().map(|c| &c[..]), host, status)? else {
         return Ok(());
     };
-    info!("NAS volume: {}", desc);
-    match nas.connection() {
-        Some(c) => info!("NAS login: {c}"),
-        None if matches!(cfg.nas, NasSource::Serial(_)) => warn!(
-            "cannot find the NAS disk's iSCSI session: a NAS restart that the initiator rides out will not be \
-             noticed"
-        ),
-        None => {}
-    }
+    info!("{}: {}", noun_line(cfg), desc);
+    cfg.backend.note_connection(nas.connection());
     info!("cache: {} ({})", cfg.cache_path.display(), fmt_size(ssd.size()));
     #[cfg(windows)]
-    info!("I/O to the NAS disk and the cache file: {}", cfg.io);
-    let opts = Options {
-        fetch_unit: cfg.fetch_unit,
+    info!("I/O to the {} and the cache file: {}", cfg.backend.noun(), cfg.io);
+    // Asked once the volume is open: what suits it can depend on what it
+    // is (a hard disk).
+    let defaults = cfg.backend.defaults();
+    let mut opts = Options {
+        fetch_unit: cfg.fetch_unit.unwrap_or(defaults.fetch_unit),
         warm_start: cfg.warm_start,
         cache_writes: cfg.cache_writes,
         nas_wait: Duration::from_secs(cfg.nas_wait),
         nas_fail_fast: Duration::from_secs(cfg.nas_fail_fast),
+        // The engine's messages name the backend's volume and place: "the
+        // disk did not answer", not "the NAS did not answer".
+        names: Names { place: cfg.backend.place(), noun: cfg.backend.noun() },
         ..Options::default()
     };
+    if let Some(n) = defaults.writeback_parallel {
+        opts.writeback_parallel = n;
+    }
     let (engine, report) = Engine::open_device(nas, ssd, opts).map_err(|e| format!("cannot attach the volume: {e}"))?;
     let engine = Arc::new(engine);
     let img = engine.image();
@@ -341,7 +342,7 @@ fn attach_locked(
             fmt_size(report.log_dirty_bytes)
         );
     } else {
-        info!("write-through: writes go straight to the NAS");
+        info!("write-through: writes go straight to the {}", cfg.backend.place());
     }
     engine.start().map_err(|e| format!("cannot start the background threads: {e}"))?;
 
@@ -367,12 +368,13 @@ fn attach_locked(
             info!("closed: the cache map was saved");
             if total.log.used > 0 {
                 info!(
-                    "{} of the write log is not yet on the NAS; writeback continues at the next start, and the \
+                    "{} of the write log is not yet on the {}; writeback continues at the next start, and the \
                      volume stays tied to this cache until then",
-                    fmt_size(total.log.used)
+                    fmt_size(total.log.used),
+                    cfg.backend.place()
                 );
             } else if detaching {
-                info!("detached: everything is on the NAS, and the volume is released");
+                info!("detached: everything is on the {}, and the volume is released", cfg.backend.place());
                 status.set_detached();
                 host.detached();
             }
@@ -413,15 +415,28 @@ impl Served {
                 tc.send_buffer = cfg.tcp_send_buffer;
                 tc.coalesce = (cfg.tcp_coalesce_us > 0).then(|| Duration::from_micros(cfg.tcp_coalesce_us.into()));
                 tc.send_chunk = cfg.tcp_send_chunk;
+                tc.send_gap = (cfg.tcp_send_gap_us > 0).then(|| Duration::from_micros(cfg.tcp_send_gap_us.into()));
                 tc.prefs.max_connections = cfg.iscsi_connections;
-                let target = Target::new(tc, Arc::new(EngineDevice(engine.clone())));
+                tc.direct_reads = cfg.direct_reads;
+                tc.direct_max = cfg.direct_reads_max;
+                let granule = cfg.backend.defaults().trim_granule;
+                let target = Target::new(tc, Arc::new(EngineDevice(engine.clone(), granule)));
                 let listener = bind(cfg.listen)?;
                 info!(
-                    "serving {} (serial {}) on {}{}",
+                    "serving {} (serial {}) on {}{}{}{}",
                     cfg.iqn,
                     serial,
                     cfg.listen,
-                    if target.config.chap.is_some() { " with CHAP" } else { "" }
+                    if target.config.chap.is_some() { " with CHAP" } else { "" },
+                    match (target.config.direct_reads, target.config.direct_max) {
+                        (false, _) => String::new(),
+                        (true, 0) => ", cache hits read directly".into(),
+                        (true, n) => format!(", cache hits read directly ({n} at most per connection)"),
+                    },
+                    match target.config.send_gap {
+                        Some(g) => format!(", {} us between sends", g.as_micros()),
+                        None => String::new(),
+                    }
                 );
                 let stop = Arc::new(AtomicBool::new(false));
                 let server = {
@@ -436,7 +451,16 @@ impl Served {
             #[cfg(target_os = "linux")]
             Frontend::Nbd => {
                 let nbd = crate::nbd::Nbd::attach(engine.clone(), cfg)?;
-                info!("serving the disk as {} (backend {})", nbd.device(), nbd.backend());
+                info!(
+                    "serving the disk as {} (backend {}){}",
+                    nbd.device(),
+                    nbd.backend(),
+                    match nbd.direct_reads() {
+                        None => String::new(),
+                        Some(0) => ", cache hits read directly".into(),
+                        Some(n) => format!(", cache hits read directly ({n} at most per connection)"),
+                    }
+                );
                 Ok(Served::Nbd(nbd))
             }
             #[cfg(not(target_os = "linux"))]
@@ -825,6 +849,23 @@ fn timing(d: &Stats, t: &TargetStats, secs: f64) -> String {
             s += &format!(", reads {} waiting for a worker", ms_each(t.read_queued_ns, t.reads));
         }
     }
+    if t.direct_reads > 0 {
+        if !s.is_empty() {
+            s += "; ";
+        }
+        s += &format!(
+            "direct reads: {}, avg {}, {:.1} in flight",
+            t.direct_reads,
+            ms_each(t.direct_ns, t.direct_reads),
+            flight(t.direct_ns)
+        );
+        if t.direct_full > 0 {
+            s += &format!(", {} more to the workers past the limit", t.direct_full);
+        }
+        if t.direct_large > 0 {
+            s += &format!(", {} large ones to the workers with others in flight", t.direct_large);
+        }
+    }
     s
 }
 
@@ -1031,7 +1072,7 @@ pub fn detach(args: &[String]) -> Result<(), String> {
                                           first?); the rest is written back when it starts again"
                     .into()),
                 None => {
-                    println!("Detached: everything is on the NAS, and the volume is released.");
+                    println!("Detached: everything is on the {}, and the volume is released.", cfg.backend.place());
                     Ok(())
                 }
             };
@@ -1042,8 +1083,9 @@ pub fn detach(args: &[String]) -> Result<(), String> {
         let st = status::read_status(&cfg.status_path).unwrap_or_default();
         if st.get("state").map(String::as_str) == Some("detaching") && last_print.elapsed() >= Duration::from_secs(5) {
             println!(
-                "  {} left to write back; NAS {}",
+                "  {} left to write back; {} {}",
                 st.get("detach_left").map_or("?", |s| s),
+                cfg.backend.place(),
                 st.get("nas").map_or("?", |s| s)
             );
             last_print = Instant::now();
@@ -1137,6 +1179,7 @@ mod tests {
             queued_ns: 6_000_000_000,
             reads: 400,
             read_queued_ns: 20_000_000,
+            ..TargetStats::default()
         };
         let s = activity(&d, 0, &t, 0.25);
         assert!(
@@ -1154,6 +1197,24 @@ mod tests {
         );
         let t = TargetStats { reads: 0, read_queued_ns: 0, ..t };
         assert!(activity(&d, 0, &t, 0.25).ends_with("32.0 in flight"), "no reads, no read part");
+        let t = TargetStats { direct_reads: 3000, direct_ns: 450_000_000, ..t };
+        assert!(
+            activity(&d, 0, &t, 0.25).ends_with("32.0 in flight; direct reads: 3000, avg 0.150 ms, 1.8 in flight"),
+            "{}",
+            activity(&d, 0, &t, 0.25)
+        );
+        let t = TargetStats { direct_full: 700, ..t };
+        assert!(
+            activity(&d, 0, &t, 0.25).ends_with("1.8 in flight, 700 more to the workers past the limit"),
+            "{}",
+            activity(&d, 0, &t, 0.25)
+        );
+        let t = TargetStats { direct_large: 90, ..t };
+        assert!(
+            activity(&d, 0, &t, 0.25).ends_with("past the limit, 90 large ones to the workers with others in flight"),
+            "{}",
+            activity(&d, 0, &t, 0.25)
+        );
         assert!(!activity(&Stats::default(), 0, &TargetStats::default(), 1.0).contains("timing"));
     }
 }

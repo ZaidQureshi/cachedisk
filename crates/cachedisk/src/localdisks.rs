@@ -112,7 +112,7 @@ pub fn local_disks(args: &[String]) -> Result<(), String> {
 
 /// The name of a Windows STORAGE_BUS_TYPE.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn bus_name(bus: u32) -> &'static str {
+pub(crate) fn bus_name(bus: u32) -> &'static str {
     match bus {
         1 => "SCSI",
         3 => "ATA",

@@ -1,16 +1,57 @@
 //! Setup commands: list disks, format the NAS volume, create the cache file
 //! and the loopback CHAP secret, and show what is on them.
 
-use crate::config::{Config, NasSource};
+use crate::backend::OpenOptions;
+use crate::config::Config;
 use crate::lock;
 use crate::{parse_size, value};
 use cachedisk_engine::format::{self, ImageState};
 use cachedisk_engine::{
-    create_cache_with_log, discard_cache, format_image, pending_log, release_image, FileStorage, ImageParams,
-    PendingLog, Storage, Uuid,
+    create_cache_with_log, discard_cache, format_image, pending_log, release_image, ImageParams, PendingLog, Storage,
+    Uuid,
 };
 use std::path::Path;
 use std::sync::Arc;
+
+/// Whether a write log of `log_size` bytes leaves enough of a cache of
+/// `size` bytes for cached data: at least as much as the log holds, which
+/// cache-create needs. Setup checks this before it changes anything. The
+/// error names the biggest log that fits.
+pub(crate) fn check_log_room(size: u64, log_size: u64) -> Result<(), String> {
+    let size = size / (1 << 20) * (1 << 20);
+    if log_size == 0 || log_leaves_room(size, log_size) {
+        return Ok(());
+    }
+    Err(match largest_log(size) {
+        Some(most) => format!(
+            "a {} cache takes a write log of at most {} MiB; one of {} leaves too little room for cached data",
+            fmt_size(size),
+            most >> 20,
+            fmt_size(log_size)
+        ),
+        None => format!("a {} cache is too small for a write log", fmt_size(size)),
+    })
+}
+
+/// A cache of `size` bytes (whole MiB) with a write log of `log_size` holds
+/// at least as much cached data as the log.
+fn log_leaves_room(size: u64, log_size: u64) -> bool {
+    format::Layout::compute_with_log(size, log_size).is_some_and(|l| l.slots * format::LINE_SIZE >= log_size)
+}
+
+/// The biggest write log, in whole MiB and at least 64 MiB, that leaves
+/// enough of a cache of `size` bytes (whole MiB) for cached data. Just
+/// under half of it: the cache also holds its map.
+fn largest_log(size: u64) -> Option<u64> {
+    let mut log = size / 2 / (1 << 20) * (1 << 20);
+    while log >= format::SUGGESTED_MIN_LOG_SIZE {
+        if log_leaves_room(size, log) {
+            return Some(log);
+        }
+        log -= 1 << 20;
+    }
+    None
+}
 
 pub(crate) fn fmt_size(b: u64) -> String {
     const UNITS: [&str; 5] = ["bytes", "KiB", "MiB", "GiB", "TiB"];
@@ -46,6 +87,14 @@ fn fmt_time(unix: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
+/// "NAS volume", as the start of a line: what the drive's backend calls
+/// its volume, with a capital letter.
+pub(crate) fn noun_line(cfg: &Config) -> String {
+    let n = cfg.backend.noun();
+    let mut c = n.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 pub(crate) fn random_uuid() -> Result<Uuid, String> {
     let mut b = [0u8; 16];
     iscsi_target::random::fill(&mut b).map_err(|e| format!("cannot get random bytes: {e}"))?;
@@ -69,72 +118,11 @@ pub(crate) fn parse_args(
     Config::load(Path::new(&config.ok_or("--config FILE is required")?))
 }
 
-/// Opens the NAS volume the configuration names. On Windows the disk is
-/// taken offline first if it is not already; on Linux and macOS cachedisk
-/// logs in to it, with an ISID of its own (not `serve`'s).
+/// Opens the volume the configuration names, through its backend, for a
+/// command that uses it once. `any_bus`: `--any-bus` (see
+/// [`OpenOptions`]).
 pub(crate) fn open_nas(cfg: &Config, any_bus: bool) -> Result<(Arc<dyn Storage>, String), String> {
-    match &cfg.nas {
-        NasSource::Path { path, sector } => {
-            let f = FileStorage::open(path, *sector).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-            let desc = format!("{} ({}, {}-byte sectors)", path.display(), fmt_size(f.size()), sector);
-            Ok((Arc::new(f), desc))
-        }
-        #[cfg(windows)]
-        NasSource::Serial(serial) => {
-            let (f, d) = open_serial_disk(serial, cfg.io, any_bus)?;
-            let desc = format!(
-                "disk {} ({} {}, serial {}, {}, {}-byte sectors)",
-                d.number,
-                d.vendor,
-                d.product,
-                d.serial,
-                fmt_size(d.size),
-                d.sector
-            );
-            Ok((Arc::new(f), desc))
-        }
-        #[cfg(not(windows))]
-        NasSource::Serial(serial) => {
-            let _ = any_bus;
-            crate::nas_iscsi::open_once(cfg, serial)
-        }
-    }
-}
-
-/// Finds the iSCSI disk with this serial number, takes it offline and
-/// clears Windows' read-only mark if needed, and opens it. A disk that
-/// came back after a NAS outage can be marked read-only (Windows' SAN
-/// policy for disks it finds anew).
-#[cfg(windows)]
-pub(crate) fn open_serial_disk(
-    serial: &str,
-    io: cachedisk_engine::IoMode,
-    any_bus: bool,
-) -> Result<(FileStorage, cachedisk_engine::win::DiskInfo), String> {
-    use cachedisk_engine::win;
-    let d = win::find_disk_by_serial(serial).map_err(|e| e.to_string())?;
-    if d.bus_type != win::BUS_TYPE_ISCSI && !any_bus {
-        return Err(format!(
-            "disk {} with serial {serial:?} is not an iSCSI disk (bus type {}); refusing to use it",
-            d.number, d.bus_type
-        ));
-    }
-    if d.read_only || !d.offline {
-        iscsi_target::info!(
-            "{} disk {} so that Windows leaves it alone",
-            match (d.offline, d.read_only) {
-                (false, true) => "taking offline and clearing the read-only mark of",
-                (false, false) => "taking offline",
-                (true, _) => "clearing the read-only mark of",
-            },
-            d.number
-        );
-        win::set_disk_offline_writable(d.number)
-            .map_err(|e| format!("cannot set disk {} offline and writable (run as administrator): {e}", d.number))?;
-    }
-    let f = win::open_disk(d.number, io)
-        .map_err(|e| format!("cannot open disk {} (run as administrator): {e}", d.number))?;
-    Ok((f, d))
+    cfg.backend.open(OpenOptions { any_bus })
 }
 
 pub(crate) fn open_cache(cfg: &Config) -> Result<Arc<dyn Storage>, String> {
@@ -199,9 +187,9 @@ pub fn image_format(args: &[String]) -> Result<(), String> {
         }
         Ok(true)
     })?;
-    let _lock = lock::lock_nas(&cfg)?;
+    let _lock = lock::lock_volume(&cfg)?;
     let (nas, desc) = open_nas(&cfg, any_bus)?;
-    println!("NAS volume: {desc}");
+    println!("{}: {desc}", noun_line(&cfg));
     match format::read_image(&*nas) {
         Ok(ImageState::Formatted { header, .. }) => println!(
             "It holds cachedisk volume {} ({:?}, {}). Formatting destroys it.",
@@ -239,7 +227,7 @@ pub fn image_info(args: &[String]) -> Result<(), String> {
         Ok(false)
     })?;
     let (nas, desc) = open_nas(&cfg, any_bus)?;
-    println!("NAS volume: {desc}");
+    println!("{}: {desc}", noun_line(&cfg));
     match format::read_image(&*nas).map_err(|e| format!("no valid cachedisk header: {e}"))? {
         ImageState::Blank => println!("blank (not formatted)"),
         ImageState::Formatted { header: h, copy } => {
@@ -306,13 +294,7 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
         if log_size % (1 << 20) != 0 || log_size < format::SUGGESTED_MIN_LOG_SIZE {
             return Err("the write log must be a whole number of MiB, at least 64M (or 0: write-through)".into());
         }
-        if format::Layout::compute_with_log(size, log_size).map_or(true, |l| l.slots * format::LINE_SIZE < log_size) {
-            return Err(format!(
-                "a {} write log leaves too little of a {} cache for cached data",
-                fmt_size(log_size),
-                fmt_size(size)
-            ));
-        }
+        check_log_room(size, log_size)?;
     }
     if path.exists() {
         if !replace && device_size.is_some() {
@@ -332,10 +314,11 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
         if let Some((sb, pending)) = open_cache(&cfg).ok().and_then(|ssd| pending_log(&*ssd).ok()) {
             if pending.records > 0 && !discard_unwritten {
                 return Err(format!(
-                    "the write log of {} holds writes that have not reached the NAS yet ({}); run serve until \
+                    "the write log of {} holds writes that have not reached the {} yet ({}); run serve until \
                      they are written back (cache-info shows how far it got), or add --discard-unwritten to drop \
                      them",
                     path.display(),
+                    cfg.backend.place(),
                     fmt_pending(&pending)
                 ));
             }
@@ -343,22 +326,23 @@ pub fn cache_create(args: &[String]) -> Result<(), String> {
                 // The volume may be tied to the old cache's log; then no other
                 // cache could attach it.
                 let release = || -> Result<_, String> {
-                    let _nas_lock = lock::lock_nas(&cfg)?;
+                    let _nas_lock = lock::lock_volume(&cfg)?;
                     let (nas, _) = open_nas(&cfg, false)?;
                     release_image(&*nas, Some(&sb)).map_err(|e| e.to_string())
                 };
                 let released = release();
                 match released {
-                    Ok(Some(_)) => println!("Released the NAS volume from the old cache."),
+                    Ok(Some(_)) => println!("Released the {} from the old cache.", cfg.backend.noun()),
                     Ok(None) => {}
                     Err(e) => println!(
-                        "Could not check whether the NAS volume is tied to the old cache ({e}). If serve refuses \
-                         the volume later, run image-release --force."
+                        "Could not check whether the {} is tied to the old cache ({e}). If serve refuses the \
+                         volume later, run image-release --force.",
+                        cfg.backend.noun()
                     ),
                 }
             }
             if pending.records > 0 {
-                println!("Dropped writes that had not reached the NAS: {}.", fmt_pending(&pending));
+                println!("Dropped writes that had not reached the {}: {}.", cfg.backend.place(), fmt_pending(&pending));
             }
         }
         drop(lock);
@@ -430,19 +414,23 @@ pub fn cache_discard(args: &[String]) -> Result<(), String> {
         }
         Ok(false)
     })?;
-    let _locks = (lock::lock_nas(&cfg)?, lock::lock_cache(&cfg)?);
+    let _locks = (lock::lock_volume(&cfg)?, lock::lock_cache(&cfg)?);
     let ssd = open_cache(&cfg)?;
     let (_, pending) = pending_log(&*ssd).map_err(|e| format!("no valid cache: {e}"))?;
     if pending.records > 0 {
-        println!("The cache's write log holds writes that have not reached the NAS: {}.", fmt_pending(&pending));
+        println!(
+            "The cache's write log holds writes that have not reached the {}: {}.",
+            cfg.backend.place(),
+            fmt_pending(&pending)
+        );
     } else {
-        println!("The cache's write log holds nothing the NAS lacks.");
+        println!("The cache's write log holds nothing the {} lacks.", cfg.backend.place());
     }
     if !yes {
         return Err("nothing was changed; add --yes to drop the cache's contents (and the data above)".into());
     }
     let (nas, desc) = open_nas(&cfg, false)?;
-    println!("NAS volume: {desc}");
+    println!("{}: {desc}", noun_line(&cfg));
     let r = discard_cache(&*nas, &*ssd, random_uuid()?).map_err(|e| format!("cannot discard the cache: {e}"))?;
     println!(
         "Discarded the cache's contents{}. The next serve starts with an empty cache.",
@@ -458,15 +446,10 @@ pub fn cache_discard(args: &[String]) -> Result<(), String> {
 /// mounted.
 pub fn image_grow(args: &[String]) -> Result<(), String> {
     let cfg = parse_args(args, |_, _| Ok(false))?;
-    let _lock = lock::lock_nas(&cfg)?;
-    #[cfg(windows)]
-    if let NasSource::Serial(serial) = &cfg.nas {
-        let d = cachedisk_engine::win::find_disk_by_serial(serial).map_err(|e| e.to_string())?;
-        cachedisk_engine::win::update_disk_size(d.number)
-            .map_err(|e| format!("cannot have Windows read the size of disk {} again: {e}", d.number))?;
-    }
+    let _lock = lock::lock_volume(&cfg)?;
+    cfg.backend.resized()?;
     let (nas, desc) = open_nas(&cfg, false)?;
-    println!("NAS volume: {desc}");
+    println!("{}: {desc}", noun_line(&cfg));
     let (header, copy) = match format::read_image(&*nas).map_err(|e| format!("no valid cachedisk header: {e}"))? {
         ImageState::Blank => return Err("the volume is blank (not formatted)".into()),
         ImageState::Formatted { header, copy } => (header, copy),
@@ -475,10 +458,11 @@ pub fn image_grow(args: &[String]) -> Result<(), String> {
     let room = nas.size().saturating_sub(header.data_offset) / line * line;
     if room <= header.virtual_size {
         return Err(format!(
-            "the NAS volume ({}) has no room for a bigger drive than the {} it is: make the volume bigger on the \
-             NAS first",
+            "the {} ({}) has no room for a bigger drive than the {} it is: make the volume bigger on the {} first",
+            cfg.backend.noun(),
             fmt_size(nas.size()),
-            fmt_size(header.virtual_size)
+            fmt_size(header.virtual_size),
+            cfg.backend.place()
         ));
     }
     let (grown, _) = format::write_next_image(&*nas, &header, copy, |h| h.virtual_size = room)
@@ -500,9 +484,9 @@ pub fn image_release(args: &[String]) -> Result<(), String> {
         }
         Ok(true)
     })?;
-    let _lock = lock::lock_nas(&cfg)?;
+    let _lock = lock::lock_volume(&cfg)?;
     let (nas, desc) = open_nas(&cfg, any_bus)?;
-    println!("NAS volume: {desc}");
+    println!("{}: {desc}", noun_line(&cfg));
     match format::read_image(&*nas).map_err(|e| format!("no valid cachedisk header: {e}"))? {
         ImageState::Blank => return Err("the volume is blank (not formatted)".into()),
         ImageState::Formatted { header, .. } if header.flags & format::IMAGE_DIRTY == 0 => {
@@ -620,5 +604,40 @@ mod tests {
         assert_eq!(fmt_time(951_782_400 + 3_661), "2000-02-29 01:01:01 UTC");
         assert_eq!(fmt_size(512), "512 bytes");
         assert_eq!(fmt_size(48 << 30), "48.0 GiB");
+    }
+
+    #[test]
+    fn a_write_log_leaves_room_for_cached_data() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // Half of the cache is too much: the cache also holds its map. A
+        // 2 GiB cache with a 1 GiB log was refused only once setup had made
+        // the drive's partition (the trial on a PC in use, 2026-12-22).
+        assert_eq!(
+            check_log_room(2 * GIB, GIB).unwrap_err(),
+            "a 2.0 GiB cache takes a write log of at most 1022 MiB; one of 1.0 GiB leaves too little room for cached data"
+        );
+        assert!(check_log_room(2 * GIB, 1022 * MIB).is_ok());
+        assert!(check_log_room(2 * GIB, 1023 * MIB).is_err());
+        assert!(check_log_room(3 * GIB, GIB).is_ok());
+        assert!(check_log_room(2 * GIB, 0).is_ok(), "write-through");
+        // The app's write log slider stays at or under these (its tests).
+        assert_eq!(largest_log(GIB), Some(510 * MIB));
+        assert_eq!(largest_log(2 * GIB), Some(1022 * MIB));
+        assert_eq!(largest_log(8 * GIB), Some(4094 * MIB));
+        // The biggest log fits, and 1 MiB more does not, at every size.
+        for size in [64 * MIB, GIB, 8 * GIB, 17 * GIB, 100 * GIB + 7 * MIB, 3 << 40, 40 << 40] {
+            match largest_log(size) {
+                Some(most) => {
+                    assert!(log_leaves_room(size, most), "{size}: {most}");
+                    assert!(check_log_room(size, most).is_ok());
+                    assert!(check_log_room(size, most + MIB).is_err(), "{size}: {most}");
+                    assert!(most < size / 2 && most > size / 2 - size / 2048 - 8 * MIB, "{size}: {most}");
+                }
+                None => assert!(check_log_room(size, 64 * MIB).unwrap_err().contains("too small"), "{size}"),
+            }
+        }
+        // cache-create rounds the size down to whole MiB first.
+        assert!(check_log_room(2 * GIB + 1000, 1022 * MIB).is_ok());
     }
 }

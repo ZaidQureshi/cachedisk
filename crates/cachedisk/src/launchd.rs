@@ -499,6 +499,10 @@ impl Host for Launchd {
     fn waits_for_nas(&self) -> bool {
         true
     }
+
+    fn waiting_for_nas(&mut self, cfg: &Config, _why: &str, normal: bool) -> Option<String> {
+        cfg.backend.bring_up(normal)
+    }
 }
 
 /// The service's log file, with the time on each line; started afresh

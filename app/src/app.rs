@@ -2517,10 +2517,17 @@ pub fn write_log_size(cache: u64) -> u64 {
 /// The smallest write log cachedisk setup takes.
 const MIN_LOG: u64 = 64 << 20;
 
-/// The biggest write log a cache of `cache` bytes takes: half of it, in
-/// whole MiB (as cachedisk setup checks).
+/// The biggest write log a cache of `cache` bytes takes, in whole MiB: a
+/// little under half of it. cachedisk setup takes a log only if the cache
+/// keeps at least as much room for cached data, besides its map (two
+/// copies of 32 bytes per 256 KiB line, in whole MiB, after its first MiB).
+/// This leaves room for the biggest map such a cache can have, so it never
+/// offers more than setup takes.
 fn max_log(cache: u64) -> u64 {
-    (cache / 2) >> 20 << 20
+    const MIB: u64 = 1 << 20;
+    let cache = cache / MIB * MIB;
+    let map = (4096 + cache / (256 << 10) * 32).next_multiple_of(MIB);
+    (cache.saturating_sub(MIB + 2 * map + (256 << 10)) / 2) / MIB * MIB
 }
 
 /// The write log's size in a cache's settings, for fast writes.
@@ -2546,8 +2553,8 @@ impl LogSize {
     }
 }
 
-/// The write log's slider, under Fast: whole GiB, from 1 GiB to half of the
-/// cache, with what it leaves for cached reads.
+/// The write log's slider, under Fast: whole GiB, from 1 GiB to a little
+/// under half of the cache, with what it leaves for cached reads.
 fn write_log_control(ui: &mut Ui, theme: Theme, enabled: bool, cache: u64, log: &mut LogSize) {
     let now = log.bytes(cache);
     let suggested = write_log_size(cache);
@@ -3015,10 +3022,25 @@ mod tests {
         assert_eq!(LogSize::Current(8 * GIB).bytes(200 * GIB), 8 * GIB);
         assert_eq!(LogSize::Current(8 * GIB).bytes(32 * GIB), 2 * GIB);
         assert_eq!(LogSize::Current(0).bytes(200 * GIB), 12 * GIB);
-        // Chosen: at most half of the cache, at least 64 MiB.
+        // Chosen: a little under half of the cache at most, at least 64 MiB.
         assert_eq!(LogSize::Chosen(100 * GIB).bytes(1024 * GIB), 100 * GIB);
-        assert_eq!(LogSize::Chosen(100 * GIB).bytes(150 * GIB), 75 * GIB);
+        assert_eq!(LogSize::Chosen(100 * GIB).bytes(150 * GIB), 76780 << 20);
         assert_eq!(LogSize::Chosen(1).bytes(150 * GIB), MIN_LOG);
-        assert_eq!(max_log(GIB + 3), 512 << 20);
+    }
+
+    #[test]
+    fn the_biggest_write_log_is_one_setup_takes() {
+        // cachedisk setup takes a write log of at most 510 MiB for a 1 GiB
+        // cache, 1022 MiB for 2 GiB and 4094 MiB for 8 GiB (its own tests
+        // say so): half of the cache is too much. A 2 GiB cache with a 1 GiB
+        // log was refused on a PC in use (2026-12-22). max_log stays at or
+        // under what setup takes.
+        assert_eq!(max_log(GIB + 3), 510 << 20);
+        assert_eq!(max_log(2 * GIB), 1022 << 20);
+        assert_eq!(max_log(8 * GIB), 4093 << 20);
+        // The slider's top for the smallest cache it offers: 3 GiB, not 4.
+        assert_eq!(max_log(MIN_CACHE_GIB * GIB) / GIB, 3);
+        assert_eq!(max_log(9 * GIB) / GIB, 4);
+        assert!(max_log(40 << 40) < 20 << 40);
     }
 }

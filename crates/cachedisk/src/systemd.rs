@@ -155,12 +155,11 @@ fn service_unit(cfg: &Config, exe: &Path, conf: &Path) -> String {
 [Unit]
 Description=$disk drive {name}
 Documentation=https://github.com/ZaidQureshi/cachedisk/blob/main/docs/linux.md
-# A wait for the NAS must not hold up the boot: no ordering against the
+# A wait for the {place} must not hold up the boot: no ordering against the
 # boot targets, which the default dependencies would add.
 DefaultDependencies=no
 Requires=sysinit.target
-After=sysinit.target network-online.target
-Wants=network-online.target
+{after}
 Conflicts=shutdown.target
 Before=shutdown.target
 # `cachedisk stop -c FILE` stops the drive, and is refused while it is in
@@ -189,6 +188,12 @@ LimitMEMLOCK=infinity
 WantedBy=multi-user.target
 ",
         name = cfg.name,
+        place = cfg.backend.place(),
+        after = if cfg.backend.needs_network() {
+            "After=sysinit.target network-online.target\nWants=network-online.target"
+        } else {
+            "After=sysinit.target"
+        },
         exe = quoted(exe),
         conf = quoted(conf),
     )
@@ -992,7 +997,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     crate::nbd::harden();
     shutdown::install(Mode::Service);
-    let mut host = Systemd::new();
+    let mut host = Systemd::new(cfg.backend.place());
     serve::run(&cfg, &mut host)?;
     if shutdown::reason() == Some(Reason::Restart) {
         info!("exiting with status {RESTART_STATUS}: systemd starts cachedisk again, and it takes the device back");
@@ -1008,10 +1013,12 @@ struct Systemd {
     watchdog: Option<Duration>,
     last_ping: Instant,
     last_status: Instant,
+    /// Where the backend's volume is, for the status line ("NAS").
+    place: &'static str,
 }
 
 impl Systemd {
-    fn new() -> Systemd {
+    fn new(place: &'static str) -> Systemd {
         let notify = std::env::var("NOTIFY_SOCKET").ok().and_then(|p| {
             let addr = match p.strip_prefix('@') {
                 Some(name) => SocketAddr::from_abstract_name(name.as_bytes()).ok()?,
@@ -1027,7 +1034,7 @@ impl Systemd {
             .filter(|&u| ours && u > 0)
             .map(Duration::from_micros);
         let now = Instant::now();
-        Systemd { notify, watchdog, last_ping: now, last_status: now }
+        Systemd { notify, watchdog, last_ping: now, last_status: now, place }
     }
 
     fn send(&self, msg: &str) {
@@ -1053,16 +1060,19 @@ impl Host for Systemd {
         true
     }
 
-    fn waiting_for_nas(&mut self, _cfg: &Config, why: &str, _normal: bool) -> Option<String> {
-        self.send(&format!("STATUS=waiting for the NAS volume: {why}"));
+    fn waiting_for_nas(&mut self, cfg: &Config, why: &str, normal: bool) -> Option<String> {
+        self.send(&format!("STATUS=waiting for the {}: {why}", cfg.backend.noun()));
         self.ping();
-        None
+        cfg.backend.bring_up(normal)
     }
 
     fn state(&mut self, state: State) {
         match state {
             State::Starting => self.send("STATUS=starting"),
-            State::Detaching => self.send("STATUS=detaching: writing the write log back to the NAS"),
+            State::Detaching => {
+                let text = format!("STATUS=detaching: writing the write log back to the {}", self.place);
+                self.send(&text)
+            }
             // A restart in place is not a stop: systemd must start it again.
             State::Stopping if shutdown::reason() == Some(Reason::Restart) => self.send("STATUS=restarting in place"),
             State::Stopping => self.send("STOPPING=1\nSTATUS=stopping"),
@@ -1082,8 +1092,9 @@ impl Host for Systemd {
             let s = cx.engine.stats();
             let link = cx.engine.link_status();
             self.send(&format!(
-                "STATUS=serving; {} MiB in the write log; NAS {}",
+                "STATUS=serving; {} MiB in the write log; {} {}",
                 s.log.used >> 20,
+                self.place,
                 match link.state {
                     cachedisk_engine::LinkState::Up => "reachable",
                     cachedisk_engine::LinkState::Down => "away",
@@ -1134,6 +1145,25 @@ mod tests {
         assert_eq!(drive_state(p["cachedisk-a.service"].get("ActiveState").map(String::as_str)), "running");
         assert_eq!(drive_state(Some("activating")), "starting");
         assert_eq!(drive_state(None), "unknown");
+    }
+
+    #[test]
+    fn only_a_drive_on_the_network_waits_for_it() {
+        let (exe, conf) = (Path::new("/usr/bin/cachedisk"), Path::new("/etc/cachedisk/data.conf"));
+        let nas = service_unit(&cfg("data"), exe, conf);
+        for line in ["After=sysinit.target network-online.target", "Wants=network-online.target"] {
+            assert!(nas.lines().any(|l| l == line), "{line}: {nas}");
+        }
+        let disk = Config::parse(
+            "backend = disk\ndisk_partition = 0F1E2D3C-4B5A-6978-8796-A5B4C3D2E1F0\n\
+             cache_path = /var/lib/cachedisk/c.bin\nname = data\n",
+            Path::new("t"),
+        )
+        .unwrap();
+        let disk = service_unit(&disk, exe, conf);
+        assert!(!disk.contains("network-online"), "{disk}");
+        assert!(disk.lines().any(|l| l == "After=sysinit.target"), "{disk}");
+        assert!(disk.contains("\n# A wait for the disk must not hold up the boot"), "{disk}");
     }
 
     #[test]

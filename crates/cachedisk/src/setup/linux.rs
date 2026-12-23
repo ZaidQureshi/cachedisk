@@ -10,7 +10,8 @@
 
 use super::*;
 use crate::accounts::{self, Account};
-use crate::config::{Config, NasSource};
+use crate::backend::{Reach, UndoStep};
+use crate::config::Config;
 use crate::drives::Installed;
 use crate::rootfiles::{check_root_only, must_be_root, write_atomic};
 use crate::status::{self, read_status};
@@ -253,7 +254,7 @@ fn really_blank(cfg: &Config) -> Result<bool, String> {
     let size = nas.size();
     let mut buf = vec![0u8; HEAD];
     for at in [0, size.saturating_sub(HEAD as u64)] {
-        nas.read_at(at, &mut buf).map_err(|e| format!("cannot read the NAS volume: {e}"))?;
+        nas.read_at(at, &mut buf).map_err(|e| format!("cannot read the {}: {e}", cfg.backend.noun()))?;
         if buf.iter().any(|&b| b != 0) {
             return Ok(false);
         }
@@ -446,6 +447,8 @@ pub(super) fn allow_mount(r: &NameRequest) -> Result<String, String> {
 enum Undo {
     File(PathBuf),
     Dir(PathBuf),
+    /// The backend's own step.
+    Volume(UndoStep),
     Service(PathBuf),
 }
 
@@ -457,6 +460,7 @@ fn undo(done: Vec<Undo>) {
                     println!("Deleted {}.", p.display());
                 }
             }
+            Undo::Volume(step) => step(),
             Undo::Dir(p) => {
                 if fs::remove_dir(&p).is_ok() {
                     println!("Deleted the folder {}.", p.display());
@@ -510,8 +514,8 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
         return Err(format!("there is a drive called {} already", r.name));
     }
     let configs = configs_of(&installed);
-    let uses = |c: &&Config| matches!(&c.nas, NasSource::Serial(s) if s.eq_ignore_ascii_case(&r.serial));
-    if let Some(c) = configs.iter().find(uses) {
+    let id = r.volume.id();
+    if let Some(c) = configs.iter().find(|c| c.backend.id().same(&id)) {
         return Err(format!("the drive {} uses this volume already", c.name));
     }
     // The cache goes on one of the file systems local-disks lists.
@@ -547,18 +551,17 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
     }
     let cache_dir = cache_folder(&disk.root);
     let cache_path = cache_dir.join(format!("{}-cache.bin", r.name));
-    let nas_secret = dir.join(format!("{}-nas-chap.txt", r.name));
-    if let Some(f) = [&cache_path, &nas_secret].into_iter().find(|f| f.exists()) {
+    let volume = r.volume.settings(dir, &r.name);
+    let volume_files: Vec<&Path> = volume.files.iter().map(|(f, _)| f.as_path()).collect();
+    if let Some(f) = [cache_path.as_path()].into_iter().chain(volume_files.iter().copied()).find(|f| f.exists()) {
         return Err(format!("{} exists already", f.display()));
     }
     let mut text = format!(
         "# Written by cachedisk setup. cachedisk --help lists every setting.\nname = {}\nnames = cachedisk\n\
-         frontend = nbd\nnas_serial = {}\nnas_target = {}\nnas_portal = {}\n",
-        r.name, r.serial, r.target, r.portal
+         frontend = nbd\n",
+        r.name
     );
-    if let Some((user, _)) = &r.chap {
-        text += &format!("nas_chap_user = {user}\nnas_chap_secret_file = {}\n", nas_secret.display());
-    }
+    text += &volume.lines;
     text +=
         &format!("cache_path = {}\ncache_size = {}\nlog_size = {}\n", cache_path.display(), r.cache_size, r.log_size);
     // The account that asked mounts the drive without a password.
@@ -568,11 +571,11 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
         None => {}
     }
     let cfg = Config::parse(&text, &conf).map_err(|e| format!("the request makes no valid settings: {e}"))?;
-    let secret_named = cfg.nas_login.as_ref().and_then(|l| l.chap.as_ref()).map(|(_, f)| f.clone());
-    if cfg.cache_path != cache_path || secret_named != r.chap.as_ref().map(|_| nas_secret.clone()) {
+    if cfg.cache_path != cache_path || cfg.backend.files() != volume_files {
         return Err("the drive's files cannot be named in its settings (a # in a folder's name?)".into());
     }
-    let login = cfg.nas_login.clone().ok_or("the settings have no NAS login")?;
+
+    r.volume.start()?;
 
     step("Writing the drive's settings");
     if make_dir(dir, 0o755)? {
@@ -582,9 +585,9 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
     if make_dir(&cache_dir, 0o700)? {
         done.push(Undo::Dir(cache_dir.clone()));
     }
-    if let Some((_, secret)) = &r.chap {
-        write_new(&nas_secret, secret.as_bytes(), 0o600)?;
-        done.push(Undo::File(nas_secret.clone()));
+    for (file, secret) in &volume.files {
+        write_new(file, secret.as_bytes(), 0o600)?;
+        done.push(Undo::File(file.clone()));
     }
     write_new(&conf, text.as_bytes(), 0o644)?;
     done.push(Undo::File(conf.clone()));
@@ -596,13 +599,31 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
         done.push(Undo::Dir(d.clone()));
     }
 
-    step(&format!("Logging in to {} on the NAS", login.target));
+    // The backend's steps (iSCSI: the login to the NAS, which opening the
+    // volume makes here), each undone with the rest if a later step fails.
+    // Plain setup through pkexec erases nothing that holds data: its
+    // password prompt does not say that it would. Nor does setup-erase
+    // through pkexec, unless it runs as the packaged program (whose
+    // prompt says so).
+    let (may_erase, erase_needs) = erase_rule(accounts::through_pkexec(), erase_command, accounts::own_prompt());
+    let mut steps = Vec::new();
+    // The new drive's cache folder and the other drives' caches stay.
+    let protected: Vec<PathBuf> =
+        [cache_dir.clone()].into_iter().chain(configs.iter().map(|c| c.cache_path.clone())).collect();
+    let how = Reach {
+        drive: &r.name,
+        may_erase: may_erase && r.format && r.erase_other_data,
+        protected: &protected,
+        confirm: &|_| Ok(()),
+    };
+    let reached = r.volume.reach(&how, &mut steps);
+    done.extend(steps.into_iter().map(Undo::Volume));
+    reached?;
     let (nas, desc) = crate::admin::open_nas(&cfg, false)?;
-    println!("The NAS volume: {desc}.");
+    println!("The {}: {desc}.", cfg.backend.noun());
     // What the volume holds, looked at here (not as the request says).
     let state = format::read_image(&*nas);
     drop(nas);
-    let (may_erase, erase_needs) = erase_rule(accounts::through_pkexec(), erase_command, accounts::own_prompt());
     let new_volume = match state {
         Ok(ImageState::Formatted { header, .. }) if !r.format => {
             if header.flags & format::IMAGE_DIRTY != 0 {
@@ -653,6 +674,8 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
     }
     done.push(Undo::Service(conf.clone()));
     systemd::command(&with_conf(&conf, &["install", "--start"]))?;
+    // The service keeps the volume ready from now on.
+    done.retain(|u| !matches!(u, Undo::Volume(_)));
 
     // What the drive holds: a new drive's first MiB is zeros.
     let dev = served_device(&cfg)?;
@@ -734,7 +757,7 @@ fn files_of(c: &Config) -> Vec<PathBuf> {
     let mut v = vec![c.cache_path.clone(), c.status_path.clone(), c.log_path.clone(), c.file.clone()];
     v.push(PathBuf::from(crate::control::channel_name(c)));
     v.extend(c.chap_secret_file.clone());
-    v.extend(c.nas_login.as_ref().and_then(|l| l.chap.as_ref()).map(|(_, f)| f.clone()));
+    v.extend(c.backend.files());
     v
 }
 
@@ -767,10 +790,17 @@ pub(super) fn remove(r: &RemoveRequest) -> Result<String, String> {
         step("Starting the drive, to write everything back");
         systemd::start_units(&cfg, std::slice::from_ref(&i.service))?;
     }
-    step("Writing everything back to the NAS and releasing the volume");
+    step(&format!("Writing everything back to the {} and releasing the volume", cfg.backend.place()));
     crate::serve::detach(&with_conf(&conf, &[]))?;
     step("Removing the drive's service");
     systemd::command(&with_conf(&conf, &["uninstall"]))?;
+    // The backend lets go of the volume (the iSCSI login ended with the
+    // service).
+    if let Some(setup) = cfg.backend.kind().setup() {
+        let others: Vec<_> =
+            configs_of(&installed).into_iter().filter(|c| c.name != cfg.name).map(|c| c.backend).collect();
+        setup.release(&*cfg.backend, &others);
+    }
     step(if r.delete_cache { "Deleting the drive's cache and settings" } else { "Deleting the drive's settings" });
     for f in files_of(&cfg) {
         if !r.delete_cache && f == cfg.cache_path {
@@ -791,7 +821,7 @@ pub(super) fn remove(r: &RemoveRequest) -> Result<String, String> {
     if let Some(d) = cfg.cache_path.parent().filter(|d| d.file_name().is_some_and(|n| n == "cachedisk")) {
         remove_empty_dir(d);
     }
-    Ok(format!("the drive {} is removed; its volume on the NAS keeps everything it holds", r.name))
+    Ok(format!("the drive {} is removed; its volume on the {} keeps everything it holds", r.name, cfg.backend.place()))
 }
 
 /// The local file system a path is on: the one whose root is the longest
@@ -875,7 +905,7 @@ pub(super) fn resize_cache(r: &ResizeRequest) -> Result<String, String> {
         step("Starting the drive, to write everything back");
         systemd::start_units(&cfg, std::slice::from_ref(&i.service))?;
     }
-    step("Writing everything back to the NAS and releasing the volume");
+    step(&format!("Writing everything back to the {} and releasing the volume", cfg.backend.place()));
     if let Err(e) = crate::serve::detach(&with_conf(&conf, &[])) {
         if running {
             let units: Vec<String> = std::iter::once(i.service.clone()).chain(mounted.iter().cloned()).collect();
@@ -954,7 +984,8 @@ pub(super) fn grow(r: &NameRequest) -> Result<String, String> {
         unmount_units(&i.service, &r.name)?;
         stop_drive(&cfg, &i.service)?;
     }
-    step("Growing the drive to fill its volume on the NAS");
+    let place = cfg.backend.place();
+    step(&format!("Growing the drive to fill its volume on the {place}"));
     if let Err(e) = crate::admin::image_grow(&c) {
         if running {
             if let Err(e) = start_drive(&cfg, &i.service) {
@@ -991,9 +1022,9 @@ pub(super) fn grow(r: &NameRequest) -> Result<String, String> {
         stop_drive(&cfg, &i.service)?;
     }
     Ok(if grown {
-        format!("the drive {} and its file system now fill its volume on the NAS", r.name)
+        format!("the drive {} and its file system now fill its volume on the {place}", r.name)
     } else {
-        format!("the drive {} now fills its volume on the NAS", r.name)
+        format!("the drive {} now fills its volume on the {place}", r.name)
     })
 }
 

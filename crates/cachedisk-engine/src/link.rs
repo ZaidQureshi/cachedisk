@@ -16,6 +16,7 @@
 //! and nothing is written to it again. See `docs/hardening.md`, section 1.
 
 use crate::align::{AlignedBuf, BufPool};
+use crate::engine::Names;
 use crate::format::{self, ImageHeader, ImageState, HEADER_SIZE, IMAGE_HEADER_OFFSETS};
 use crate::storage::Storage;
 use std::collections::VecDeque;
@@ -123,6 +124,8 @@ pub(crate) struct LinkOptions {
     /// Time between two header checks while it is up (background thread).
     pub check_interval: Duration,
     pub write_back: bool,
+    /// What messages call the volume and its place.
+    pub names: Names,
 }
 
 /// What a request is for, which sets how long it may take and whether it
@@ -228,11 +231,12 @@ struct HeaderTrack {
     sector: u32,
 }
 
-/// Header checks a verdict can fail.
-fn verdict(found: &ImageHeader, t: &HeaderTrack) -> Result<(), String> {
+/// Header checks a verdict can fail. `noun` is what messages call the
+/// volume.
+fn verdict(found: &ImageHeader, t: &HeaderTrack, noun: &str) -> Result<(), String> {
     let cur = &t.current;
     if found.image_uuid != cur.image_uuid {
-        return Err(format!("the NAS disk now holds another volume ({})", found.image_uuid));
+        return Err(format!("the {noun} now holds another cachedisk volume ({})", found.image_uuid));
     }
     if found.generation > cur.generation || (found.generation == cur.generation && found.cache_uuid != cur.cache_uuid) {
         return Err(format!(
@@ -627,7 +631,7 @@ impl Inner {
             // the newest copy, and check that it is ours.
             let (found, copy) = self.read_header(due)?;
             let mut t = lock(&self.header);
-            if let Err(why) = verdict(&found, &t) {
+            if let Err(why) = verdict(&found, &t, self.opts.names.noun) {
                 drop(t);
                 self.fence(why.clone());
                 return Err(fault_error(Fault::NasDown, why));
@@ -663,7 +667,7 @@ impl Inner {
         let _io = lock(&self.header_io);
         let (found, _) = self.read_header(due)?;
         let t = lock(&self.header);
-        if let Err(why) = verdict(&found, &t) {
+        if let Err(why) = verdict(&found, &t, self.opts.names.noun) {
             drop(t);
             self.fence(why.clone());
             return Err(fault_error(Fault::NasDown, why));
@@ -691,7 +695,7 @@ impl Inner {
                     if matches!(due.class, Class::Advisory | Class::Prefetch) {
                         return Err(e);
                     }
-                    self.go_down(format!("a NAS request failed: {e}"));
+                    self.go_down(format!("a {} request failed: {e}", self.opts.names.place));
                     if due.class != Class::Foreground || retried {
                         return Err(e);
                     }
@@ -702,7 +706,11 @@ impl Inner {
                     }
                 }
                 Outcome::TimedOut => {
-                    let msg = format!("the NAS did not answer within {}", secs(self.wait_of(due.class)));
+                    let msg = format!(
+                        "the {} did not answer within {}",
+                        self.opts.names.place,
+                        secs(self.wait_of(due.class))
+                    );
                     self.go_down(msg.clone());
                     return Err(fault_error(Fault::NasWaiting, msg));
                 }
@@ -727,12 +735,18 @@ impl Inner {
                 LinkState::Up if due.epoch.is_some_and(|e| e != st.up_epoch) => {
                     return Err(fault_error(
                         Fault::NasWaiting,
-                        "the NAS was unreachable since writeback last started from its verified point",
+                        format!(
+                            "the {} was unreachable since writeback last started from its verified point",
+                            self.opts.names.place
+                        ),
                     ))
                 }
                 LinkState::Up => return Ok((st.dev.clone(), st.incarnation)),
                 LinkState::Fenced => {
-                    return Err(fault_error(Fault::NasDown, format!("the NAS volume is not used: {}", st.reason)))
+                    return Err(fault_error(
+                        Fault::NasDown,
+                        format!("the {} is not used: {}", self.opts.names.noun, st.reason),
+                    ))
                 }
                 LinkState::Down => {}
             }
@@ -741,7 +755,7 @@ impl Inner {
             if fail_fast {
                 return Err(fault_error(
                     Fault::NasDown,
-                    format!("the NAS has not answered for {}: {}", secs(down_for), st.reason),
+                    format!("the {} has not answered for {}: {}", self.opts.names.place, secs(down_for), st.reason),
                 ));
             }
             let now = Instant::now();
@@ -753,7 +767,12 @@ impl Inner {
                 st = self.lock();
                 continue;
             }
-            let not_up = || fault_error(Fault::NasWaiting, format!("the NAS is not reachable: {}", self.lock().reason));
+            let not_up = || {
+                fault_error(
+                    Fault::NasWaiting,
+                    format!("the {} is not reachable: {}", self.opts.names.place, self.lock().reason),
+                )
+            };
             if due.class != Class::Foreground || self.pool.is_none() || now >= due.deadline {
                 drop(st);
                 return Err(not_up());
@@ -843,7 +862,7 @@ impl Inner {
             st.since = Instant::now();
             st.outages += 1;
             st.next_probe = st.since;
-            crate::engine::warn_now(&format!("NAS link down: {reason}"));
+            crate::engine::warn_now(&format!("{} link down: {reason}", self.opts.names.place));
             st.reason = reason;
         }
         drop(st);
@@ -911,9 +930,14 @@ impl Inner {
                 st.since = Instant::now();
                 st.up_epoch += 1;
                 crate::engine::warn_now(&format!(
-                    "NAS link up again after {}{}",
+                    "{} link up again after {}{}",
+                    self.opts.names.place,
                     secs(down_for),
-                    if new_handle { " (the disk was opened again)" } else { "" }
+                    if new_handle {
+                        format!(" (the {} was opened again)", self.opts.names.noun)
+                    } else {
+                        String::new()
+                    }
                 ));
             }
             Ok(_) => {}
@@ -935,17 +959,17 @@ impl Inner {
         let mut handle = (dev, false);
         if let Err(e) = &found {
             if e.kind() == io::ErrorKind::TimedOut {
-                return Err("the NAS did not answer a read of the volume header".into());
+                return Err(format!("the {} did not answer a read of the volume header", self.opts.names.place));
             }
             let device = self.device.clone();
             let opened = match &self.pool {
                 None => device.open(),
                 Some(_) => match self.run_plain(move || device.open(), deadline) {
                     Some(r) => r,
-                    None => return Err("opening the NAS disk again did not finish in time".into()),
+                    None => return Err(format!("opening the {} again did not finish in time", self.opts.names.noun)),
                 },
             };
-            let new = opened.map_err(|e| format!("cannot open the NAS disk again: {e}"))?;
+            let new = opened.map_err(|e| format!("cannot open the {} again: {e}", self.opts.names.noun))?;
             found = self.read_header_on(&new, deadline);
             handle = (new, true);
         }
@@ -963,7 +987,7 @@ impl Inner {
             self.fence(why.clone());
             return Err(why);
         }
-        if let Err(why) = verdict(&h, &t) {
+        if let Err(why) = verdict(&h, &t, self.opts.names.noun) {
             drop(t);
             self.fence(why.clone());
             return Err(why);
@@ -1249,6 +1273,7 @@ mod tests {
             probe_interval: 10 * MS,
             check_interval: Duration::ZERO,
             write_back: true,
+            names: Names::default(),
         }
     }
 
@@ -1481,30 +1506,33 @@ mod tests {
             min_size: 0,
             sector: 512,
         };
-        assert!(verdict(&cur, &t).is_ok());
+        assert!(verdict(&cur, &t, "NAS volume").is_ok());
         let mut other = cur.clone();
         other.cache_uuid = Uuid::from_random([5; 16]);
-        assert!(verdict(&other, &t).unwrap_err().contains("attached by cache"));
+        assert!(verdict(&other, &t, "NAS volume").unwrap_err().contains("attached by cache"));
         let mut newer = cur.clone();
         newer.generation += 1;
-        assert!(verdict(&newer, &t).unwrap_err().contains("attached by cache"));
+        assert!(verdict(&newer, &t, "NAS volume").unwrap_err().contains("attached by cache"));
         let mut older = cur.clone();
         older.generation -= 1;
-        assert!(verdict(&older, &t).unwrap_err().contains("back in time"));
+        assert!(verdict(&older, &t, "NAS volume").unwrap_err().contains("back in time"));
         let mut ahead = cur.clone();
         ahead.sequence += 1;
-        assert!(verdict(&ahead, &t).unwrap_err().contains("something else"));
+        assert!(verdict(&ahead, &t, "NAS volume").unwrap_err().contains("something else"));
         // A write was started for sequence 2 and may have landed.
         t.attempt.sequence = 2;
         t.attempt.marker = 9;
         let mut landed = cur.clone();
         landed.sequence = 2;
         landed.marker = 9;
-        assert!(verdict(&landed, &t).is_ok());
+        assert!(verdict(&landed, &t, "NAS volume").is_ok());
         landed.marker = 8;
-        assert!(verdict(&landed, &t).unwrap_err().contains("changed by something else"));
+        assert!(verdict(&landed, &t, "NAS volume").unwrap_err().contains("changed by something else"));
         let mut gone = cur.clone();
         gone.image_uuid = Uuid::from_random([6; 16]);
-        assert!(verdict(&gone, &t).unwrap_err().contains("another volume"));
+        assert!(verdict(&gone, &t, "NAS volume")
+            .unwrap_err()
+            .contains("the NAS volume now holds another cachedisk volume"));
+        assert!(verdict(&gone, &t, "disk partition").unwrap_err().starts_with("the disk partition now holds another"));
     }
 }
