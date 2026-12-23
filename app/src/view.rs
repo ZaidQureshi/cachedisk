@@ -50,13 +50,13 @@ pub fn duration(secs: u64) -> String {
 
 /// What a drive's prefetch job is doing, for its Manage screen; and how far
 /// it got, for its bar (while it runs).
-pub fn prefetch_view(p: &Prefetch) -> Bar {
+pub fn prefetch_view(p: &Prefetch, place: &str) -> Bar {
     let done = p.done().min(p.total);
     let of = format!("{} of {}", size(done), size(p.total));
     let fraction = p.active().then(|| if p.total == 0 { 1.0 } else { done as f32 / p.total as f32 });
     let mut text = match p.state.as_str() {
         "queued" => format!("{} waits for the prefetch before it", p.label),
-        "waiting-for-nas" => format!("Prefetching {}: waiting for the NAS, {of}", p.label),
+        "waiting-for-nas" => format!("Prefetching {}: waiting for the {place}, {of}", p.label),
         "running" if p.rate > 0 => format!(
             "Prefetching {}: {of}, {}/s, about {} left",
             p.label,
@@ -65,7 +65,7 @@ pub fn prefetch_view(p: &Prefetch) -> Bar {
         ),
         "running" => format!("Prefetching {}: {of}", p.label),
         "done" => {
-            let mut t = format!("{} is on the SSD: {} fetched from the NAS", p.label, size(p.fetched));
+            let mut t = format!("{} is on the SSD: {} fetched from the {place}", p.label, size(p.fetched));
             if p.skipped > 0 {
                 t += &format!(", {} was there already", size(p.skipped));
             }
@@ -131,6 +131,10 @@ pub struct DriveView {
     pub title: String,
     pub pill: String,
     pub health: Health,
+    /// What the drive keeps everything on: "NAS volume iqn.…:games at
+    /// nas.lan:3260".
+    pub source: Option<String>,
+    /// How the link to it is: "NAS connected".
     pub nas: Option<String>,
     pub space: Option<Bar>,
     pub cache: Option<Bar>,
@@ -169,16 +173,25 @@ fn after_time(s: &str) -> &str {
     s.split_once(" UTC: ").map_or(s, |(_, why)| why)
 }
 
-/// What the NAS line says, from the status file's `nas`.
-fn nas_line(nas: &str) -> String {
+/// The first letter in capitals.
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+}
+
+/// What the link line says, from the status file's `nas`, in the words of
+/// the drive's backend: the place its volume is on ("NAS", "disk") and what
+/// it calls the volume.
+fn nas_line(nas: &str, place: &str, noun: &str) -> String {
+    let place = capital(place);
     if nas == "up" {
-        "NAS connected".to_string()
+        format!("{place} connected")
     } else if let Some(rest) = nas.strip_prefix("down for ") {
-        format!("NAS unreachable for {rest}")
+        format!("{place} unreachable for {rest}")
     } else if let Some(rest) = nas.strip_prefix("fenced ") {
-        format!("NAS volume fenced {rest}: another computer may be using it")
+        format!("{} fenced {rest}: another computer may be using it", capital(noun))
     } else {
-        format!("NAS: {nas}")
+        format!("{place}: {nas}")
     }
 }
 
@@ -188,12 +201,16 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
     let fresh = st.is_some_and(|s| s.state == "stopped" || s.age(now).is_some_and(|a| a <= 5));
     let live = st.filter(|_| fresh);
     let running = d.service_state == "running";
+    let place = d.place();
+    let noun = d.volume().map_or_else(|| "NAS volume".to_string(), |(noun, _)| noun);
+    let waiting = format!("Waiting for the {place}");
 
     let (pill, health) = match d.service_state.as_str() {
         "running" => match live.map(|s| s.state.as_str()) {
             Some("serving") => ("Mounted", Health::Good),
             Some("starting") => ("Starting", Health::Busy),
-            Some("waiting for the NAS volume") => ("Waiting for the NAS", Health::Waiting),
+            // "waiting for the NAS volume", "waiting for the disk partition".
+            Some(s) if s.starts_with("waiting for the ") => (waiting.as_str(), Health::Waiting),
             Some("detaching") => ("Detaching", Health::Busy),
             Some("stopping" | "stopped") => ("Unmounting", Health::Busy),
             Some(_) => ("Running", Health::Busy),
@@ -254,18 +271,18 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
 
     let writes = st.and_then(|s| {
         if s.log_size == Some(0) {
-            return Some("Writes go straight to the NAS".to_string());
+            return Some(format!("Writes go straight to the {place}"));
         }
         let unsent = s.log_unsent?;
         Some(if unsent == 0 {
-            "Everything is on the NAS".to_string()
+            format!("Everything is on the {place}")
         } else if running && fresh {
             match s.writeback_rate {
-                Some(r) if r > 0 => format!("Not yet on the NAS: {}, being sent at {}/s", size(unsent), size(r)),
-                _ => format!("Not yet on the NAS: {}, waiting to be sent", size(unsent)),
+                Some(r) if r > 0 => format!("Not yet on the {place}: {}, being sent at {}/s", size(unsent), size(r)),
+                _ => format!("Not yet on the {place}: {}, waiting to be sent", size(unsent)),
             }
         } else {
-            format!("Not yet on the NAS: {}, sent once the drive is mounted again", size(unsent))
+            format!("Not yet on the {place}: {}, sent once the drive is mounted again", size(unsent))
         })
     });
 
@@ -301,7 +318,8 @@ pub fn drive_view(d: &DriveInfo, now: u64) -> DriveView {
         title,
         pill: pill.to_string(),
         health,
-        nas: live.filter(|_| running).and_then(|s| s.nas.as_deref()).map(nas_line),
+        source: d.volume().map(|(noun, about)| format!("{} {about}", capital(&noun))),
+        nas: live.filter(|_| running).and_then(|s| s.nas.as_deref()).map(|n| nas_line(n, place, &noun)),
         space,
         cache,
         reads,
@@ -481,22 +499,31 @@ mod prefetch_tests {
     #[test]
     fn a_prefetch_job_says_how_far_it_got() {
         const GIB: u64 = 1 << 30;
-        let b = prefetch_view(&job("running", 100 * GIB, 30 * GIB, 10 * GIB, 300 << 20));
+        let b = prefetch_view(&job("running", 100 * GIB, 30 * GIB, 10 * GIB, 300 << 20), "NAS");
         assert_eq!(b.text, "Prefetching Skyward Raid: 40 GiB of 100 GiB, 300 MiB/s, about 3 min left");
         assert_eq!(b.fraction, Some(0.4));
         let mut q = job("queued", GIB, 0, 0, 0);
         q.queued = 2;
-        assert_eq!(prefetch_view(&q).text, "Skyward Raid waits for the prefetch before it, 2 more waiting");
-        let b = prefetch_view(&job("done", 100 * GIB, 90 * GIB, 10 * GIB, 0));
+        assert_eq!(prefetch_view(&q, "NAS").text, "Skyward Raid waits for the prefetch before it, 2 more waiting");
+        let b = prefetch_view(&job("done", 100 * GIB, 90 * GIB, 10 * GIB, 0), "NAS");
         assert_eq!(b.text, "Skyward Raid is on the SSD: 90 GiB fetched from the NAS, 10 GiB was there already");
         assert_eq!(b.fraction, None);
         assert_eq!(
-            prefetch_view(&job("cancelled", GIB, 0, 0, 0)).text,
+            prefetch_view(&job("cancelled", GIB, 0, 0, 0), "NAS").text,
             "Prefetch of Skyward Raid cancelled, 0 bytes fetched"
         );
         let mut f = job("failed", GIB, 0, 0, 0);
         f.text = "failed: Skyward Raid, 0 bytes fetched, 0 bytes already on the SSD, in 2 s (the NAS failed)".into();
-        assert_eq!(prefetch_view(&f).text, "Prefetch of Skyward Raid failed: the NAS failed");
+        assert_eq!(prefetch_view(&f, "NAS").text, "Prefetch of Skyward Raid failed: the NAS failed");
+        // A drive on a disk of this computer fetches from that disk.
+        let b = prefetch_view(&job("done", 100 * GIB, 90 * GIB, 10 * GIB, 0), "disk");
+        assert_eq!(b.text, "Skyward Raid is on the SSD: 90 GiB fetched from the disk, 10 GiB was there already");
+        let mut w = job("waiting-for-nas", GIB, 0, 0, 0);
+        w.label = "Skyward Raid".into();
+        assert_eq!(
+            prefetch_view(&w, "NBD server").text,
+            "Prefetching Skyward Raid: waiting for the NBD server, 0 bytes of 1 GiB"
+        );
         assert_eq!(
             (duration(45), duration(420), duration(4_800), duration(7_200)),
             ("45 s".into(), "7 min".into(), "1 h 20 min".into(), "2 h".into())

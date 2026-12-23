@@ -128,6 +128,7 @@ pub struct StatusFile {
     /// backend's own settings ([`crate::backend::Backend::facts`]).
     backend: &'static str,
     volume: String,
+    volume_about: String,
     facts: Vec<(&'static str, String)>,
     /// What the backend calls the volume and where it is, for the lines
     /// written in words.
@@ -158,6 +159,7 @@ impl StatusFile {
             cache_path: std::path::absolute(&cfg.cache_path).unwrap_or_else(|_| cfg.cache_path.clone()),
             backend: cfg.backend.kind().name(),
             volume: cfg.backend.id().value,
+            volume_about: cfg.backend.describe(),
             facts: cfg.backend.facts(),
             noun: cfg.backend.noun(),
             place: cfg.backend.place(),
@@ -272,6 +274,10 @@ impl StatusFile {
         kv("cache_path", &self.cache_path.to_string_lossy());
         kv("backend", self.backend);
         kv("volume", &self.volume);
+        // The volume in words, for the app's lines about the drive.
+        kv("volume_about", &self.volume_about);
+        kv("noun", self.noun);
+        kv("place", self.place);
         for (k, v) in &self.facts {
             kv(k, v);
         }
@@ -493,6 +499,22 @@ mod tests {
     }
 
     #[test]
+    fn says_what_a_backend_calls_its_volume() {
+        let dir = std::env::temp_dir().join(format!("cachedisk-status-words-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "backend = disk\ndisk_partition = 3f0e9c1a-5b2d-4c8e-9f7a-1b2c3d4e5f60\ncache_path = c\nname = t\n";
+        let c = Config::parse(text, &dir.join("t.conf")).unwrap();
+        let mut s = StatusFile::new(&c);
+        s.set_state(State::WaitingForNas, None);
+        let st = read_status(&c.status_path).unwrap();
+        assert_eq!(st["state"], "waiting for the disk partition");
+        assert_eq!((st["noun"].as_str(), st["place"].as_str()), ("disk partition", "disk"));
+        assert_eq!(st["volume_about"], "3F0E9C1A-5B2D-4C8E-9F7A-1B2C3D4E5F60");
+        assert_eq!(st["disk_partition"], "3F0E9C1A-5B2D-4C8E-9F7A-1B2C3D4E5F60");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn writes_and_reads_back() {
         let dir = std::env::temp_dir().join(format!("cachedisk-status-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -502,6 +524,9 @@ mod tests {
         assert_eq!(st["state"], "starting");
         assert_eq!(st["pid"], std::process::id().to_string());
         assert!(age(&st).unwrap() <= 1);
+        // The volume, and the words the app uses for it.
+        assert_eq!((st["backend"].as_str(), st["noun"].as_str(), st["place"].as_str()), ("file", "NAS volume", "NAS"));
+        assert_eq!(st["volume_about"], st["volume"]);
 
         let link = LinkStatus {
             state: LinkState::Down,

@@ -176,7 +176,7 @@ Commands:
                  --help)
 
 The commands that take a request may name the drive after the command
-(setup: the drive and the NAS volume's target), as the password prompt
+(setup: the drive and the volume, as volumes names it), as the password prompt
 then shows them; from a terminal, remove, grow, mount, unmount and
 allow-mount need nothing more: cachedisk mount media.
 

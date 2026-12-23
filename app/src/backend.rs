@@ -9,85 +9,87 @@
 //! for (UAC on Windows, polkit on Linux, the password dialog on macOS).
 
 use crate::model::{
-    DriveInfo, DriveList, FoundVolume, Game, GameLine, GameNote, GameShare, LocalDisk, LocalDiskList, NasFind,
-    Prefetch, Status,
+    BackendKind, BackendList, Candidate, DriveInfo, DriveList, FoundContents, Game, GameLine, GameNote, GameShare,
+    LocalDisk, LocalDiskList, Prefetch, Question, Status, VolumeList,
 };
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The NAS to look for volumes on.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NasAddress {
-    /// Host name or address.
-    pub host: String,
-    pub port: u16,
-    /// CHAP sign-in, if the NAS asks for one.
-    pub chap_user: String,
-    pub chap_secret: String,
-}
+/// The answers given on the Source step, by question key, as typed.
+pub type Answers = BTreeMap<String, String>;
 
-/// What a NAS volume holds.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Contents {
-    /// Nothing yet: zeros.
-    Blank,
-    /// A cachedisk drive already, with its label.
-    Cachedisk(String),
-    /// Something else, which setting it up would erase: what it looks like
-    /// ("an NTFS file system").
-    Other(String),
-    /// cachedisk could not look at it: why.
-    Unknown(String),
-}
-
-/// A volume (an iSCSI target's disk) on the NAS.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct NasVolume {
-    /// The iSCSI target's name.
-    pub target: String,
-    pub size: u64,
-    /// Its SCSI serial number: how cachedisk finds it again.
-    pub serial: String,
-    pub contents: Contents,
-    /// The drive on this computer that already uses it.
-    pub in_use_by: Option<String>,
-}
-
-impl Default for Contents {
-    fn default() -> Contents {
-        Contents::Unknown(String::new())
+/// A backend's questions that go with a search or a setup request, with
+/// their answers: each text question answered, and each secret that is
+/// wanted (one that goes with an answered question, or one that is always
+/// needed), even if it is not given yet. The same rule as `cachedisk
+/// volumes`, which reads the wanted secrets from its standard input, a line
+/// each, in this order.
+pub fn asked<'a>(kind: &'a BackendKind, answers: &Answers) -> Vec<(&'a Question, String)> {
+    let answer = |key: &str| answers.get(key).map_or("", String::as_str);
+    let questions = kind.setup.as_ref().map_or(&[][..], |s| &s.questions[..]);
+    let mut out = Vec::new();
+    for q in questions {
+        if q.secret() {
+            let wanted = q.with.as_deref().map_or(q.needed, |w| !answer(w).trim().is_empty());
+            if wanted {
+                out.push((q, answer(&q.key).to_string()));
+            }
+        } else if !answer(&q.key).trim().is_empty() {
+            out.push((q, answer(&q.key).trim().to_string()));
+        }
     }
+    out
 }
 
-impl NasVolume {
-    /// Whether a new drive can be made from it: cachedisk finds it again by
-    /// its serial number.
-    pub fn usable(&self) -> bool {
-        self.in_use_by.is_none() && !matches!(self.contents, Contents::Unknown(_)) && !self.serial.is_empty()
-    }
+/// What the Source step still lacks before volumes can be looked for: the
+/// first needed question without an answer, or a wanted secret not given.
+pub fn missing<'a>(kind: &'a BackendKind, answers: &Answers) -> Option<&'a Question> {
+    let given = asked(kind, answers);
+    let questions = kind.setup.as_ref().map_or(&[][..], |s| &s.questions[..]);
+    questions.iter().find(|q| match given.iter().find(|(g, _)| g.key == q.key) {
+        Some((_, v)) => v.is_empty(),
+        None => q.needed && !q.secret(),
+    })
 }
 
-impl NasVolume {
-    /// The short name a NAS gives its targets: the IQN's last part.
-    pub fn short_name(&self) -> &str {
-        self.target.rsplit([':', '.']).next().unwrap_or(&self.target)
+/// `cachedisk volumes KIND --json` with the answers as options, and the
+/// wanted secrets for its standard input.
+pub fn volumes_command(kind: &BackendKind, answers: &Answers) -> (Vec<String>, Option<String>) {
+    let mut args = vec!["volumes".to_string(), kind.name.clone(), "--json".into()];
+    let mut secrets = String::new();
+    for (q, v) in asked(kind, answers) {
+        if q.secret() {
+            secrets += &v;
+            secrets.push('\n');
+        } else {
+            args.push(format!("--{}", q.option));
+            args.push(v);
+        }
     }
+    (args, (!secrets.is_empty()).then_some(secrets))
 }
 
 /// A new drive, as the Add a drive steps describe it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub name: String,
-    pub nas: NasAddress,
-    pub volume: NasVolume,
+    /// The backend the volume is on (`iscsi`, `disk`), and the answers its
+    /// volumes were found with, in the order of its questions ([`asked`];
+    /// secrets too: the request goes to cachedisk's standard input, never
+    /// its command line).
+    pub backend: String,
+    pub answers: Vec<(String, String)>,
+    /// The volume picked.
+    pub volume: Candidate,
     /// The file system the cache goes on (`C:\`, `/`).
     pub cache_root: String,
     pub cache_size: u64,
     /// Fast writes (a write log on the SSD); without, writes go straight to
-    /// the NAS.
+    /// the volume.
     pub write_log: u64,
     /// Windows: the drive letter; elsewhere the folder to mount it at.
     pub mount_at: String,
@@ -95,7 +97,8 @@ pub struct Plan {
     /// The file system a new drive gets.
     pub file_system: FileSystem,
     pub at_startup: bool,
-    /// Erase the volume and make a new file system on it.
+    /// Make a new $disk volume on it (erasing what the volume's `erases`
+    /// says), rather than keep the $disk volume it is.
     pub format: bool,
 }
 
@@ -308,8 +311,11 @@ pub trait Backend: Send + Sync {
     /// Lets this account mount and unmount the drive without being asked
     /// for administrator permission each time.
     fn allow_mount(&self, d: &DriveInfo) -> Result<String, String>;
-    /// The volumes a NAS offers.
-    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String>;
+    /// The kinds of place a drive's volume can be (`cachedisk backends`).
+    fn backends(&self) -> Result<Vec<BackendKind>, String>;
+    /// What a backend finds that a drive could be set up on, with these
+    /// answers to its questions (`cachedisk volumes`).
+    fn find_volumes(&self, kind: &BackendKind, answers: &Answers) -> Result<VolumeList, String>;
     /// Sets up a new drive, telling `progress` each step as it starts.
     fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String>;
     /// Takes a drive away: everything is written back first; the volume on
@@ -410,11 +416,6 @@ pub trait Backend: Send + Sync {
             None => Ok(()),
         }
     }
-    /// The iSCSI name this computer logs in to the NAS with, once a look
-    /// for volumes has told it.
-    fn initiator_name(&self) -> Option<String> {
-        None
-    }
 }
 
 // ---------------------------------------------------------------- system --
@@ -422,13 +423,11 @@ pub trait Backend: Send + Sync {
 /// The real thing: the `cachedisk` program on this computer.
 pub struct System {
     cachedisk: PathBuf,
-    /// This computer's iSCSI name, as the last look for volumes said.
-    initiator: Mutex<Option<String>>,
 }
 
 impl System {
     pub fn new() -> System {
-        System { cachedisk: find_cachedisk(), initiator: Mutex::new(None) }
+        System { cachedisk: find_cachedisk() }
     }
 
     /// The program the app runs.
@@ -641,27 +640,6 @@ pub fn version_in(text: &str) -> Option<String> {
     (!v.is_empty() && !v.contains(char::is_whitespace)).then(|| v.to_string())
 }
 
-/// `host:port`, an IPv6 address in brackets.
-fn portal(host: &str, port: u16) -> String {
-    let host = host.trim();
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-fn volume_from(v: FoundVolume) -> NasVolume {
-    let contents = match (&v.error, &v.contents) {
-        (Some(e), _) => Contents::Unknown(e.clone()),
-        (None, Some(c)) if c.kind == "blank" => Contents::Blank,
-        (None, Some(c)) if c.kind == "cachedisk" => Contents::Cachedisk(c.label.clone()),
-        (None, Some(c)) => Contents::Other(if c.what.is_empty() { "data".into() } else { c.what.clone() }),
-        (None, None) => Contents::Unknown("cachedisk said nothing about it".into()),
-    };
-    NasVolume { target: v.target, size: v.size_bytes, serial: v.serial.unwrap_or_default(), contents, in_use_by: None }
-}
-
 impl Backend for System {
     fn drives(&self) -> Result<Vec<DriveInfo>, String> {
         self.drive_list().map(|l| l.drives)
@@ -804,29 +782,29 @@ impl Backend for System {
         Ok(String::new())
     }
 
-    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
-        let portal = portal(&nas.host, nas.port);
-        let mut args = vec!["nas-find", "--json", "--portal", portal.as_str()];
-        // The secret goes on standard input, never on the command line.
-        let secret = if nas.chap_user.is_empty() {
-            None
-        } else {
-            args.extend(["--chap-user", nas.chap_user.as_str()]);
-            Some(format!("{}\n", nas.chap_secret))
-        };
-        let text = self.run_with_input(&args, secret.as_deref())?;
-        let found: NasFind =
-            serde_json::from_str(&text).map_err(|e| format!("cannot read what cachedisk nas-find printed: {e}"))?;
-        if !found.initiator.is_empty() {
-            *self.initiator.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.initiator);
-        }
-        Ok(found.volumes.into_iter().map(volume_from).collect())
+    fn backends(&self) -> Result<Vec<BackendKind>, String> {
+        let text = self.run(&["backends", "--json"])?;
+        let list: BackendList =
+            serde_json::from_str(&text).map_err(|e| format!("cannot read what cachedisk backends printed: {e}"))?;
+        Ok(list.backends)
+    }
+
+    fn find_volumes(&self, kind: &BackendKind, answers: &Answers) -> Result<VolumeList, String> {
+        // Secrets go on standard input, never on the command line.
+        let (args, secrets) = volumes_command(kind, answers);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let text = self.run_with_input(&args, secrets.as_deref())?;
+        serde_json::from_str(&text).map_err(|e| format!("cannot read what cachedisk volumes printed: {e}"))
     }
 
     fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
         let request = setup_request(plan)?;
         let command = setup_command(plan, Platform::this());
-        let named = [plan.name.as_str(), plan.volume.target.as_str()];
+        // The drive and the volume, as the password prompt shows them (a
+        // volume `volumes` gave no name is not named: setup says what it
+        // needs then).
+        let volume = Some(plan.volume.named.as_str()).filter(|n| !n.is_empty());
+        let named: Vec<&str> = std::iter::once(plan.name.as_str()).chain(volume).collect();
         crate::elevate::run_with_request(&self.cachedisk, command, &named, &request, progress)
     }
 
@@ -872,10 +850,6 @@ impl Backend for System {
         #[cfg(unix)]
         mount_folder_problem(Path::new(at))?;
         Ok(())
-    }
-
-    fn initiator_name(&self) -> Option<String> {
-        self.initiator.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn install_state(&self) -> Option<Install> {
@@ -986,11 +960,11 @@ pub fn resize_request(name: &str, change: &CacheChange) -> Result<String, String
     Ok(text)
 }
 
-/// The command a plan runs as: on Linux, `setup-erase` when it erases a
-/// volume that holds data (its password prompt says so; plain `setup`
-/// through pkexec may not erase one), else `setup`.
+/// The command a plan runs as: on Linux, `setup-erase` when it erases what
+/// a volume holds (its password prompt says so; plain `setup` through
+/// pkexec may not erase it), else `setup`.
 pub fn setup_command(plan: &Plan, platform: Platform) -> &'static str {
-    let erases = plan.format && matches!(plan.volume.contents, Contents::Other(_));
+    let erases = plan.format && plan.volume.erases.is_some() && !plan.volume.is_cachedisk();
     if erases && platform == Platform::Linux {
         "setup-erase"
     } else {
@@ -1055,37 +1029,43 @@ fn yes(b: bool) -> &'static str {
     }
 }
 
-/// The request `cachedisk setup` takes for a plan: `key = value` lines.
+/// The request `cachedisk setup` takes for a plan: `key = value` lines. The
+/// volume's keys are the answers it was found with and the keys it is
+/// picked by; where both name a key, the pick's wins (the export a server
+/// listed, rather than the name typed).
 pub fn setup_request(plan: &Plan) -> Result<String, String> {
-    let mut pairs = vec![
-        ("name", plan.name.clone()),
-        ("nas_portal", portal(&plan.nas.host, plan.nas.port)),
-        ("nas_target", plan.volume.target.clone()),
-        ("nas_serial", plan.volume.serial.clone()),
-    ];
-    if !plan.nas.chap_user.is_empty() {
-        pairs.push(("nas_chap_user", plan.nas.chap_user.clone()));
-        pairs.push(("nas_chap_secret", plan.nas.chap_secret.clone()));
+    let mut pairs = vec![("name".to_string(), plan.name.clone()), ("backend".to_string(), plan.backend.clone())];
+    let mut volume: Vec<(String, String)> = plan.answers.clone();
+    for (k, v) in &plan.volume.pick {
+        match volume.iter_mut().find(|(key, _)| key == k) {
+            Some(e) => e.1 = v.clone(),
+            None => volume.push((k.clone(), v.clone())),
+        }
     }
-    pairs.extend([
+    pairs.extend(volume);
+    let mut more = vec![
         ("cache_dir", plan.cache_root.clone()),
         ("cache_size", plan.cache_size.to_string()),
         ("log_size", plan.write_log.to_string()),
         ("format", yes(plan.format).into()),
-        ("erase_other_data", yes(plan.format && matches!(plan.volume.contents, Contents::Other(_))).into()),
+        ("erase_other_data", yes(plan.format && plan.volume.erases.is_some()).into()),
         ("mount_at", plan.mount_at.clone()),
         ("at_startup", yes(plan.at_startup).into()),
-    ]);
+    ];
     if !plan.label.is_empty() {
-        pairs.push(("label", plan.label.clone()));
+        more.push(("label", plan.label.clone()));
     }
     // NTFS goes without saying (and older Windows cachedisk programs do
     // not know the key).
     if plan.file_system != FileSystem::Ntfs {
-        pairs.push(("file_system", plan.file_system.request().into()));
+        more.push(("file_system", plan.file_system.request().into()));
     }
+    pairs.extend(more.into_iter().map(|(k, v)| (k.to_string(), v)));
     let mut text = String::new();
     for (k, v) in pairs {
+        if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!("{k:?} is not a key a request can hold"));
+        }
         if v.contains(['\n', '\r']) {
             return Err(format!("{k} cannot hold a line break"));
         }
@@ -1218,6 +1198,216 @@ impl Default for Demo {
 
 /// The demo's games drive's NAS volume.
 const GAMES_SERIAL: &str = "6589cfc000000e7c";
+const GAMES_TARGET: &str = "iqn.2005-10.org.freenas.ctl:games";
+/// The demo's scratch drive's partition, on a disk of the computer.
+const SCRATCH_PARTITION: &str = "3F0E9C1A-5B2D-4C8E-9F7A-1B2C3D4E5F60";
+
+/// The backends the demo offers: what `cachedisk backends --json` prints on
+/// Windows and Linux (without the settings keys, which the app does not
+/// show). A test that runs the real program checks that they still match.
+pub const DEMO_BACKENDS: &str = include_str!("demo-backends.json");
+
+/// What a backend calls its volume and the place it is on, as the
+/// program's status files say.
+fn demo_words(backend: &str) -> (&'static str, &'static str) {
+    match backend {
+        "disk" => ("disk partition", "disk"),
+        "nbd" => ("NBD export", "NBD server"),
+        _ => ("NAS volume", "NAS"),
+    }
+}
+
+/// Where a demo drive's volume is: "NAS", "disk".
+fn demo_place(d: &DriveInfo) -> String {
+    d.status.as_ref().and_then(|s| s.place.clone()).unwrap_or_else(|| "NAS".into())
+}
+
+/// A volume's facts in a status file, as the program writes them.
+fn demo_volume(st: Status, backend: &str, volume: &str, about: &str) -> Status {
+    let (noun, place) = demo_words(backend);
+    Status {
+        backend: Some(backend.into()),
+        volume: Some(volume.into()),
+        volume_about: Some(about.into()),
+        noun: Some(noun.into()),
+        place: Some(place.into()),
+        ..st
+    }
+}
+
+fn contents(kind: &str, what: &str) -> Option<FoundContents> {
+    let (label, what) = if kind == "cachedisk" { (what, "") } else { ("", what) };
+    Some(FoundContents { kind: kind.into(), label: label.into(), what: what.into() })
+}
+
+/// The demo's NAS: three volumes, one the games drive's.
+fn demo_nas(portal: &str, windows: bool) -> VolumeList {
+    let at = if portal.contains(':') { portal.to_string() } else { format!("{portal}:3260") };
+    let volume = |name: &str, size: u64, serial: &str, holds: Option<FoundContents>| {
+        let target = format!("iqn.2005-10.org.freenas.ctl:{name}");
+        Candidate {
+            pick: vec![("nas_target".into(), target.clone()), ("nas_serial".into(), serial.into())],
+            named: target.clone(),
+            title: target,
+            detail: format!("TrueNAS iSCSI Disk, serial {serial}, at {at}"),
+            size_bytes: Some(size),
+            sector: Some(512),
+            contents: holds,
+            name: Some(name.into()),
+            ..Candidate::default()
+        }
+    };
+    VolumeList {
+        backend: "iscsi".into(),
+        about: vec![
+            ("portal".into(), at.clone()),
+            (
+                "initiator".into(),
+                if windows {
+                    "iqn.1991-05.com.microsoft:desktop"
+                } else {
+                    "iqn.2026-12.local.cachedisk.client:desktop"
+                }
+                .into(),
+            ),
+        ],
+        volumes: vec![
+            volume("media", 4 * TIB, "6589cfc000000a1b", contents("blank", "")),
+            Candidate {
+                blocked: Some("the drive games uses it".into()),
+                in_use_by: Some("games".into()),
+                ..volume("games", 8 * TIB, GAMES_SERIAL, contents("cachedisk", "Games"))
+            },
+            Candidate {
+                erases: Some("what it holds (an NTFS file system)".into()),
+                ..volume("backup", 2 * TIB, "6589cfc0000003f2", contents("other", "an NTFS file system"))
+            },
+        ],
+    }
+}
+
+/// The demo's disks, as `volumes disk` lists them: the disk the computer
+/// runs from, which cannot be picked; a hard disk with an old backup
+/// partition and free space; and a blank USB disk.
+fn demo_disks(windows: bool) -> Vec<Candidate> {
+    const MIB: u64 = 1 << 20;
+    // An 8 TB hard disk, a 2 TB SSD and a 4 TB USB disk.
+    let (hdd, ssd, usb) = (8_001_563_222_016, 2_000_398_934_016, 4_000_787_030_016);
+    let backup = 3 * TIB / 2;
+    let (system, data, part, external) = if windows {
+        ("disk 0", "disk 1", "disk 1, partition 1", "disk 2")
+    } else {
+        ("/dev/nvme0n1", "/dev/sda", "/dev/sda1", "/dev/sdb")
+    };
+    let (ssd_about, hdd_about, usb_about) = (
+        "Samsung SSD 990 PRO 2TB, NVMe SSD",
+        "WDC WD80EFZZ-68BTXN0, SATA hard disk",
+        "Seagate Expansion HDD, USB hard disk",
+    );
+    let fs = if windows { "an NTFS file system" } else { "an ext2, ext3 or ext4 file system" };
+    let pick = |p: String| vec![("disk_pick".to_string(), p)];
+    let size = |b: u64| crate::view::size(b);
+    let whole_detail =
+        |about: &str, b: u64| format!("{about}, {}: a new GPT partition table with one partition", size(b));
+    let free_start = MIB + backup;
+    let free_len = (hdd - MIB) / MIB * MIB - free_start;
+    vec![
+        Candidate {
+            pick: pick("whole:nvme0n1:5e1f0a77".into()),
+            title: format!("{system} (the whole disk)"),
+            named: system.into(),
+            detail: whole_detail(ssd_about, ssd),
+            size_bytes: Some(ssd - 2 * MIB),
+            sector: Some(512),
+            contents: contents("other", "a GPT partition table with 4 partitions"),
+            erases: Some("everything on it".into()),
+            blocked: Some(format!("{system} is the disk this computer runs from, which setup never changes")),
+            ..Candidate::default()
+        },
+        Candidate {
+            pick: pick(format!("free:sda:{free_start}:{free_len}:9b31c6d2")),
+            title: format!("{data} (free space from {})", size(free_start)),
+            named: data.into(),
+            detail: format!("{hdd_about}, {}: a new partition in free space; nothing is erased", size(hdd)),
+            size_bytes: Some(free_len),
+            sector: Some(512),
+            contents: contents("blank", ""),
+            ..Candidate::default()
+        },
+        Candidate {
+            pick: pick("whole:sda:9b31c6d2".into()),
+            title: format!("{data} (the whole disk)"),
+            named: data.into(),
+            detail: whole_detail(hdd_about, hdd),
+            size_bytes: Some((hdd - MIB) / MIB * MIB - MIB),
+            sector: Some(512),
+            contents: contents("other", "a GPT partition table with 1 partition"),
+            erases: Some(format!("everything on it: {part} ({fs})")),
+            ..Candidate::default()
+        },
+        Candidate {
+            pick: pick("part:sda:1:9b31c6d2".into()),
+            title: part.into(),
+            named: part.into(),
+            detail: format!(
+                "partition 1 named \"Old backups\" of {data} ({hdd_about}, {}): replaced by a new partition",
+                size(hdd)
+            ),
+            size_bytes: Some(backup),
+            sector: Some(512),
+            contents: contents("other", fs),
+            erases: Some(format!("the partition {part} and what it holds ({fs})")),
+            ..Candidate::default()
+        },
+        Candidate {
+            pick: pick("whole:sdb:40c2e8a1".into()),
+            title: format!("{external} (the whole disk)"),
+            named: external.into(),
+            detail: whole_detail(usb_about, usb),
+            size_bytes: Some((usb - MIB) / MIB * MIB - MIB),
+            sector: Some(512),
+            contents: contents("blank", ""),
+            warnings: vec!["a removable disk: the drive is away while it is unplugged".into()],
+            ..Candidate::default()
+        },
+    ]
+}
+
+/// The demo's NBD server: two exports.
+fn demo_nbd(address: &str) -> VolumeList {
+    let at = if address.contains(':') { address.to_string() } else { format!("{address}:10809") };
+    let local = ["127.", "localhost", "[::1]", "unix:"].iter().any(|l| at.starts_with(l));
+    let warnings: Vec<String> = if local {
+        Vec::new()
+    } else {
+        vec!["NBD has no login and is not encrypted: anyone on the network who can reach the server can read and \
+              change the export"
+            .into()]
+    };
+    let export = |name: &str, size: u64, holds: Option<FoundContents>| Candidate {
+        pick: vec![("nbd_export".into(), name.into())],
+        title: name.into(),
+        detail: format!("nbd://{at}/{name}"),
+        named: format!("nbd://{at}/{name}"),
+        size_bytes: Some(size),
+        sector: Some(512),
+        contents: holds,
+        warnings: warnings.clone(),
+        name: Some(name.into()),
+        ..Candidate::default()
+    };
+    VolumeList {
+        backend: "nbd".into(),
+        about: Vec::new(),
+        volumes: vec![
+            export("vm-images", 2 * TIB, contents("blank", "")),
+            Candidate {
+                erases: Some("what it holds (an ext2, ext3 or ext4 file system)".into()),
+                ..export("archive", 6 * TIB, contents("other", "an ext2, ext3 or ext4 file system"))
+            },
+        ],
+    }
+}
 
 /// The demo's Steam games (made-up names): the games drive's library.
 fn demo_games(now: u64, windows: bool) -> Vec<(Game, GameShare)> {
@@ -1287,7 +1477,6 @@ fn demo_drives(now: u64, windows: bool) -> Vec<DriveInfo> {
             nas: Some("up".into()),
             drive: Some("logged in, disk 5".into()),
             cache_path: Some(games_cache.into()),
-            nas_serial: Some(GAMES_SERIAL.into()),
             cache_size: Some(TIB),
             cache_filled: Some(TIB * 88 / 100),
             log_size: Some(32 * GIB),
@@ -1297,7 +1486,7 @@ fn demo_drives(now: u64, windows: bool) -> Vec<DriveInfo> {
             reads: Some(48 * GIB),
             reads_from_ssd: Some(48 * GIB * 96 / 100),
             updated_unix: Some(now),
-            ..Status::default()
+            ..demo_volume(Status::default(), "iscsi", GAMES_SERIAL, &format!("{GAMES_TARGET} at nas.local:3260"))
         }),
         volumes: vec![Volume {
             at: games_at.into(),
@@ -1327,7 +1516,7 @@ fn demo_drives(now: u64, windows: bool) -> Vec<DriveInfo> {
             log_used: Some(0),
             log_unsent: Some(0),
             updated_unix: Some(now.saturating_sub(86_400)),
-            ..Status::default()
+            ..demo_volume(Status::default(), "disk", SCRATCH_PARTITION, SCRATCH_PARTITION)
         }),
         ..DriveInfo::default()
     };
@@ -1535,60 +1724,77 @@ impl Backend for Demo {
         Ok(list)
     }
 
-    fn find_volumes(&self, nas: &NasAddress) -> Result<Vec<NasVolume>, String> {
-        if nas.host.trim().is_empty() {
-            return Err("enter the NAS's address".into());
+    fn backends(&self) -> Result<Vec<BackendKind>, String> {
+        serde_json::from_str::<BackendList>(DEMO_BACKENDS).map(|l| l.backends).map_err(|e| e.to_string())
+    }
+
+    fn find_volumes(&self, kind: &BackendKind, answers: &Answers) -> Result<VolumeList, String> {
+        let answer = |k: &str| answers.get(k).map_or("", |v| v.trim());
+        if let Some(q) = missing(kind, answers) {
+            return Err(format!("cachedisk volumes {} needs --{} ({})", kind.name, q.option, q.title));
         }
-        let iqn = |n: &str| format!("iqn.2005-10.org.freenas.ctl:{n}");
-        Ok(vec![
-            NasVolume {
-                target: iqn("media"),
-                size: 4 * TIB,
-                serial: "6589cfc000000a1b".into(),
-                contents: Contents::Blank,
-                in_use_by: None,
-            },
-            NasVolume {
-                target: iqn("games"),
-                size: 8 * TIB,
-                serial: GAMES_SERIAL.into(),
-                contents: Contents::Cachedisk("Games".into()),
-                in_use_by: None,
-            },
-            NasVolume {
-                target: iqn("backup"),
-                size: 2 * TIB,
-                serial: "6589cfc0000003f2".into(),
-                contents: Contents::Other("an NTFS file system".into()),
-                in_use_by: None,
-            },
-        ])
+        self.pause();
+        // A name under .invalid, kept for names that never exist, is not found.
+        let address = answer(if kind.name == "nbd" { "nbd_address" } else { "nas_portal" });
+        let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+        if host.ends_with(".invalid") {
+            return Err(format!("cannot find {host}: no such name"));
+        }
+        match kind.name.as_str() {
+            "iscsi" => Ok(demo_nas(answer("nas_portal"), self.windows)),
+            "disk" => Ok(VolumeList { backend: "disk".into(), about: Vec::new(), volumes: demo_disks(self.windows) }),
+            "nbd" => Ok(demo_nbd(answer("nbd_address"))),
+            other => Err(format!("the demo has no {other} volumes")),
+        }
     }
 
     fn set_up(&self, plan: &Plan, progress: &dyn Fn(&str)) -> Result<String, String> {
         if self.lock().drives.iter().any(|d| d.name == plan.name) {
             return Err(format!("there is a drive called {} already", plan.name));
         }
-        let mut steps: Vec<String> = vec!["Checking the request".into(), "Writing the drive's settings".into()];
+        let answer = |k: &str| plan.answers.iter().find(|(key, _)| key == k).map_or("", |(_, v)| v.as_str());
+        let picked = |k: &str| plan.volume.pick.iter().find(|(key, _)| key == k).map_or("", |(_, v)| v.as_str());
+        // As cachedisk setup says them: the request, the settings, what the
+        // backend does to reach the volume, then what every drive shares.
+        let mut steps = vec!["Checking the request".to_string(), "Writing the drive's settings".to_string()];
+        let (volume, about) = match plan.backend.as_str() {
+            "disk" => {
+                steps.push(format!("Looking at {} again", plan.volume.title));
+                let id = if plan.format { "7D2B4F1E-0C3A-4E59-8B16-2F9A6C0D5E47" } else { SCRATCH_PARTITION };
+                if plan.format {
+                    steps.push("Making cachedisk's partition".into());
+                    steps.push("Clearing the start and end of the new partition".into());
+                }
+                (id.to_string(), id.to_string())
+            }
+            "nbd" => {
+                let at = answer("nbd_address");
+                let at = if at.contains(':') { at.to_string() } else { format!("{at}:10809") };
+                let export = picked("nbd_export");
+                (format!("nbd://{at}/{export}"), format!("{export} at {at}"))
+            }
+            _ => {
+                let target = picked("nas_target");
+                steps.push(format!("Logging in to {target} on the NAS"));
+                let at = answer("nas_portal");
+                let at = if at.contains(':') { at.to_string() } else { format!("{at}:3260") };
+                (picked("nas_serial").to_string(), format!("{target} at {at}"))
+            }
+        };
+        if plan.format {
+            steps.push("Erasing the volume and making a new cachedisk volume".into());
+        }
+        let root = crate::view::short_place(&plan.cache_root);
+        steps.push(format!("Creating the cache: {} on {root}", crate::view::size(plan.cache_size)));
+        steps.push("Installing and starting the drive's service".into());
         if self.windows {
-            steps.push("Logging in to the volume on the NAS".into());
-            if plan.format {
-                steps.push("Erasing the volume and making a new cachedisk volume".into());
-            }
-            steps.extend([
-                "Creating the cache".into(),
-                "Installing and starting the drive's service".into(),
-                "Letting this account mount and unmount the drive".into(),
-            ]);
-            steps.push(if plan.format { "Making a file system on the drive" } else { "Mounting the drive" }.into());
+            steps.push("Letting this account mount and unmount the drive".into());
+            steps.push(if plan.format {
+                format!("Making a file system on the drive, at {}", plan.mount_at)
+            } else {
+                format!("Mounting the drive at {}", plan.mount_at)
+            });
         } else {
-            // As cachedisk setup says them on Linux.
-            steps.push(format!("Logging in to {} on the NAS", plan.volume.target));
-            if plan.format {
-                steps.push("Erasing the volume and making a new cachedisk volume".into());
-            }
-            steps.push(format!("Creating the cache: {} on {}", crate::view::size(plan.cache_size), plan.cache_root));
-            steps.push("Installing and starting the drive's service".into());
             if plan.format {
                 steps.push(format!("Making an {} file system on the drive", plan.file_system.name()));
             }
@@ -1599,6 +1805,7 @@ impl Backend for Demo {
             self.pause();
         }
         let now = self.now();
+        let size = plan.volume.size_bytes.unwrap_or(TIB);
         let mut s = self.lock();
         let conf_dir = if self.windows { r"C:\ProgramData\cachedisk\" } else { "/etc/cachedisk/" };
         let cache_path = if self.windows {
@@ -1619,7 +1826,6 @@ impl Backend for Demo {
                 state: "serving".into(),
                 nas: Some("up".into()),
                 cache_path: Some(cache_path),
-                nas_serial: Some(plan.volume.serial.clone()),
                 cache_size: Some(plan.cache_size),
                 cache_filled: Some(0),
                 log_size: Some(plan.write_log),
@@ -1629,14 +1835,14 @@ impl Backend for Demo {
                 reads: Some(0),
                 reads_from_ssd: Some(0),
                 updated_unix: Some(now),
-                ..Status::default()
+                ..demo_volume(Status::default(), &plan.backend, &volume, &about)
             }),
             volumes: vec![crate::model::Volume {
                 at: plan.mount_at.clone(),
                 label: Some(plan.label.clone()),
                 file_system: Some(plan.file_system.name().into()),
-                size_bytes: Some(plan.volume.size),
-                free_bytes: Some(plan.volume.size - plan.volume.size / 100),
+                size_bytes: Some(size),
+                free_bytes: Some(size - size / 100),
             }],
             ..DriveInfo::default()
         });
@@ -1651,7 +1857,9 @@ impl Backend for Demo {
         if d.service_state != "running" {
             steps.push("Starting the drive, to write everything back");
         }
-        steps.extend(["Writing everything back to the NAS and releasing the volume", "Removing the drive's service"]);
+        let place = demo_place(d);
+        let write_back = format!("Writing everything back to the {place} and releasing the volume");
+        steps.extend([write_back.as_str(), "Removing the drive's service"]);
         steps.push(if delete_cache {
             "Deleting the drive's cache and settings"
         } else {
@@ -1662,7 +1870,7 @@ impl Backend for Demo {
             self.pause();
         }
         self.lock().drives.retain(|x| x.name != d.name);
-        Ok(format!("the drive {} is removed; its volume on the NAS keeps everything it holds", d.name))
+        Ok(format!("the drive {} is removed; its volume on the {place} keeps everything it holds", d.name))
     }
 
     fn resize_cache(&self, d: &DriveInfo, change: &CacheChange, progress: &dyn Fn(&str)) -> Result<String, String> {
@@ -1691,7 +1899,7 @@ impl Backend for Demo {
         if !mounted {
             steps.push("Starting the drive, to write everything back".to_string());
         }
-        steps.push("Writing everything back to the NAS and releasing the volume".into());
+        steps.push(format!("Writing everything back to the {} and releasing the volume", demo_place(d)));
         steps.push(format!("Making a new {} cache on {root}", crate::view::size(change.cache_size)));
         if mounted {
             steps.push("Mounting the drive again".into());
@@ -1733,11 +1941,8 @@ impl Backend for Demo {
         if mounted {
             steps.push("Unmounting the drive");
         }
-        steps.extend([
-            "Growing the drive to fill its volume on the NAS",
-            "Mounting the drive",
-            "Growing its file system",
-        ]);
+        let growing = format!("Growing the drive to fill its volume on the {}", demo_place(d));
+        steps.extend([growing.as_str(), "Mounting the drive", "Growing its file system"]);
         if !mounted {
             steps.push("Unmounting the drive again");
         }
@@ -1758,7 +1963,7 @@ impl Backend for Demo {
         }
         Ok(match size {
             Some(b) => format!("the drive {} is now {}, and so is its file system", d.name, crate::view::size(b)),
-            None => format!("the drive {} and its file system now fill its volume on the NAS", d.name),
+            None => format!("the drive {} and its file system now fill its volume on the {}", d.name, demo_place(d)),
         })
     }
 
@@ -1835,17 +2040,6 @@ impl Backend for Demo {
         }
         Ok(())
     }
-
-    fn initiator_name(&self) -> Option<String> {
-        Some(
-            if self.windows {
-                "iqn.1991-05.com.microsoft:desktop"
-            } else {
-                "iqn.2026-12.local.cachedisk.client:desktop"
-            }
-            .into(),
-        )
-    }
 }
 
 #[cfg(test)]
@@ -1880,19 +2074,42 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
             std::net::TcpStream::connect(&listen).is_ok()
         });
-        let found = system.find_volumes(&NasAddress { host: "127.0.0.1".into(), port, ..NasAddress::default() });
+        let kinds = system.backends().unwrap();
+        let iscsi = kinds.iter().find(|k| k.name == "iscsi").unwrap();
+        let answers = Answers::from([("nas_portal".to_string(), listen.clone())]);
+        let found = system.find_volumes(iscsi, &answers);
         let _ = nas.kill();
         let _ = nas.wait();
         assert!(up, "the RAM disk target did not start");
-        let found = found.unwrap();
+        let found = found.unwrap().volumes;
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].target, "iqn.2026-12.local.cachedisk:ramdisk");
-        assert_eq!(found[0].size, 64 << 20);
-        assert_eq!(found[0].serial, "CACHEDISKRAM0001");
-        assert_eq!(found[0].contents, Contents::Blank);
+        let v = &found[0];
+        assert_eq!(v.title, "iqn.2026-12.local.cachedisk:ramdisk");
+        assert_eq!(v.size_bytes, Some(64 << 20));
+        assert!(v.pick.contains(&("nas_serial".to_string(), "CACHEDISKRAM0001".to_string())), "{:?}", v.pick);
+        assert!(v.is_blank() && v.usable(), "{v:?}");
+        assert_eq!(v.name.as_deref(), Some("ramdisk"));
         // Nothing listens there now.
-        let e = system.find_volumes(&NasAddress { host: "127.0.0.1".into(), port, ..NasAddress::default() });
+        let e = system.find_volumes(iscsi, &answers);
         assert!(e.unwrap_err().contains("cannot ask"));
+        // A CHAP secret goes on standard input; one the NAS cannot take is
+        // refused before any login.
+        let mut chap = answers.clone();
+        chap.extend([("nas_chap_user".to_string(), "pc".to_string()), ("nas_chap_secret".into(), "short".into())]);
+        let e = system.find_volumes(iscsi, &chap).unwrap_err();
+        assert!(e.contains("12 to 16"), "{e}");
+        // This computer's disks, which take no answers (macOS sets no disk
+        // drive up yet).
+        if let Some(disk) = kinds.iter().find(|k| k.name == "disk" && k.setup.is_some()) {
+            system.find_volumes(disk, &Answers::new()).unwrap();
+        }
+        // The demo offers what the program does.
+        let names: Vec<&str> = kinds.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, ["iscsi", "disk", "nbd", "file"]);
+        if cfg!(any(windows, target_os = "linux")) {
+            let demo = serde_json::from_str::<BackendList>(DEMO_BACKENDS).unwrap().backends;
+            assert_eq!(kinds, demo, "app/src/demo-backends.json is not what cachedisk backends --json prints");
+        }
 
         // A Steam library: its game with its size, then why how much of it
         // is on the SSD cannot be counted (it is on no drive cachedisk
@@ -1943,13 +2160,18 @@ mod tests {
         let steps = std::cell::RefCell::new(Vec::new());
         let plan = Plan {
             name: "pipe-test".into(),
-            nas: NasAddress { host: "127.0.0.1".into(), port: 3260, ..NasAddress::default() },
-            volume: NasVolume {
-                target: "iqn.2026-12.test:pipe".into(),
-                size: TIB,
-                serial: "PIPETEST0001".into(),
-                contents: Contents::Blank,
-                in_use_by: None,
+            backend: "iscsi".into(),
+            answers: vec![("nas_portal".into(), "127.0.0.1:3260".into())],
+            volume: Candidate {
+                pick: vec![
+                    ("nas_target".into(), "iqn.2026-12.test:pipe".into()),
+                    ("nas_serial".into(), "PIPETEST0001".into()),
+                ],
+                // As `volumes iscsi` names it: the target.
+                named: "iqn.2026-12.test:pipe".into(),
+                size_bytes: Some(TIB),
+                contents: contents("blank", ""),
+                ..Candidate::default()
             },
             cache_root: r"Q:\".into(),
             cache_size: 8 * GIB,
@@ -2030,18 +2252,21 @@ mod tests {
     fn a_plan_makes_a_request() {
         let plan = Plan {
             name: "media".into(),
-            nas: NasAddress {
-                host: "nas.local".into(),
-                port: 3260,
-                chap_user: "pc".into(),
-                chap_secret: "abcdefghijkl".into(),
-            },
-            volume: NasVolume {
-                target: "iqn.2005-10.org.freenas.ctl:media".into(),
-                size: 4 * TIB,
-                serial: "6589cfc000000a1b".into(),
-                contents: Contents::Other("an NTFS file system".into()),
-                in_use_by: None,
+            backend: "iscsi".into(),
+            answers: vec![
+                ("nas_portal".into(), "nas.local".into()),
+                ("nas_chap_user".into(), "pc".into()),
+                ("nas_chap_secret".into(), "abcdefghijkl".into()),
+            ],
+            volume: Candidate {
+                pick: vec![
+                    ("nas_target".into(), "iqn.2005-10.org.freenas.ctl:media".into()),
+                    ("nas_serial".into(), "6589cfc000000a1b".into()),
+                ],
+                size_bytes: Some(4 * TIB),
+                contents: contents("other", "an NTFS file system"),
+                erases: Some("what it holds (an NTFS file system)".into()),
+                ..Candidate::default()
             },
             cache_root: r"D:\".into(),
             cache_size: 200 * GIB,
@@ -2054,17 +2279,33 @@ mod tests {
         };
         assert_eq!(
             setup_request(&plan).unwrap(),
-            "name = media\nnas_portal = nas.local:3260\nnas_target = iqn.2005-10.org.freenas.ctl:media\n\
-             nas_serial = 6589cfc000000a1b\nnas_chap_user = pc\nnas_chap_secret = abcdefghijkl\ncache_dir = D:\\\n\
+            "name = media\nbackend = iscsi\nnas_portal = nas.local\nnas_chap_user = pc\nnas_chap_secret = abcdefghijkl\n\
+             nas_target = iqn.2005-10.org.freenas.ctl:media\nnas_serial = 6589cfc000000a1b\ncache_dir = D:\\\n\
              cache_size = 214748364800\nlog_size = 12884901888\nformat = yes\nerase_other_data = yes\nmount_at = M:\n\
              at_startup = yes\nlabel = Media\n"
         );
-        let no_chap = Plan { nas: NasAddress { chap_user: String::new(), ..plan.nas.clone() }, ..plan.clone() };
-        assert!(!setup_request(&no_chap).unwrap().contains("chap"));
+        // A blank volume: nothing to erase.
+        let blank = Candidate { contents: contents("blank", ""), erases: None, ..plan.volume.clone() };
+        let r = setup_request(&Plan { volume: blank, ..plan.clone() }).unwrap();
+        assert!(r.contains("\nformat = yes\nerase_other_data = no\n"), "{r}");
+        // The pick's keys win over the answers': the export the server
+        // listed (its default one), not the name typed.
+        let nbd = Plan {
+            backend: "nbd".into(),
+            answers: vec![("nbd_address".into(), "192.0.2.7".into()), ("nbd_export".into(), "typed".into())],
+            volume: Candidate { pick: vec![("nbd_export".into(), String::new())], ..Candidate::default() },
+            format: false,
+            ..plan.clone()
+        };
+        let r = setup_request(&nbd).unwrap();
+        assert!(r.starts_with("name = media\nbackend = nbd\nnbd_address = 192.0.2.7\nnbd_export = \ncache_dir"), "{r}");
+        assert!(r.contains("\nformat = no\nerase_other_data = no\n"), "{r}");
         let sneaky = Plan { label: "a\nformat = yes".into(), ..plan.clone() };
         assert!(setup_request(&sneaky).unwrap_err().contains("line break"));
-        // Linux: the file system goes in the request, and erasing a volume
-        // that holds data is a command of its own.
+        let odd = Plan { answers: vec![("a = b".into(), "c".into())], ..plan.clone() };
+        assert!(setup_request(&odd).unwrap_err().contains("not a key"));
+        // Linux: the file system goes in the request, and erasing what a
+        // volume holds is a command of its own.
         let linux = Plan {
             cache_root: "/".into(),
             mount_at: "/mnt/media".into(),
@@ -2075,14 +2316,36 @@ mod tests {
         assert!(text.contains("cache_dir = /\n") && text.ends_with("label = Media\nfile_system = xfs\n"), "{text}");
         assert_eq!(setup_command(&linux, Platform::Linux), "setup-erase");
         assert_eq!(setup_command(&linux, Platform::Windows), "setup");
-        let blank = Plan { volume: NasVolume { contents: Contents::Blank, ..linux.volume.clone() }, ..linux.clone() };
+        let blank = Plan {
+            volume: Candidate { contents: contents("blank", ""), erases: None, ..linux.volume.clone() },
+            ..linux.clone()
+        };
         assert_eq!(setup_command(&blank, Platform::Linux), "setup");
         let kept = Plan {
-            volume: NasVolume { contents: Contents::Cachedisk("Media".into()), ..linux.volume.clone() },
+            volume: Candidate {
+                contents: Some(FoundContents { kind: "cachedisk".into(), label: "Media".into(), what: String::new() }),
+                erases: None,
+                ..linux.volume.clone()
+            },
             format: false,
-            ..linux
+            ..linux.clone()
         };
         assert_eq!(setup_command(&kept, Platform::Linux), "setup");
+        // A disk's partition that holds data is erased the same way; its
+        // free space is not.
+        let partition = Plan {
+            backend: "disk".into(),
+            answers: Vec::new(),
+            volume: Candidate {
+                pick: vec![("disk_pick".into(), "part:sdb:1:2963cf91".into())],
+                erases: Some("the partition /dev/sdb1 and what it holds".into()),
+                ..Candidate::default()
+            },
+            ..linux.clone()
+        };
+        assert_eq!(setup_command(&partition, Platform::Linux), "setup-erase");
+        let free = Plan { volume: Candidate { erases: None, ..partition.volume.clone() }, ..partition };
+        assert_eq!(setup_command(&free, Platform::Linux), "setup");
     }
 
     #[test]
@@ -2132,16 +2395,26 @@ mod tests {
         assert!(demo.check_mount_folder("/mnt/games").unwrap_err().contains("mounted there"));
         assert!(demo.check_mount_folder("/home/alex/media").unwrap_err().contains("system's folders"));
         assert!(demo.check_mount_folder("/media/alex/x").unwrap_err().contains("Only root"));
+        let kinds = serde_json::from_str::<BackendList>(DEMO_BACKENDS).unwrap().backends;
+        let iscsi = kinds.iter().find(|k| k.name == "iscsi").unwrap();
+        let answers: Answers = [("nas_portal".to_string(), "nas".to_string())].into_iter().collect();
+        let found = demo.find_volumes(iscsi, &answers).unwrap();
+        let initiator = found.about.iter().find(|(k, _)| k == "initiator").map(|(_, v)| v.as_str());
+        assert!(initiator.unwrap().starts_with("iqn.2026-12.local.cachedisk.client:"), "{:?}", found.about);
         let steps = std::cell::RefCell::new(Vec::new());
         let plan = Plan {
             name: "media".into(),
-            nas: NasAddress { host: "nas".into(), port: 3260, ..NasAddress::default() },
-            volume: NasVolume {
-                target: "iqn.2005-10.org.freenas.ctl:media".into(),
-                size: 4 * TIB,
-                serial: "6589cfc000000a1b".into(),
-                contents: Contents::Blank,
-                in_use_by: None,
+            backend: "iscsi".into(),
+            answers: vec![("nas_portal".into(), "nas".into())],
+            volume: Candidate {
+                pick: vec![
+                    ("nas_target".into(), "iqn.2005-10.org.freenas.ctl:media".into()),
+                    ("nas_serial".into(), "6589cfc000000a1b".into()),
+                ],
+                title: "iqn.2005-10.org.freenas.ctl:media".into(),
+                size_bytes: Some(4 * TIB),
+                contents: contents("blank", ""),
+                ..Candidate::default()
             },
             cache_root: "/srv/fast".into(),
             cache_size: 200 * GIB,
@@ -2160,7 +2433,53 @@ mod tests {
         );
         let d = demo.drives().unwrap().into_iter().find(|d| d.name == "media").unwrap();
         assert_eq!(d.volumes[0].file_system.as_deref(), Some("XFS"));
-        assert!(demo.initiator_name().unwrap().starts_with("iqn.2026-12.local.cachedisk.client:"));
+    }
+
+    #[test]
+    fn questions_become_options_and_secrets() {
+        let kinds = serde_json::from_str::<BackendList>(DEMO_BACKENDS).unwrap().backends;
+        let kind = |n: &str| kinds.iter().find(|k| k.name == n).unwrap();
+        let a = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Answers>();
+        let iscsi = kind("iscsi");
+        assert_eq!(missing(iscsi, &a(&[])).map(|q| q.key.as_str()), Some("nas_portal"));
+        let (args, secrets) = volumes_command(iscsi, &a(&[("nas_portal", " nas.local ")]));
+        assert_eq!(args, ["volumes", "iscsi", "--json", "--nas-portal", "nas.local"]);
+        assert_eq!(secrets, None);
+        // A user name wants its secret, which goes on standard input.
+        let no_secret = a(&[("nas_portal", "nas.local"), ("nas_chap_user", "pc"), ("nas_chap_secret", "")]);
+        assert_eq!(missing(iscsi, &no_secret).map(|q| q.key.as_str()), Some("nas_chap_secret"));
+        let full = a(&[("nas_portal", "nas.local"), ("nas_chap_user", "pc"), ("nas_chap_secret", " abcdefghijkl")]);
+        assert!(missing(iscsi, &full).is_none());
+        let (args, secrets) = volumes_command(iscsi, &full);
+        assert_eq!(args, ["volumes", "iscsi", "--json", "--nas-portal", "nas.local", "--nas-chap-user", "pc"]);
+        assert_eq!(secrets.as_deref(), Some(" abcdefghijkl\n"), "a secret is sent as typed");
+        // A secret without its user name is not sent.
+        let (_, secrets) = volumes_command(iscsi, &a(&[("nas_portal", "n"), ("nas_chap_secret", "abcdefghijkl")]));
+        assert_eq!(secrets, None);
+        // The disk backend asks nothing; the file backend is set up by hand.
+        assert!(missing(kind("disk"), &a(&[])).is_none());
+        assert_eq!(volumes_command(kind("disk"), &a(&[])).0, ["volumes", "disk", "--json"]);
+        assert!(kind("file").setup.is_none());
+        let nbd = volumes_command(kind("nbd"), &a(&[("nbd_address", "192.0.2.7"), ("nbd_export", "")])).0;
+        assert_eq!(nbd, ["volumes", "nbd", "--json", "--nbd-address", "192.0.2.7"]);
+    }
+
+    #[test]
+    fn volume_lists_keep_their_order() {
+        let text = r#"{"backend": "iscsi", "about": {"portal": "192.0.2.10:3260", "initiator": "iqn.x:pc"},
+            "volumes": [{"pick": {"nas_target": "iqn.x:media", "nas_serial": "6589"}, "title": "iqn.x:media",
+            "detail": "d", "size_bytes": 4398046511104, "sector": 512, "contents": {"kind": "cachedisk",
+            "label": "Media", "uuid": "u", "dirty": false}, "contents_error": null, "erases": null,
+            "warnings": ["not thin"], "blocked": null, "in_use_by": null, "name": "media"}]}"#;
+        let l: VolumeList = serde_json::from_str(text).unwrap();
+        assert_eq!(l.about[0], ("portal".to_string(), "192.0.2.10:3260".to_string()));
+        let v = &l.volumes[0];
+        assert_eq!(
+            v.pick,
+            [("nas_target".to_string(), "iqn.x:media".to_string()), ("nas_serial".into(), "6589".into())]
+        );
+        assert!(v.is_cachedisk() && v.usable() && !v.is_blank());
+        assert_eq!((v.size_bytes, v.name.as_deref(), v.warnings.len()), (Some(4 * TIB), Some("media"), 1));
     }
 
     #[test]
@@ -2169,8 +2488,9 @@ mod tests {
         let steps = std::cell::RefCell::new(Vec::new());
         let plan = Plan {
             name: "media".into(),
-            nas: NasAddress::default(),
-            volume: NasVolume { size: TIB, serial: "x".into(), contents: Contents::Blank, ..NasVolume::default() },
+            backend: "iscsi".into(),
+            answers: vec![("nas_portal".into(), "nas.local".into())],
+            volume: demo_nas("nas.local", true).volumes.remove(0),
             cache_root: r"C:\".into(),
             cache_size: 64 * GIB,
             write_log: 4 * GIB,
@@ -2182,12 +2502,29 @@ mod tests {
         };
         demo.set_up(&plan, &|s| steps.borrow_mut().push(s.to_string())).unwrap();
         assert!(steps.borrow().iter().any(|s| s.contains("Erasing")));
+        assert!(steps.borrow().iter().any(|s| s == "Logging in to iqn.2005-10.org.freenas.ctl:media on the NAS"));
         let media = demo.drives().unwrap().into_iter().find(|d| d.name == "media").unwrap();
+        let about = "iqn.2005-10.org.freenas.ctl:media at nas.local:3260".to_string();
+        assert_eq!(media.volume(), Some(("NAS volume".into(), about)));
         steps.borrow_mut().clear();
         demo.remove(&media, true, &|s| steps.borrow_mut().push(s.to_string())).unwrap();
         assert!(steps.borrow().last().unwrap().contains("cache"));
         assert!(demo.drives().unwrap().iter().all(|d| d.name != "media"));
         assert!(demo.remove(&media, true, &|_| {}).unwrap_err().contains("no drive"));
+
+        // A drive in the sample disk's free space.
+        let free = demo_disks(true).into_iter().find(|c| c.title.contains("free space")).unwrap();
+        let plan = Plan { name: "big".into(), backend: "disk".into(), answers: Vec::new(), volume: free, ..plan };
+        steps.borrow_mut().clear();
+        demo.set_up(&plan, &|s| steps.borrow_mut().push(s.to_string())).unwrap();
+        assert!(steps.borrow().iter().any(|s| s == "Making cachedisk's partition"), "{:?}", steps.borrow());
+        let big = demo.drives().unwrap().into_iter().find(|d| d.name == "big").unwrap();
+        assert_eq!(big.volume().unwrap().0, "disk partition");
+        assert_eq!(big.backend(), Some("disk"));
+        steps.borrow_mut().clear();
+        let done = demo.remove(&big, false, &|s| steps.borrow_mut().push(s.to_string())).unwrap();
+        assert!(steps.borrow().iter().any(|s| s == "Writing everything back to the disk and releasing the volume"));
+        assert!(done.ends_with("its volume on the disk keeps everything it holds"), "{done}");
     }
 
     #[test]
@@ -2265,8 +2602,27 @@ mod tests {
     }
 
     #[test]
-    fn volumes_have_short_names() {
-        let v = NasVolume { target: "iqn.2005-10.org.freenas.ctl:games".into(), size: 1, ..NasVolume::default() };
-        assert_eq!(v.short_name(), "games");
+    fn the_demo_finds_volumes_for_each_backend() {
+        let demo = Demo::at(1_000, Platform::Windows);
+        let kinds = demo.backends().unwrap();
+        let kind = |n: &str| kinds.iter().find(|k| k.name == n).unwrap();
+        let none = Answers::new();
+        assert!(demo.find_volumes(kind("iscsi"), &none).unwrap_err().contains("--nas-portal"));
+        let nas =
+            demo.find_volumes(kind("iscsi"), &Answers::from([("nas_portal".into(), "nas.local".into())])).unwrap();
+        assert_eq!(nas.volumes.iter().filter(|v| v.usable()).count(), 2);
+        assert_eq!(nas.volumes[1].in_use_by.as_deref(), Some("games"));
+        let disks = demo.find_volumes(kind("disk"), &none).unwrap().volumes;
+        assert!(disks[0].blocked.as_deref().unwrap().contains("runs from"));
+        assert!(disks.iter().any(|d| d.is_blank() && d.usable()));
+        assert!(disks.iter().any(|d| d.erases.is_some() && d.usable()));
+        assert!(disks.iter().any(|d| !d.warnings.is_empty()));
+        let linux = Demo::at(1_000, Platform::Linux).find_volumes(kind("disk"), &none).unwrap().volumes;
+        assert_eq!(linux[1].title, "/dev/sda (free space from 1.5 TiB)");
+        let nbd = demo.find_volumes(kind("nbd"), &Answers::from([("nbd_address".into(), "192.0.2.7".into())])).unwrap();
+        assert!(nbd.volumes.iter().all(|v| v.warnings[0].contains("not encrypted")));
+        let local =
+            demo.find_volumes(kind("nbd"), &Answers::from([("nbd_address".into(), "127.0.0.1".into())])).unwrap();
+        assert!(local.volumes.iter().all(|v| v.warnings.is_empty()));
     }
 }

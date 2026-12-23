@@ -194,6 +194,14 @@ impl Backend for Iscsi {
         VolumeId { backend: KIND.name(), value: self.volume.serial.clone() }
     }
 
+    fn describe(&self) -> String {
+        match &self.volume.login {
+            Some(l) if l.address.contains(':') => format!("{} at [{}]:{}", l.target, l.address, l.port),
+            Some(l) => format!("{} at {}:{}", l.target, l.address, l.port),
+            None => format!("serial {}", self.volume.serial),
+        }
+    }
+
     fn noun(&self) -> &'static str {
         "NAS volume"
     }
@@ -377,6 +385,7 @@ impl BackendSetup for Setup {
         o.command_timeout = Duration::from_secs(30);
         if let Some(user) = answers.get("nas_chap_user") {
             let secret = answers.get("nas_chap_secret").ok_or("with a CHAP user name, give its secret too")?;
+            chap_secret(secret)?;
             o.chap = Some((user.clone(), secret.as_bytes().to_vec()));
         }
         let found = find::find(&o)?;
@@ -394,10 +403,7 @@ impl BackendSetup for Setup {
         let chap = match (m.remove("nas_chap_user"), m.remove("nas_chap_secret")) {
             (Some(u), Some(s)) => {
                 let u = crate::setup::plain("nas_chap_user", &u, 223)?;
-                // What the Windows initiator and TrueNAS take.
-                if !(12..=16).contains(&s.len()) || !s.chars().all(|c| c.is_ascii_graphic()) {
-                    return Err("nas_chap_secret must be 12 to 16 printable characters without spaces".into());
-                }
+                chap_secret(&s)?;
                 Some((u, s))
             }
             (None, None) => None,
@@ -422,8 +428,25 @@ impl BackendSetup for Setup {
 }
 
 /// One target as `volumes iscsi` lists it.
+/// A CHAP secret as the Windows initiator and TrueNAS take it; checked
+/// before a search too, where one they cannot take would only show as a
+/// refused login.
+fn chap_secret(s: &str) -> Result<(), String> {
+    if !(12..=16).contains(&s.len()) || !s.chars().all(|c| c.is_ascii_graphic()) {
+        return Err("nas_chap_secret must be 12 to 16 printable characters without spaces".into());
+    }
+    Ok(())
+}
+
+/// A drive name from a target's name: its last part (TrueNAS's target
+/// name, after the IQN's colon).
+fn target_name(target: &str) -> Option<String> {
+    super::drive_name_from(target.rsplit([':', '.']).next().unwrap_or(target))
+}
+
 fn candidate(f: find::Found) -> Candidate {
     let addresses = f.addresses.join(", ");
+    let name = target_name(&f.target);
     match f.volume {
         Ok((info, contents)) => {
             let serial = info.serial.clone().filter(|s| !s.is_empty());
@@ -440,6 +463,7 @@ fn candidate(f: find::Found) -> Candidate {
             pick.extend(serial.clone().map(|s| ("nas_serial", s)));
             Candidate {
                 pick,
+                named: f.target.clone(),
                 detail: format!(
                     "{} {}, serial {}, at {addresses}",
                     info.vendor,
@@ -462,10 +486,13 @@ fn candidate(f: find::Found) -> Candidate {
                 blocked,
                 volume: serial.map(|s| VolumeId { backend: KIND.name(), value: s }),
                 in_use_by: None,
+                name,
             }
         }
         Err(e) => Candidate {
+            name,
             pick: vec![("nas_target", f.target.clone())],
+            named: f.target.clone(),
             title: f.target,
             detail: format!("at {addresses}"),
             size: None,
@@ -589,8 +616,10 @@ mod tests {
                 ("nas_portal", "fd00::6:3261".into()),
             ]
         );
+        assert_eq!(b.describe(), "iqn.2005-10.org.freenas.ctl:media at [fd00::6]:3261");
         let b = configure(&[("nas_serial", "a")]).unwrap();
         assert_eq!((volume(&b).login.as_ref(), b.files(), b.facts().len()), (None, vec![], 1));
+        assert_eq!(b.describe(), "serial a");
         assert!(configure(&[("nas_serial", "a"), ("nas_target", "t")]).unwrap_err().contains("needs nas_portal"));
         assert!(configure(&[("nas_serial", "a"), ("nas_chap_user", "u")]).unwrap_err().contains("both"));
     }
@@ -631,6 +660,33 @@ mod tests {
         assert!(request("nas_target = iqn.x:y\nnas_serial = s").unwrap_err().contains("no nas_portal"));
         assert!(request("nas_portal = a b\nnas_target = iqn.x:y\nnas_serial = s").unwrap_err().contains("printable"));
         assert!(request("nas_portal = n\nnas_target = y\nnas_serial = s").unwrap_err().contains("iSCSI name"));
+    }
+
+    #[test]
+    fn a_search_checks_the_chap_secret_first() {
+        let answers = |secret: &str| {
+            Answers::from([
+                ("nas_portal", "192.0.2.10".to_string()),
+                ("nas_chap_user", "mypc".into()),
+                ("nas_chap_secret", secret.into()),
+            ])
+        };
+        // Refused before any login is tried (192.0.2.10 answers nobody).
+        for bad in ["short", "seventeen-chars-x", "twelve chars"] {
+            let e = SETUP.find(&answers(bad)).err().unwrap();
+            assert!(e.contains("12 to 16 printable characters"), "{bad:?}: {e}");
+        }
+        let mut no_secret = answers("x");
+        no_secret.remove("nas_chap_secret");
+        assert!(SETUP.find(&no_secret).err().unwrap().contains("give its secret too"));
+    }
+
+    #[test]
+    fn drive_names_from_target_names() {
+        assert_eq!(target_name("iqn.2005-10.org.freenas.ctl:media").as_deref(), Some("media"));
+        assert_eq!(target_name("iqn.2005-10.org.freenas.ctl:cachedisk-games").as_deref(), Some("games"));
+        assert_eq!(target_name("iqn.2000-01.com.synology:ds918.Target-1").as_deref(), Some("target-1"));
+        assert_eq!(target_name("iqn.2005-10.org.freenas.ctl:my_media"), None);
     }
 
     #[test]

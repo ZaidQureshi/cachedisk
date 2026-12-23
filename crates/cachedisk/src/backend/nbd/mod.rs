@@ -28,8 +28,8 @@ pub(crate) mod proto;
 pub(crate) mod testserver;
 
 use super::{
-    contents_of, Answers, Backend, BackendKind, BackendSetup, Candidate, Contents, Defaults, Found, OpenOptions, Pick,
-    PickSettings, Question, Reach, Setting, Settings, UndoStep, VolumeId,
+    contents_of, drive_name_from, Answers, Backend, BackendKind, BackendSetup, Candidate, Contents, Defaults, Found,
+    OpenOptions, Pick, PickSettings, Question, Reach, Setting, Settings, UndoStep, VolumeId,
 };
 use crate::admin::fmt_size;
 use cachedisk_engine::{NasDevice, Storage};
@@ -185,6 +185,13 @@ impl Backend for Nbd {
     /// The export's NBD URI.
     fn id(&self) -> VolumeId {
         VolumeId { backend: KIND_NAME, value: self.addr.uri(&self.export) }
+    }
+
+    fn describe(&self) -> String {
+        match self.export.as_str() {
+            "" => format!("the default export at {}", self.addr),
+            e => format!("{e} at {}", self.addr),
+        }
     }
 
     fn noun(&self) -> &'static str {
@@ -358,8 +365,9 @@ fn candidate(addr: &Address, l: &Listed, looked: Result<(Export, Contents), Stri
                 .to_string(),
         );
     }
-    let volume = Some(VolumeId { backend: KIND_NAME, value: uri });
+    let volume = Some(VolumeId { backend: KIND_NAME, value: uri.clone() });
     let pick = vec![("nbd_export", l.name.clone())];
+    let name = drive_name_from(&l.name);
     match looked {
         Ok((e, contents)) => {
             if !e.trims() {
@@ -376,6 +384,7 @@ fn candidate(addr: &Address, l: &Listed, looked: Result<(Export, Contents), Stri
                 pick,
                 title,
                 detail,
+                named: uri,
                 size: Some(e.usable_size()),
                 sector: Some(e.sector()),
                 erases: match &contents {
@@ -387,12 +396,14 @@ fn candidate(addr: &Address, l: &Listed, looked: Result<(Export, Contents), Stri
                 blocked,
                 volume,
                 in_use_by: None,
+                name,
             }
         }
         Err(e) => Candidate {
             pick,
             title,
             detail,
+            named: uri,
             size: None,
             sector: None,
             contents: Err(e.clone()),
@@ -401,6 +412,7 @@ fn candidate(addr: &Address, l: &Listed, looked: Result<(Export, Contents), Stri
             blocked: Some(e),
             volume,
             in_use_by: None,
+            name,
         },
     }
 }
@@ -458,6 +470,7 @@ mod tests {
         assert_eq!(b.id(), VolumeId { backend: "nbd", value: "nbd://nbd.lan:10809/media".into() });
         assert_eq!((b.noun(), b.place(), b.needs_network()), ("NBD export", "NBD server", true));
         assert_eq!(b.facts(), [("nbd_address", "nbd.lan:10809".to_string()), ("nbd_export", "media".into())]);
+        assert_eq!(b.describe(), "media at nbd.lan:10809");
         assert!(b.files().is_empty() && b.paths().is_empty());
         assert_eq!(b.defaults(), Defaults::default());
         let n = b.as_any().downcast_ref::<Nbd>().unwrap();
@@ -465,6 +478,7 @@ mod tests {
         assert_eq!(b.defaults().fetch_unit, HARD_DISK_FETCH);
         let b = configure(&[("nbd_address", "127.0.0.1:10900"), ("nbd_settle", "0")]).unwrap();
         assert_eq!(b.id().value, "nbd://127.0.0.1:10900/");
+        assert_eq!(b.describe(), "the default export at 127.0.0.1:10900");
         assert!(!b.needs_network());
         // The settings' checks.
         let check = |k: &str, v: &str| (SETTINGS.iter().find(|s| s.key == k).unwrap().check)(v);
@@ -520,6 +534,7 @@ mod tests {
         assert_eq!(blank.detail, format!("a new one, nbd://{}/blank", s.addr));
         assert_eq!((blank.size, blank.sector), (Some(8 * MIB), Some(512)));
         assert_eq!(blank.pick, [("nbd_export", "blank".to_string())]);
+        assert_eq!(blank.name.as_deref(), Some("blank"));
         assert_eq!(blank.volume.as_ref().unwrap().value, format!("nbd://{}/blank", s.addr));
         assert!(blank.warnings.is_empty() && blank.blocked.is_none() && blank.erases.is_none(), "a local server");
         assert!(matches!(&c["games"].contents, Ok(Contents::Cachedisk(h)) if h.label == "Games"));

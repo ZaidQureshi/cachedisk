@@ -15,7 +15,7 @@
 
   <action id="io.github.zaidqureshi.cachedisk.setup">
     <description>Set up a $disk drive</description>
-    <message>Authentication is required to set up a $disk drive on a NAS volume: $(command_line)</message>
+    <message>Authentication is required to set up a $disk drive on a volume (a NAS volume, a disk or partition, an NBD export), without erasing what it holds: $(command_line)</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -26,8 +26,8 @@
   </action>
 
   <action id="io.github.zaidqureshi.cachedisk.setup-erase">
-    <description>Erase a NAS volume and set up a $disk drive on it</description>
-    <message>Authentication is required to erase everything on a NAS volume and set up a $disk drive on it: $(command_line)</message>
+    <description>Erase a volume and set up a $disk drive on it</description>
+    <message>Authentication is required to erase everything on a volume (a NAS volume, a disk or partition, an NBD export) and set up a $disk drive on it: $(command_line)</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -39,7 +39,7 @@
 
   <action id="io.github.zaidqureshi.cachedisk.remove">
     <description>Remove a $disk drive</description>
-    <message>Authentication is required to remove a $disk drive (its NAS volume keeps what it holds): $(command_line)</message>
+    <message>Authentication is required to remove a $disk drive (its volume keeps what it holds): $(command_line)</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
@@ -63,7 +63,7 @@
 
   <action id="io.github.zaidqureshi.cachedisk.grow">
     <description>Grow a $disk drive</description>
-    <message>Authentication is required to grow a $disk drive and its file system to fill its NAS volume: $(command_line)</message>
+    <message>Authentication is required to grow a $disk drive and its file system to fill its volume: $(command_line)</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>

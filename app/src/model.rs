@@ -44,22 +44,32 @@ pub struct DriveInfo {
 }
 
 impl DriveInfo {
-    /// The NAS volume's serial number, from the configuration or, where
-    /// only administrators can read that, the status file.
-    pub fn nas_serial(&self) -> Option<&str> {
-        self.settings
-            .as_ref()
-            .and_then(|s| s.nas_serial.as_deref())
-            .or_else(|| self.status.as_ref().and_then(|s| s.nas_serial.as_deref()))
+    /// What the drive's backend calls its volume, and the volume in a few
+    /// words ("NAS volume", "iqn.2005-10.org.freenas.ctl:games at
+    /// nas.lan:3260"), from the configuration or, where only administrators
+    /// can read that, the status file. Programs before backends (up to 0.4)
+    /// say neither.
+    pub fn volume(&self) -> Option<(String, String)> {
+        let from = |noun: &Option<String>, about: &Option<String>, id: &Option<String>| {
+            let about = about.clone().or_else(|| id.clone())?;
+            Some((noun.clone().unwrap_or_else(|| "volume".into()), about))
+        };
+        let settings = self.settings.as_ref().and_then(|s| from(&s.noun, &s.volume_about, &s.volume));
+        settings.or_else(|| self.status.as_ref().and_then(|s| from(&s.noun, &s.volume_about, &s.volume)))
     }
 
-    /// The NAS target's iSCSI name, from the configuration or the status
-    /// file.
-    pub fn nas_target(&self) -> Option<&str> {
-        self.settings
-            .as_ref()
-            .and_then(|s| s.nas_target.as_deref())
-            .or_else(|| self.status.as_ref().and_then(|s| s.nas_target.as_deref()))
+    /// What its messages call the place its volume is on: "NAS", "disk"
+    /// ("everything is on the disk"). Programs before backends (up to 0.4)
+    /// do not say: theirs is a NAS.
+    pub fn place(&self) -> &str {
+        let settings = self.settings.as_ref().and_then(|s| s.place.as_deref());
+        settings.or_else(|| self.status.as_ref().and_then(|s| s.place.as_deref())).unwrap_or("NAS")
+    }
+
+    /// The drive's backend (`iscsi`, `disk`), where the program says.
+    pub fn backend(&self) -> Option<&str> {
+        let settings = self.settings.as_ref().and_then(|s| s.backend.as_deref());
+        settings.or_else(|| self.status.as_ref().and_then(|s| s.backend.as_deref()))
     }
 }
 
@@ -67,10 +77,14 @@ impl DriveInfo {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    pub nas_serial: Option<String>,
-    pub nas_path: Option<String>,
-    pub nas_target: Option<String>,
-    pub nas_portal: Option<String>,
+    /// The backend (`iscsi`, `disk`) and the volume's ID within it.
+    pub backend: Option<String>,
+    pub volume: Option<String>,
+    /// The volume in a few words, and what the backend calls it and the
+    /// place it is on ("NAS volume", "NAS"; "disk partition", "disk").
+    pub volume_about: Option<String>,
+    pub noun: Option<String>,
+    pub place: Option<String>,
     pub cache_path: Option<String>,
     pub cache_size_bytes: Option<u64>,
     pub log_size_bytes: Option<u64>,
@@ -127,9 +141,15 @@ pub struct Status {
     /// /mnt/data`.
     pub drive: Option<String>,
     pub cache_path: Option<String>,
-    /// The NAS volume's serial number and target.
-    pub nas_serial: Option<String>,
-    pub nas_target: Option<String>,
+    /// The backend (`iscsi`, `disk`) and the volume's ID within it; the
+    /// volume in a few words; and what the backend calls the volume and the
+    /// place it is on ("disk partition", "disk"). Programs before backends
+    /// (up to 0.4) say none of these: theirs is a NAS volume.
+    pub backend: Option<String>,
+    pub volume: Option<String>,
+    pub volume_about: Option<String>,
+    pub noun: Option<String>,
+    pub place: Option<String>,
     pub cache_size: Option<u64>,
     pub cache_filled: Option<u64>,
     /// The write log: its size, what it holds, and what the NAS still
@@ -196,8 +216,11 @@ impl Status {
             nas: text("nas"),
             drive: text("drive"),
             cache_path: text("cache_path"),
-            nas_serial: text("nas_serial"),
-            nas_target: text("nas_target"),
+            backend: text("backend"),
+            volume: text("volume"),
+            volume_about: text("volume_about"),
+            noun: text("noun"),
+            place: text("place"),
             cache_size: num("cache_size_bytes"),
             cache_filled: num("cache_filled_bytes"),
             log_size: num("log_size_bytes"),
@@ -422,31 +445,142 @@ pub struct GameNote {
     pub text: String,
 }
 
-/// `cachedisk nas-find --json`.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct NasFind {
-    pub portal: String,
-    /// The iSCSI name this computer logs in to the NAS as.
-    pub initiator: String,
-    pub volumes: Vec<FoundVolume>,
-}
-
-/// A target the NAS offers, and its LUN 0.
+/// `cachedisk backends --json`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct FoundVolume {
-    pub target: String,
-    pub size_bytes: u64,
-    pub serial: Option<String>,
-    pub thin: bool,
+pub struct BackendList {
+    pub backends: Vec<BackendKind>,
+}
+
+/// A kind of place a drive's volume can be: a NAS, a disk, an NBD server.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BackendKind {
+    /// `iscsi`, `disk`.
+    pub name: String,
+    /// What its card says: "Disk partition".
+    pub title: String,
+    /// One sentence on what it is for.
+    pub about: String,
+    /// How setup sets a drive up on it; none: only by hand (the file
+    /// backend).
+    pub setup: Option<BackendSetup>,
+}
+
+/// What setup asks before it can look for volumes.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BackendSetup {
+    pub questions: Vec<Question>,
+}
+
+/// A question the Source step asks for a backend.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Question {
+    /// Its key in a setup request: `nas_portal`.
+    pub key: String,
+    /// Its option for `cachedisk volumes`: `nas-portal`.
+    pub option: String,
+    /// What the field is labelled: "NAS address".
+    pub title: String,
+    /// One line of help.
+    pub about: String,
+    /// `text` or `secret`; any other kind is taken as text.
+    pub answer: String,
+    /// Whether the volumes cannot be found without it.
+    pub needed: bool,
+    /// Asked only with an answer to this question (a secret goes with its
+    /// user name).
+    pub with: Option<String>,
+}
+
+impl Question {
+    /// A secret: never on a command line, and hidden as it is typed.
+    pub fn secret(&self) -> bool {
+        self.answer == "secret"
+    }
+}
+
+/// `cachedisk volumes KIND --json`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VolumeList {
+    pub backend: String,
+    /// Facts about the search (the address asked, the name this computer
+    /// logs in as), in the order the program gives them.
+    #[serde(deserialize_with = "pairs")]
+    pub about: Vec<(String, String)>,
+    pub volumes: Vec<Candidate>,
+}
+
+/// One thing a drive can be set up on.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Candidate {
+    /// The keys and values a setup request picks it by, with the answers.
+    #[serde(deserialize_with = "pairs")]
+    pub pick: Vec<(String, String)>,
+    pub title: String,
+    pub detail: String,
+    /// What setup's command line names it by, after the drive (the
+    /// password prompt shows it).
+    pub named: String,
+    pub size_bytes: Option<u64>,
+    pub sector: Option<u32>,
     pub contents: Option<FoundContents>,
-    /// Why cachedisk could not look at it.
-    pub error: Option<String>,
+    /// Why what it holds cannot be told.
+    pub contents_error: Option<String>,
+    /// What setting a drive up on it erases, in words.
+    pub erases: Option<String>,
+    /// Reasons to think twice.
+    pub warnings: Vec<String>,
+    /// Why it cannot be picked.
+    pub blocked: Option<String>,
+    /// The drive here that uses it.
+    pub in_use_by: Option<String>,
+    /// A name to suggest for a drive on it.
+    pub name: Option<String>,
+}
+
+impl Candidate {
+    /// Whether a drive can be set up on it.
+    pub fn usable(&self) -> bool {
+        self.blocked.is_none() && self.in_use_by.is_none()
+    }
+
+    /// A $disk volume already, which a new drive keeps.
+    pub fn is_cachedisk(&self) -> bool {
+        self.contents.as_ref().is_some_and(|c| c.kind == "cachedisk")
+    }
+
+    /// Nothing on it yet, and nothing to erase.
+    pub fn is_blank(&self) -> bool {
+        self.contents.as_ref().is_some_and(|c| c.kind == "blank") && self.erases.is_none()
+    }
+}
+
+/// A JSON object of text values, in its own order.
+fn pairs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(String, String)>, D::Error> {
+    struct Pairs;
+    impl<'de> serde::de::Visitor<'de> for Pairs {
+        type Value = Vec<(String, String)>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("an object of text values")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(kv) = m.next_entry::<String, String>()? {
+                out.push(kv);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Pairs)
 }
 
 /// What a volume holds.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct FoundContents {
     /// blank, cachedisk or other.

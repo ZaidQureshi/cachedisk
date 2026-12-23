@@ -191,8 +191,10 @@ Each command has its own polkit action (`io.github.zaidqureshi.cachedisk.setup`
 and so on), which the packages install. So `pkexec cachedisk setup data
 TARGET` asks for an administrator's password with a message that says
 what the command does and shows its command line. Run through pkexec, a
-command must name the drive after it (and setup the volume's target too),
-and refuses a request for any other.
+command must name the drive after it (and setup the volume too: the
+iSCSI target, the disk or partition such as `/dev/sdb1`, or the NBD
+export's URI, as `cachedisk volumes --json` gives it in `named`), and
+refuses a request for any other.
 
 ## 3. Configure
 

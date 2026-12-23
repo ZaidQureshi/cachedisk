@@ -227,15 +227,23 @@ pub(crate) fn volumes_in_use() -> Vec<(String, crate::backend::VolumeId)> {
             };
             let id = match &config {
                 Ok(c) => c.backend.id(),
-                Err(_) => {
-                    let st = read_status(&status_path(&inst, &config)?).ok()?;
-                    let backend = crate::backend::kind(st.get("backend")?)?.name();
-                    crate::backend::VolumeId { backend, value: st.get("volume")?.clone() }
-                }
+                Err(_) => volume_in_status(&read_status(&status_path(&inst, &config)?).ok()?)?,
             };
             Some((inst.name, id))
         })
         .collect()
+}
+
+/// The volume a status file names. One written before backends (up to 0.4)
+/// names none, but its iSCSI volume's serial number or its file.
+fn volume_in_status(st: &BTreeMap<String, String>) -> Option<crate::backend::VolumeId> {
+    use crate::backend::{kind, VolumeId};
+    match (st.get("backend"), st.get("volume"), st.get("nas_serial"), st.get("nas_path")) {
+        (Some(b), Some(v), _, _) => Some(VolumeId { backend: kind(b)?.name(), value: v.clone() }),
+        (None, _, Some(serial), _) => Some(VolumeId { backend: "iscsi", value: serial.clone() }),
+        (None, _, None, Some(path)) => Some(VolumeId { backend: "file", value: path.clone() }),
+        _ => None,
+    }
 }
 
 /// A drive being served, and where its file systems are mounted (for
@@ -324,9 +332,15 @@ fn volumes(drive: &str) -> Vec<Volume> {
 /// The settings the app shows (no secrets: those are in files of their
 /// own).
 fn settings(c: &Config) -> Json {
-    let mut o =
-        obj().add("name", c.name.as_str()).add("backend", c.backend.kind().name()).add("volume", c.backend.id().value);
-    for (k, v) in c.backend.facts() {
+    let b = &c.backend;
+    let mut o = obj()
+        .add("name", c.name.as_str())
+        .add("backend", b.kind().name())
+        .add("volume", b.id().value)
+        .add("volume_about", b.describe())
+        .add("noun", b.noun())
+        .add("place", b.place());
+    for (k, v) in b.facts() {
         o = o.add(k, v);
     }
     o.add("cache_path", c.cache_path.as_path())
@@ -469,6 +483,19 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn status_files_name_their_volume() {
+        let st = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let id = |b: &'static str, v: &str| Some(crate::backend::VolumeId { backend: b, value: v.into() });
+        let now = st(&[("backend", "disk"), ("volume", "3F0E9C1A-5B2D-4C8E-9F7A-1B2C3D4E5F60"), ("nas_serial", "x")]);
+        assert_eq!(volume_in_status(&now), id("disk", "3F0E9C1A-5B2D-4C8E-9F7A-1B2C3D4E5F60"));
+        // Written by cachedisk 0.4 or before.
+        assert_eq!(volume_in_status(&st(&[("nas_serial", "6589CFC"), ("nas_target", "t")])), id("iscsi", "6589CFC"));
+        assert_eq!(volume_in_status(&st(&[("nas_path", "/srv/n.img")])), id("file", "/srv/n.img"));
+        assert_eq!(volume_in_status(&st(&[("state", "stopped")])), None);
+        assert_eq!(volume_in_status(&st(&[("backend", "floppy"), ("volume", "a")])), None);
     }
 
     #[test]

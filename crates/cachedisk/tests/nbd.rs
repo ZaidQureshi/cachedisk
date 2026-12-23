@@ -357,6 +357,8 @@ fn drive_rides_out_a_server_restart(kind: Kind, program: &str) {
     let listed = cachedisk_ok(&["volumes", "nbd", "--nbd-address", &address, "--json"]);
     assert!(listed.contains(&format!("\"nbd_export\": \"{}\"", server.export())), "{listed}");
     assert!(listed.contains("\"kind\": \"blank\""), "{listed}");
+    // What setup's command line names it by: the export's URI.
+    assert!(listed.contains(&format!("\"named\": \"nbd://{address}/")), "{listed}");
 
     let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let conf = dir.join("cachedisk.conf");

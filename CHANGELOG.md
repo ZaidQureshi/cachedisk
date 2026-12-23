@@ -85,6 +85,25 @@
 - Messages and the status file of a drive on a disk say "disk partition"
   and "disk" where a NAS drive's say "NAS volume" and "NAS". On Linux,
   the service of a drive on a disk does not wait for the network.
+- The app: Add a drive asks first where the drive is kept (a NAS volume
+  over iSCSI, a disk partition, an NBD export: what `cachedisk backends`
+  offers, with the questions each one asks; a CHAP secret only once there
+  is a CHAP user name), then lists what `cachedisk volumes` found there:
+  what each holds, what picking it erases, what to think twice about, and
+  why one cannot be picked. Secrets go to `volumes` on its standard input.
+  The Drives page and Manage say which volume holds each drive, and say
+  "disk" or "NBD server" where a NAS drive's say "NAS". The demo has a
+  drive on a disk partition, the disks of a computer and an NBD server.
+  This is so on Linux too, where the password prompts now say "volume"
+  where they said "NAS volume", and name the disk, partition or NBD
+  export on the command line as they name an iSCSI target.
+- `volumes --json` suggests a name for a drive on each volume (`name`),
+  and gives what setup's command line names it by (`named`);
+  the status file and `drives --json` also give `volume_about` (the
+  volume in a few words, such as the iSCSI target and portal), `noun` and
+  `place`. `volumes iscsi` checks that a CHAP secret has 12 to 16
+  characters before it logs in, and counts a drive set up by cachedisk
+  0.4 or before as using its volume.
 - macOS: a cache on a raw device node (`/dev/rdiskN`) could not be
   flushed (`ENOTTY`); it is now flushed with `DKIOCSYNCHRONIZE`.
 - Linux: direct reads of cache hits, as on Windows. A read whose data is

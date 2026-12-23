@@ -202,6 +202,7 @@ fn candidate_json(c: &Candidate) -> Json {
         .add("pick", pick)
         .add("title", c.title.as_str())
         .add("detail", c.detail.as_str())
+        .add("named", c.named.as_str())
         .add("size_bytes", c.size)
         .add("sector", c.sector)
         .add("contents", contents)
@@ -210,6 +211,7 @@ fn candidate_json(c: &Candidate) -> Json {
         .add("warnings", c.warnings.clone())
         .add("blocked", c.blocked.clone())
         .add("in_use_by", c.in_use_by.clone())
+        .add("name", c.name.clone())
 }
 
 fn found_text(f: &Found) -> String {
@@ -316,6 +318,7 @@ mod tests {
                     pick: vec![("nas_target", "iqn.x:media".into()), ("nas_serial", "6589cfc".into())],
                     title: "iqn.x:media".into(),
                     detail: "TrueNAS iSCSI Disk, serial 6589cfc, at 192.0.2.10:3260".into(),
+                    named: "iqn.x:media".into(),
                     size: Some(300 << 30),
                     sector: Some(4096),
                     contents: Ok(Contents::Other("an NTFS file system".into())),
@@ -324,11 +327,13 @@ mod tests {
                     blocked: None,
                     volume: Some(VolumeId { backend: "iscsi", value: "6589CFC".into() }),
                     in_use_by: None,
+                    name: Some("media".into()),
                 },
                 Candidate {
                     pick: vec![("nas_target", "iqn.x:locked".into())],
                     title: "iqn.x:locked".into(),
                     detail: String::new(),
+                    named: "iqn.x:locked".into(),
                     size: None,
                     sector: None,
                     contents: Err("login refused".into()),
@@ -337,6 +342,7 @@ mod tests {
                     blocked: Some("login refused".into()),
                     volume: None,
                     in_use_by: None,
+                    name: None,
                 },
             ],
         };
@@ -353,6 +359,9 @@ mod tests {
             "\"kind\": \"other\"",
             "\"contents_error\": \"login refused\"",
             "\"blocked\": \"login refused\"",
+            "\"name\": \"media\"",
+            "\"name\": null",
+            "\"named\": \"iqn.x:locked\"",
         ] {
             assert!(j.contains(want), "{want} in {j}");
         }
