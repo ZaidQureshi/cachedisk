@@ -6,16 +6,21 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use cachedisk_app::app::Screen;
-use cachedisk_app::backend::{Backend, Demo, System};
+use cachedisk_app::backend::{Backend, Demo, Platform, System};
 use cachedisk_app::{icon, theme, tray, App, Window};
 use eframe::egui;
 use std::sync::Arc;
 
-const USAGE: &str = "Usage: cachedisk-app [--demo] [--uninstall | --tray | --tray-model]
+/// The app's id: its Wayland app id, its .desktop file's name and (on
+/// Linux) its name on the session bus.
+const APP_ID: &str = "io.github.zaidqureshi.cachedisk";
+
+const USAGE: &str = "Usage: cachedisk-app [--demo[=SYSTEM]] [--uninstall | --tray | --tray-model]
 
 The $disk app: set up, mount and unmount $disk drives.
 
   --demo        Show made-up drives; nothing on this computer changes
+  --demo=SYSTEM The same, as windows, linux or macos shows them
   --uninstall   Open at Uninstall $disk (as Installed apps does)
   --tray        Show $disk by the clock (Windows): how each drive is doing,
                 a menu to mount and unmount, notifications about problems
@@ -30,6 +35,7 @@ Run from where it was unzipped, it offers to install itself and cachedisk.
 
 fn main() {
     let mut demo = false;
+    let mut demo_as = Platform::this();
     let mut uninstall = false;
     let mut tray = false;
     let mut tray_model = false;
@@ -43,11 +49,28 @@ fn main() {
     for a in std::env::args().skip(1) {
         match a.as_str() {
             "--demo" => demo = true,
+            other if other.starts_with("--demo=") => match Platform::named(&other["--demo=".len()..]) {
+                Some(p) => (demo, demo_as) = (true, p),
+                None => {
+                    fail(&format!("--demo takes windows, linux or macos, not {:?}", &other["--demo=".len()..]));
+                    std::process::exit(2);
+                }
+            },
             "--uninstall" => uninstall = true,
             "--tray" => tray = true,
             "--tray-model" => tray_model = true,
             "--restart" => restart = true,
             "--smoke-test" => smoke_test = true,
+            // Not in the help: the icon's files, as the Linux packages
+            // install them under /usr/share/icons/hicolor.
+            other if other.starts_with("--write-icons=") => {
+                let dir = std::path::Path::new(&other["--write-icons=".len()..]);
+                if let Err(e) = cachedisk_app::icon_files::write_theme(dir, APP_ID) {
+                    fail(&format!("cannot write the icons in {}: {e}", dir.display()));
+                    std::process::exit(1);
+                }
+                return;
+            }
             "-V" | "--version" => {
                 println!("cachedisk-app {}", env!("CARGO_PKG_VERSION"));
                 return;
@@ -71,7 +94,7 @@ fn main() {
             std::process::exit(3);
         });
     }
-    let backend: Arc<dyn Backend> = if demo { Arc::new(Demo::new()) } else { Arc::new(System::new()) };
+    let backend: Arc<dyn Backend> = if demo { Arc::new(Demo::showing(demo_as)) } else { Arc::new(System::new()) };
     if tray_model {
         let now = backend.now();
         match backend.drives() {
@@ -102,6 +125,17 @@ fn main() {
             None => return,
         }
     };
+    #[cfg(target_os = "linux")]
+    let linux_window = if demo || uninstall || smoke_test {
+        None
+    } else {
+        match cachedisk_app::linux_desktop::window_instance() {
+            Some(w) => Some(w),
+            None => return,
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let window_slot = linux_window.as_ref().map(|w| w.slot.clone());
     // The installed app brings its icon by the clock along, if it is set to
     // show and does not run (closed from its menu, say).
     #[cfg(windows)]
@@ -112,7 +146,7 @@ fn main() {
     }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(if demo { "$disk (demo)" } else { "$disk" })
-        .with_app_id("io.github.zaidqureshi.cachedisk")
+        .with_app_id(APP_ID)
         .with_inner_size([900.0, 720.0])
         .with_min_inner_size([640.0, 480.0]);
     // On Windows the window's icons are set once it is there, drawn at the
@@ -136,6 +170,15 @@ fn main() {
                     cachedisk_app::tray_windows::set_window_icons(w.hwnd.get());
                 }
             }
+            #[cfg(target_os = "linux")]
+            {
+                use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+                let wayland = matches!(cc.window_handle().map(|h| h.as_raw()), Ok(RawWindowHandle::Wayland(_)));
+                if let Some(s) = &window_slot {
+                    s.set(&cc.egui_ctx, wayland);
+                }
+                cachedisk_app::linux_desktop::follow_color_scheme(&cc.egui_ctx);
+            }
             theme::install(&cc.egui_ctx);
             let mut app = App::new(backend);
             if uninstall {
@@ -144,6 +187,8 @@ fn main() {
             Ok(Box::new(Window { app, smoke_test: smoke_test.then_some(0) }))
         }),
     );
+    #[cfg(target_os = "linux")]
+    drop(linux_window);
     if let Err(e) = result {
         let text = format!("The $disk window cannot open: {e}");
         if smoke_test {

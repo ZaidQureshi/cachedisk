@@ -1,7 +1,14 @@
 # Installs, runs and removes the Linux packages (.deb, .rpm, Arch
-# .pkg.tar.zst) on the distributions they are for. Called by the Linux
-# packages workflow (pull requests) and by the release, with the name of
-# the artifacts that hold the packages: PREFIX + x86_64 / arm64.
+# .pkg.tar.zst) of cachedisk and the app (cachedisk-app) on the
+# distributions they are for. Called by the Linux packages workflow (pull
+# requests) and by the release, with the name of the artifacts that hold
+# the packages: PREFIX + x86_64 / arm64.
+#
+# For the app it checks the menu entry and the AppStream file with their
+# validators, that polkit (its daemon, on a system bus of the test's own)
+# lists the ten actions the command's policy names, and that the window
+# opens and draws on a display without a screen; then that removing both
+# packages leaves none of their files.
 name: Linux package install test
 
 on:
@@ -45,22 +52,85 @@ jobs:
           set -eux
           cd dist
           ls -l
+          id=io.github.zaidqureshi.cachedisk
+          # What the app's packages install.
+          app_files="/usr/bin/cachedisk-app /usr/share/applications/$id.desktop
+            /usr/share/metainfo/$id.metainfo.xml /usr/share/icons/hicolor/16x16/apps/$id.png
+            /usr/share/icons/hicolor/256x256/apps/$id.png /usr/share/icons/hicolor/scalable/apps/$id.svg
+            /usr/share/licenses/cachedisk-app/THIRD-PARTY-NOTICES.txt /usr/share/licenses/cachedisk-app"
+
+          # The checks of the app, once both packages and the test's tools
+          # are installed.
+          app_checks() {
+            cachedisk-app --version
+            cachedisk-app --help > /dev/null
+            for f in $app_files; do test -e "$f"; done
+            desktop-file-validate "/usr/share/applications/$id.desktop"
+            if command -v appstreamcli > /dev/null; then
+              appstreamcli validate --no-net "/usr/share/metainfo/$id.metainfo.xml"
+            else
+              appstream-util validate-relax --nonet "/usr/share/metainfo/$id.metainfo.xml"
+            fi
+            # polkit reads the command's policy: its daemon, on a system bus
+            # of the test's own, lists the ten actions.
+            mkdir -p /run/dbus
+            bus=$(dbus-daemon --system --fork --print-pid)
+            for d in /usr/lib/polkit-1/polkitd /usr/libexec/polkitd /usr/lib/policykit-1/polkitd; do
+              if [ -x "$d" ]; then "$d" --no-debug & polkitd=$!; break; fi
+            done
+            for _ in $(seq 50); do pkaction > /dev/null 2>&1 && break; sleep 0.2; done
+            pkaction | grep '^io\.github\.zaidqureshi\.cachedisk\.' | sort
+            test "$(pkaction | grep -c '^io\.github\.zaidqureshi\.cachedisk\.')" = 10
+            # (polkit 0.105, on Ubuntu 22.04, exits 1 after printing it.)
+            pkaction --verbose --action-id io.github.zaidqureshi.cachedisk.setup | tee /dev/stderr |
+              grep -q 'org.freedesktop.policykit.exec.path -> /usr/bin/cachedisk'
+            # The window opens and draws, on a display without a screen: an
+            # X11 one (Xvfb), or where there is none (EL 10), a Wayland one
+            # (GNOME's mutter, headless, through wlheadless-run).
+            if command -v Xvfb > /dev/null; then
+              Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp &
+              xvfb=$!
+              for _ in $(seq 50); do [ -e /tmp/.X11-unix/X99 ] && break; sleep 0.2; done
+              DISPLAY=:99 cachedisk-app --demo=linux --smoke-test
+              kill "$xvfb"
+            else
+              XDG_RUNTIME_DIR=$(mktemp -d)
+              export XDG_RUNTIME_DIR
+              wlheadless-run -c mutter -- cachedisk-app --demo=linux --smoke-test
+            fi
+            kill "$polkitd" "$bus"
+          }
+
           if command -v apt-get > /dev/null; then
             apt-get update -qq
-            apt-get install -y ./cachedisk_*.deb
+            apt-get install -y ./cachedisk_*.deb ./cachedisk-app_*.deb
             cachedisk --version
             cachedisk --help > /dev/null
             test -x /usr/bin/cachedisk
             test -f /usr/share/doc/cachedisk/copyright
-            dpkg -s cachedisk
-            apt-get remove -y cachedisk
+            test -f /usr/share/doc/cachedisk-app/copyright
+            dpkg -s cachedisk cachedisk-app
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              desktop-file-utils appstream dbus xvfb xauth mesa-vulkan-drivers libegl1 libegl-mesa0 libgl1-mesa-dri
+            app_checks
+            apt-get remove -y cachedisk-app cachedisk
           elif command -v dnf > /dev/null; then
             dnf install -y ./cachedisk-*.rpm
             cachedisk --version
             cachedisk --help > /dev/null
-            rpm -qi cachedisk
-            rpm -V cachedisk
-            dnf remove -y cachedisk
+            rpm -qi cachedisk cachedisk-app
+            rpm -V cachedisk cachedisk-app
+            dnf install -y desktop-file-utils dbus-daemon mesa-libEGL \
+              mesa-dri-drivers libX11 libX11-xcb libXcursor libXi libxkbcommon-x11
+            # Rocky 9 has no Vulkan drivers for ARM64: the app then draws
+            # with OpenGL ES.
+            dnf install -y mesa-vulkan-drivers || echo "no Vulkan drivers here"
+            # EL 10 has no Xvfb; its stand-in runs a headless Wayland desktop.
+            dnf install -y xorg-x11-server-Xvfb || dnf install -y xwayland-run mutter ||
+              dnf install -y --enablerepo=crb xwayland-run mutter
+            dnf install -y appstream || dnf install -y libappstream-glib
+            app_checks
+            dnf remove -y cachedisk-app cachedisk
           elif command -v pacman > /dev/null; then
             # The archlinux image leaves docs out (NoExtract), which
             # pacman -Qkk would report as missing files.
@@ -69,11 +139,17 @@ jobs:
             pacman -U --noconfirm ./cachedisk-*.pkg.tar.zst
             cachedisk --version
             cachedisk --help > /dev/null
-            pacman -Qi cachedisk
-            pacman -Qkk cachedisk
-            pacman -R --noconfirm cachedisk
+            pacman -Qi cachedisk cachedisk-app
+            pacman -Qkk cachedisk cachedisk-app
+            pacman -S --noconfirm --needed desktop-file-utils appstream dbus xorg-server-xvfb vulkan-swrast mesa \
+              libx11 libxcursor libxi libxkbcommon-x11
+            app_checks
+            pacman -R --noconfirm cachedisk-app cachedisk
           else
             echo "no package manager found" >&2
             exit 1
           fi
           if [ -e /usr/bin/cachedisk ]; then echo 'cachedisk is still installed' >&2; exit 1; fi
+          for f in $app_files; do
+            if [ -e "$f" ]; then echo "$f is still there" >&2; exit 1; fi
+          done

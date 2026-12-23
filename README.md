@@ -217,6 +217,9 @@ then the app or a configuration file and `cachedisk service install`.
 | Any Linux (glibc 2.34+) | `cachedisk-vX.Y.Z-linux-x86_64.tar.gz`, `cachedisk-vX.Y.Z-linux-arm64.tar.gz` | [docs/linux.md](docs/linux.md) |
 | macOS 15+ | `cachedisk-vX.Y.Z-macos-universal.tar.gz`, one program for Apple silicon and Intel, signed ad hoc | [docs/macos.md](docs/macos.md) |
 
+On Linux, the app is the `cachedisk-app` package beside each of those
+(`cachedisk-app_X.Y.Z_amd64.deb` and so on), and the archives hold it too.
+
 Every download is listed in `SHA256SUMS.txt` and carries a GitHub build
 provenance attestation ([docs/releasing.md](docs/releasing.md) shows how to
 check them).
@@ -227,9 +230,9 @@ from nasdisk" in the guide for your system.
 
 ## Using it
 
-On Windows, the app walks you through adding a drive: the NAS, the
-volume, where the cache goes and how big, the drive letter, and a review
-before anything changes. Everything it does is also a command, and every
+On Windows and Linux, the app walks you through adding a drive: the NAS,
+the volume, where the cache goes and how big, the drive letter (or on
+Linux the folder and file system), and a review before anything changes. Everything it does is also a command, and every
 drive is one configuration file:
 
 ```
@@ -348,6 +351,7 @@ cargo test
 (cd app && cargo build --release)
 scripts/e2e-libiscsi.sh     # Linux, with the libiscsi tools installed
 scripts/package-linux.sh target/release/cachedisk 0.2.0 x86_64 dist   # .deb, .rpm, Arch
+scripts/package-linux-app.sh app/target/release/cachedisk-app 0.2.0 x86_64 dist   # the app's
 ```
 
 The tests include end-to-end runs of `cachedisk serve` (Linux): a small

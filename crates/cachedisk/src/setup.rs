@@ -449,8 +449,16 @@ fn through_pkexec() -> bool {
 /// standard input. For a command whose request needs only the drive's
 /// name (`name_only`), the name on the command line will do: standard
 /// input is not read from a terminal, and a request without a name gets
-/// it. With a pipe, everything this run prints goes into it.
+/// it. With a pipe, everything this run prints goes into it. From here on,
+/// what the run prints goes through a relay: nobody reading it (the app
+/// gone) does not stop the change.
 pub(crate) fn read_request(args: &[String], name_only: bool) -> Result<Request, String> {
+    let req = request_from(args, name_only)?;
+    crate::relay::start();
+    Ok(req)
+}
+
+fn request_from(args: &[String], name_only: bool) -> Result<Request, String> {
     let mut it = args.iter();
     let mut pipe = None;
     let mut named = Vec::new();

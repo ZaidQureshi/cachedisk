@@ -15,7 +15,9 @@
     the account that set it up mounts and unmounts it without administrator
     rights (and allow-mount lets an account do that), remove writes
     everything back and deletes what setup made, and setup on the same
-    volume again keeps its files. app-install puts cachedisk and the app in
+    volume again keeps its files (through the app's pipe, which the script
+    stops reading after the first line, as when the app's window closes
+    mid-way: setup must finish all the same). app-install puts cachedisk and the app in
     Program Files (over a cachedisk.exe that a drive runs) with a Start menu
     entry and an entry under Installed apps, and app-uninstall takes them
     away once no drives are left.
@@ -276,8 +278,9 @@ function Test-TrayModel([string] $Name, [string] $Icon, [string] $DriveLine, [st
 # Runs cachedisk with --pipe, as the app does (without the prompt: this
 # script has administrator rights already): the request goes in through a
 # pipe this script makes, and everything cachedisk prints comes back through
-# it.
-function Invoke-Through-Pipe([string] $Name, [string[]] $Arguments, [string] $InputText) {
+# it. With -Lines N, the script reads N lines and closes the pipe, as the
+# app does when its window closes mid-way: nobody reads the rest.
+function Invoke-Through-Pipe([string] $Name, [string[]] $Arguments, [string] $InputText, [int] $Lines = 0) {
     $pipeName = 'cachedisk-' + [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLower()
     $server = [IO.Pipes.NamedPipeServerStream]::new($pipeName, [IO.Pipes.PipeDirection]::InOut, 1)
     try {
@@ -288,7 +291,13 @@ function Invoke-Through-Pipe([string] $Name, [string[]] $Arguments, [string] $In
         $bytes = [Text.Encoding]::UTF8.GetBytes($InputText)
         $server.Write($bytes, 0, $bytes.Length)
         $server.Flush()
-        $text = [IO.StreamReader]::new($server).ReadToEnd()
+        $reader = [IO.StreamReader]::new($server)
+        if ($Lines -gt 0) {
+            $text = (1..$Lines | ForEach-Object { $reader.ReadLine() }) -join "`n"
+            $server.Dispose()
+        } else {
+            $text = $reader.ReadToEnd()
+        }
         $p.WaitForExit()
     } finally {
         $server.Dispose()
@@ -636,8 +645,11 @@ try {
         $r.Box -match 'cachedisk volume' -and -not (Test-Path (Join-Path $ProgramData 'e2e-again.conf'))
     Result $ok 'through the pipe, erasing a volume asks in its own box first, and No changes nothing' "$(Outcome $r) / box: $($r.Box)"
     $again = With @{ name = 'e2e-again'; format = 'no'; mount_at = $L2; log_size = $null; label = $null; at_startup = 'no' }
-    $r = Invoke-Cachedisk 'setup-again' @('setup') (Request $again)
-    Result ($r.Code -eq 0 -and (Outcome $r) -match '^done: ') 'setup on the same volume keeps it' (Outcome $r)
+    # Through the app's pipe, which goes away after the first line (the
+    # app's window closed mid-way): setup finishes all the same.
+    $r = Invoke-Through-Pipe 'setup-again' @('setup') (Request $again) -Lines 1
+    $ok = $r.Code -eq 0 -and $r.Out -match '^step: ' -and (Test-Path (Join-Path $ProgramData 'e2e-again.conf'))
+    Result $ok 'setup on the same volume keeps it, through a pipe nobody reads past the first line' "exit $($r.Code): $($r.Out)"
     $file2 = "$L2\e2e.bin"
     $found = Wait-Until { Test-Path $file2 } 30
     Result ($found -and (Get-FileHash $file2).Hash -eq $hash) "the file is there at $L2" ''

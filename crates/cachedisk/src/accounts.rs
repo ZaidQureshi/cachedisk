@@ -7,7 +7,7 @@
 #![cfg_attr(target_os = "macos", allow(dead_code))]
 
 use std::ffi::{c_char, c_int, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// An account, as the system's account database has it.
 #[derive(Clone, Debug, PartialEq)]
@@ -124,6 +124,19 @@ pub(crate) fn asker_uid() -> Option<u32> {
 /// Whether this run came through pkexec.
 pub(crate) fn through_pkexec() -> bool {
     std::env::var_os("PKEXEC_UID").is_some()
+}
+
+/// Where the packages put cachedisk, and its polkit actions. pkexec asks
+/// with a command's own password prompt, which says what the command does,
+/// only for this program with that file in place. Any other copy (one run
+/// from the release archive, say) gets polkit's generic prompt, which names
+/// the program and may cut its command line short.
+const PACKAGED: &str = "/usr/bin/cachedisk";
+const ACTIONS: &str = "/usr/share/polkit-1/actions/io.github.zaidqureshi.cachedisk.policy";
+
+/// Whether pkexec asked with cachedisk's own prompt (see PACKAGED).
+pub(crate) fn own_prompt() -> bool {
+    std::env::current_exe().is_ok_and(|p| p == Path::new(PACKAGED)) && Path::new(ACTIONS).is_file()
 }
 
 #[cfg(test)]
