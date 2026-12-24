@@ -275,11 +275,14 @@ pub(crate) fn served_with(cfg: &Config) -> Result<Served, String> {
     Ok(Served { name: cfg.name.clone(), volumes: st.get("drive").map(|d| volumes(d)).unwrap_or_default() })
 }
 
-/// The disk number in a Windows status file's drive line
-/// (`logged in, disk 5`).
+/// The disk number in a Windows status file's drive line: the 5 of
+/// `logged in, disk 5`, and of `logged in, disk 5, 4 of 4 connections`
+/// (a drive with `iscsi_connections` above 1).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn disk_number(drive: &str) -> Option<u32> {
-    drive.strip_prefix("logged in, disk ")?.trim().parse().ok()
+pub(crate) fn disk_number(drive: &str) -> Option<u32> {
+    let rest = drive.strip_prefix("logged in, disk ")?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..digits].parse().ok()
 }
 
 /// Where the mount points are in a Linux or macOS status file's drive line
@@ -538,7 +541,14 @@ mod tests {
     #[test]
     fn drive_lines() {
         assert_eq!(disk_number("logged in, disk 5"), Some(5));
+        assert_eq!(disk_number("logged in, disk 12"), Some(12));
+        // With several connections, the service says how many it has.
+        assert_eq!(disk_number("logged in, disk 5, 4 of 4 connections"), Some(5));
+        assert_eq!(disk_number("logged in, disk 7, 1 of 2 connections"), Some(7));
         assert_eq!(disk_number("logged in, waiting for its disk"), None);
+        assert_eq!(disk_number("logged in, waiting for its disk, 1 of 2 connections"), None);
+        assert_eq!(disk_number("logged in, disk "), None);
+        assert_eq!(disk_number("not logged in (refused)"), None);
         assert_eq!(disk_number("-"), None);
         assert_eq!(mount_points("/dev/nbd0 mounted at /mnt/a, /mnt/b c"), strings(&["/mnt/a", "/mnt/b c"]));
         assert!(mount_points("/dev/nbd0 (not mounted)").is_empty());

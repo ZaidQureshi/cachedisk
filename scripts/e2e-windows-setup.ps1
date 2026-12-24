@@ -568,6 +568,23 @@ try {
         Write-Host 'No second disk with room: moving the cache is not tried.'
     }
 
+    # Several connections (iscsi_connections): the status says how many the
+    # drive has after its disk's number ("logged in, disk 5, 2 of 2
+    # connections"), and drives still lists its volume, which the app's
+    # Prefetch card and games rely on. Grow, below, reads the number too.
+    $r = Invoke-Cachedisk 'stop-for-connections' @('stop', '-c', $Conf)
+    Add-Content -Path $Conf -Value "`niscsi_connections = 2"
+    $r = Invoke-Cachedisk 'start-with-connections' @('service', 'start', '-c', $Conf)
+    $back = Wait-Until { Test-Path $file } 60
+    $script:DriveLine = ''
+    $listed = Wait-Until {
+        $d = Get-Drives | Where-Object { $_.name -eq 'e2e' }
+        $script:DriveLine = if ($d -and $d.status) { [string]$d.status.drive } else { '' }
+        $at = if ($d) { @($d.volumes | ForEach-Object { $_.at }) -join ', ' } else { '' }
+        $script:DriveLine -match '^logged in, disk \d+, \d of 2 connections$' -and $at -match "^$L1"
+    } 60
+    Result ($r.Code -eq 0 -and $back -and $listed -and (Get-FileHash $file).Hash -eq $hash) 'with 2 connections, drives still lists the volume, with the file' $script:DriveLine
+
     # Grow: once the volume is bigger on the NAS, the drive and its file
     # system fill it, and what it holds stays.
     $r = Invoke-Cachedisk 'grow-no-bigger' @('grow') "name = e2e`nend`n"

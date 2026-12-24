@@ -131,6 +131,15 @@
   against 39,062; 1 MiB at QD8 6,355 MiB/s against 4,660), at a higher
   CPU cost for deep queues. It is a Windows-wide setting for IPv4
   loopback; the guide shows how to switch and how to go back.
+- Windows: a drive with `iscsi_connections` above 1 is listed with its
+  volumes again. Its status says "logged in, disk 5, 4 of 4 connections",
+  and the disk number was read only when nothing followed it, so
+  `drives` listed the drive with no volumes: the app showed it without
+  its letter, label and space, and without its Prefetch card, `games`
+  found no games on it, and `prefetch --game` said it was not being
+  served. Grow read the number the same way: on such a drive it grew the
+  drive but not its file system ("the service does not say which disk it
+  is"). Setup now reads it the same way too.
 - Setup and resize refuse a write log that leaves the cache less room for
   cached data than the log holds, before they change anything, and say
   the biggest log that fits: a little under half of the cache, since the

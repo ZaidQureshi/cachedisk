@@ -371,6 +371,18 @@ mod tests {
         assert!(!is_ready(&describe(false, None, "", 0, 1)));
     }
 
+    /// What `drives`, `games`, setup and grow read back of what the service
+    /// writes: the disk's number, also with several connections.
+    #[test]
+    fn the_disk_number_reads_back() {
+        use crate::drives::disk_number;
+        assert_eq!(disk_number(&describe(true, Some(4), "", 0, 1)), Some(4));
+        assert_eq!(disk_number(&describe(true, Some(4), "", 4, 4)), Some(4));
+        assert_eq!(disk_number(&describe(true, Some(11), "", 1, 4)), Some(11));
+        assert_eq!(disk_number(&describe(true, None, "", 1, 4)), None);
+        assert_eq!(disk_number(&describe(false, None, "refused", 0, 4)), None);
+    }
+
     #[test]
     fn veto_events() {
         let text = "Event[0]:\r\n  Log Name: System\r\n  Source: Microsoft-Windows-Kernel-PnP\r\n  Event ID: 225\r\n  \
