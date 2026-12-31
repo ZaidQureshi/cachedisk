@@ -7,9 +7,9 @@ use cachedisk_engine::storage::{MemStorage, Storage};
 use cachedisk_engine::{create_cache, format_image, Engine, ImageParams, OpenReport, Options, Uuid};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 
@@ -431,48 +431,111 @@ fn small_writes_into_shared_nas_sectors_are_not_lost() {
     assert!(e.stats().rmw_ops >= 2400);
 }
 
+/// The NAS, holding up the first read of the virtual disk after `arm` until
+/// `release`, so that tests need not guess how far another thread got.
+struct GatedNas {
+    inner: Arc<MemStorage>,
+    /// 0: open, 1: holds the next read, 2: holding one.
+    state: Mutex<u8>,
+    changed: Condvar,
+}
+
+impl GatedNas {
+    fn new(inner: &Arc<MemStorage>) -> Arc<GatedNas> {
+        Arc::new(GatedNas { inner: inner.clone(), state: Mutex::new(0), changed: Condvar::new() })
+    }
+
+    fn open(self: &Arc<Self>, ssd: &Arc<MemStorage>) -> Arc<Engine> {
+        let (nas, ssd) = (self.clone() as Arc<dyn Storage>, ssd.clone() as Arc<dyn Storage>);
+        Arc::new(Engine::open(nas, ssd, Options::default()).unwrap().0)
+    }
+
+    fn arm(&self) {
+        *self.state.lock().unwrap() = 1;
+    }
+
+    fn wait_until_held(&self) {
+        let st = self.state.lock().unwrap();
+        let (st, _) = self.changed.wait_timeout_while(st, Duration::from_secs(30), |s| *s != 2).unwrap();
+        assert_eq!(*st, 2, "no read came");
+    }
+
+    fn release(&self) {
+        *self.state.lock().unwrap() = 0;
+        self.changed.notify_all();
+    }
+}
+
+impl Storage for GatedNas {
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mut st = self.state.lock().unwrap();
+        if off >= IMAGE_DATA_OFFSET && *st == 1 {
+            *st = 2;
+            self.changed.notify_all();
+            st = self.changed.wait_while(st, |s| *s == 2).unwrap();
+        }
+        drop(st);
+        self.inner.read_at(off, buf)
+    }
+    fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
+        self.inner.write_at(off, buf)
+    }
+    fn flush(&self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Reads 4 KiB at `off` on a thread of its own.
+fn read_4k(e: &Arc<Engine>, off: u64) -> thread::JoinHandle<Vec<u8>> {
+    let e = e.clone();
+    thread::spawn(move || {
+        let mut b = vec![0u8; 4096];
+        e.read(off, &mut b).unwrap();
+        b
+    })
+}
+
 #[test]
 fn a_read_waits_for_a_fill_in_flight_instead_of_fetching_again() {
     let (nas, ssd) = setup(4, 8, 4096);
-    let (e, _) = open(&nas, &ssd);
-    let e = Arc::new(e);
-    nas.set_delay(Duration::from_millis(150));
-    let a = {
-        let e = e.clone();
-        thread::spawn(move || {
-            let mut b = vec![0u8; 4096];
-            e.read(0, &mut b).unwrap();
-        })
-    };
-    thread::sleep(Duration::from_millis(50));
-    let mut b = vec![0u8; 4096];
-    e.read(8192, &mut b).unwrap(); // the same 64 KiB unit
+    let nas = GatedNas::new(&nas);
+    let e = nas.open(&ssd);
+    nas.arm();
+    let a = read_4k(&e, 0);
+    nas.wait_until_held();
+    let b = read_4k(&e, 8192); // the same 64 KiB unit
+    let t0 = Instant::now();
+    while e.stats().waits == 0 && t0.elapsed() < Duration::from_secs(30) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let waits = e.stats().waits;
+    nas.release();
     a.join().unwrap();
+    b.join().unwrap();
+    assert!(waits >= 1);
     let st = e.stats();
     assert_eq!(st.nas_read_bytes, 64 << 10, "{st:?}");
-    assert!(st.waits >= 1);
     assert_eq!(st.hit_bytes, 4096);
 }
 
 #[test]
 fn a_write_during_a_fill_keeps_the_fill_out_of_the_cache() {
     let (nas, ssd) = setup(4, 8, 4096);
-    let (e, _) = open(&nas, &ssd);
-    let e = Arc::new(e);
-    nas.set_delay(Duration::from_millis(100));
-    let reader = {
-        let e = e.clone();
-        thread::spawn(move || {
-            let mut b = vec![0u8; 4096];
-            e.read(0, &mut b).unwrap();
-            b
-        })
-    };
-    thread::sleep(Duration::from_millis(30));
+    let nas = GatedNas::new(&nas);
+    let e = nas.open(&ssd);
+    nas.arm();
+    let reader = read_4k(&e, 0);
+    nas.wait_until_held();
     // Lands on the NAS while the reader's fetch of the unit is in flight.
     e.write(4096, &[0x77; 4096], false).unwrap();
+    nas.release();
     reader.join().unwrap();
-    nas.set_delay(Duration::ZERO);
     let st = e.stats();
     assert_eq!(st.fills_dropped, 1, "{st:?}");
     let mut b = vec![0u8; 4096];
@@ -483,20 +546,20 @@ fn a_write_during_a_fill_keeps_the_fill_out_of_the_cache() {
 #[test]
 fn a_fill_inside_a_slow_write_is_not_cached() {
     let (nas, ssd) = setup(4, 8, 4096);
-    let (e, _) = open(&nas, &ssd);
-    let e = Arc::new(e);
-    nas.set_delay(Duration::from_millis(100));
-    // An unaligned write reads, merges and writes its NAS sector: two slow
-    // NAS operations, so it starts before the read below and ends after it.
+    let nas = GatedNas::new(&nas);
+    let e = nas.open(&ssd);
+    // An unaligned write reads, merges and writes its NAS sector: held up in
+    // that read, it starts before the read below and ends after it.
+    nas.arm();
     let writer = {
         let e = e.clone();
         thread::spawn(move || e.write(512, &[0x44; 512], false).unwrap())
     };
-    thread::sleep(Duration::from_millis(30));
+    nas.wait_until_held();
     let mut b = vec![0u8; 4096];
     e.read(0, &mut b).unwrap();
+    nas.release();
     writer.join().unwrap();
-    nas.set_delay(Duration::ZERO);
     assert_eq!(e.stats().fills_dropped, 1, "{:?}", e.stats());
     e.read(0, &mut b).unwrap();
     assert!(b[512..1024].iter().all(|&x| x == 0x44), "the cache kept data the write replaced");
