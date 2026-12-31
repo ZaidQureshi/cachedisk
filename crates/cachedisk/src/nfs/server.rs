@@ -1,28 +1,16 @@
-//! Serves the engine's disk to the operating system's own NFS client as one
-//! file in one directory: NFSv3 (RFC 1813) and its MOUNT protocol, over ONC
-//! RPC (RFC 5531) on a stream socket, a Unix socket that only root can open.
+//! The engine's disk as one file for the operating system's own NFS client: NFSv3 and its MOUNT protocol
+//! (RFC 1813) over ONC RPC (RFC 5531) on a Unix socket.
 //!
-//! The file, `disk.img`, is the disk: its size is the disk's size, and its
-//! bytes are the disk's bytes. Nothing can be made, removed or renamed, and
-//! only root (AUTH_SYS uid 0) may read or write the file. The attributes
-//! never change, not even the times, so the client keeps what it has cached
-//! across a restart of this server.
+//! Only root may use the file, and nothing can be made, removed or renamed. No attribute ever changes, not even
+//! a time, so that the client keeps its cache across a restart of this server.
 //!
-//! Reads go to workers of their own and writes and commits to others, as in
-//! the NBD server; every other request is answered by the thread that read
-//! it, so the client always hears back at once. A request that finds the NAS
-//! away for now (the engine's NasWaiting, after `nas_wait`) is answered "try
-//! later" (NFS3ERR_JUKEBOX): the client sends it again after 4 seconds, then
-//! after up to 30, and with the `mutejukebox` mount option it never calls the
-//! server unresponsive (holding the request instead would, after 30 seconds
-//! without an answer, and could put up a dialog that offers to disconnect).
-//! Once the engine gives up on the NAS (NasDown) the request fails (EIO).
+//! Reads have workers of their own, and writes and commits others; the thread that read any other call answers
+//! it at once. While the NAS is away for now, data calls get "try later" (NFS3ERR_JUKEBOX): holding them would
+//! make the client call the server unresponsive, and offer the user to disconnect. Once the engine gives the
+//! NAS up they fail.
 //!
-//! Unstable writes are answered once they are in the write log, which keeps
-//! them through a crash of this program: the write verifier stays the same
-//! for as long as the machine runs with the same volume and cache, so a
-//! serve started after a crash takes over the mount, and the client need
-//! not send again the writes it had not committed yet.
+//! An unstable write is in the write log when it is answered, which outlives a crash of this program. So the
+//! write verifier lasts as long as the machine runs, and after such a crash the next serve takes the mount over.
 
 use super::xdr::{pad, Dec, Enc, Short};
 use crate::outbox::{self, Outbox, Reply};
@@ -37,36 +25,35 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use work_queue::WorkQueue;
 
 pub(crate) const NFS_PROG: u32 = 100_003;
 pub(crate) const MOUNT_PROG: u32 = 100_005;
 
-/// The one file, in the one exported directory.
 pub(crate) const FILE_NAME: &str = "disk.img";
-/// The exported directory, as the mount names it.
+/// The directory that holds the file, as the mount names it.
 pub(crate) const EXPORT: &str = "/cachedisk";
 
-/// The largest read or write, as FSINFO tells the client (the most Apple's
-/// client uses).
+/// The largest read or write, which is also the most that Apple's client uses.
 pub(crate) const MAX_IO: u32 = 1 << 20;
 
-/// The write size FSINFO prefers, which caps the client's writes: Apple's
-/// client builds each write in the kernel's scarce 16 KB network buffers
-/// (see the mount options in mac.rs).
+/// Caps the client's writes: Apple's builds each in the kernel's scarce 16 KB network buffers.
 pub(crate) const WRITE_PREF: u32 = 128 << 10;
 
-/// The largest RPC record taken: a write of MAX_IO with its header.
+/// A write of MAX_IO with its header.
 const MAX_RECORD: usize = MAX_IO as usize + (64 << 10);
 
-/// Records up to this size come from the small buffer pool.
+/// The largest buffer of the small pool.
 const SMALL_RECORD: usize = 64 << 10;
 
-/// Write data the readers may hold before they wait for the workers.
+/// Bytes of writes that wait for the workers, past which the readers wait too.
 const MAX_QUEUED_BYTES: usize = 256 << 20;
 
-const SECTOR: u64 = 512;
+/// macOS gives local sockets 8 KiB, in which a 1 MiB read would take 128 steps.
+const SOCKET_BUFFER: i32 = 4 << 20;
+
+const SECTOR: usize = 512;
 
 const NFS3_OK: u32 = 0;
 const NFS3ERR_NOENT: u32 = 2;
@@ -90,13 +77,13 @@ const PROC_ACCESS: u32 = 4;
 const PROC_READLINK: u32 = 5;
 const PROC_READ: u32 = 6;
 const PROC_WRITE: u32 = 7;
+const PROC_CREATE: u32 = 8;
 const PROC_RENAME: u32 = 14;
 const PROC_LINK: u32 = 15;
 const PROC_READDIR: u32 = 16;
 const PROC_READDIRPLUS: u32 = 17;
 const PROC_FSSTAT: u32 = 18;
 const PROC_FSINFO: u32 = 19;
-const PROC_PATHCONF: u32 = 20;
 const PROC_COMMIT: u32 = 21;
 
 const ACCESS_READ: u32 = 0x01;
@@ -105,69 +92,61 @@ const ACCESS_MODIFY: u32 = 0x04;
 const ACCESS_EXTEND: u32 = 0x08;
 const ACCESS_EXECUTE: u32 = 0x20;
 
+/// How a call that reached the server was accepted.
+const SUCCESS: u32 = 0;
+const PROG_UNAVAIL: u32 = 1;
+const PROG_MISMATCH: u32 = 2;
+const PROC_UNAVAIL: u32 = 3;
+const GARBAGE_ARGS: u32 = 4;
+
 const AUTH_NONE: u32 = 0;
 const AUTH_SYS: u32 = 1;
 const AUTH_TOOWEAK: u32 = 5;
 
+/// The directory and the file, in file handles and as file ids.
 const ROOT_ID: u64 = 1;
 const FILE_ID: u64 = 2;
 
-/// 2026-01-01, the time of every attribute.
+/// Of every attribute: 2026-01-01.
 const TIME: u32 = 1_767_225_600;
+
+/// Why a call is not done: its status, and the object whose attributes the answer shows.
+type Refusal = (u32, Option<u64>);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What the client knows the disk by: its file handles, its file system id
-/// and its write verifier.
+/// What the client knows the disk by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Identity {
-    /// The first half of every file handle: a handle of another volume is
-    /// stale here.
+    /// Starts every file handle: those of another volume are stale here.
     pub key: [u8; 8],
     pub fsid: u64,
-    /// Changes when writes the client was told are in may have been lost.
+    /// Has to change when unstable writes may have been lost.
     pub verifier: [u8; 8],
 }
 
 impl Identity {
-    /// The identity of a volume served from a cache, while the machine runs
-    /// the boot that `boot` names.
+    /// `boot` names the time since the machine started.
     pub(crate) fn new(volume: &[u8; 16], cache: &[u8; 16], boot: &[u8]) -> Identity {
-        let mut key = [0u8; 8];
-        key.copy_from_slice(&volume[..8]);
-        let mut h = Fnv::new();
-        h.add(b"cachedisk write verifier");
-        h.add(boot);
-        h.add(volume);
-        h.add(cache);
-        Identity { key, fsid: u64::from_be_bytes(volume[8..].try_into().unwrap()), verifier: h.0.to_be_bytes() }
-    }
-}
-
-/// FNV-1a, 64 bits.
-struct Fnv(u64);
-
-impl Fnv {
-    fn new() -> Fnv {
-        Fnv(0xcbf2_9ce4_8422_2325)
-    }
-
-    fn add(&mut self, b: &[u8]) {
-        for &x in b {
-            self.0 = (self.0 ^ x as u64).wrapping_mul(0x0100_0000_01b3);
+        let id = u128::from_be_bytes(*volume);
+        // FNV-1a.
+        let mut verifier = 0xcbf2_9ce4_8422_2325_u64;
+        for &b in [b"cachedisk write verifier", boot, volume, cache].into_iter().flatten() {
+            verifier = (verifier ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
+        Identity { key: ((id >> 64) as u64).to_be_bytes(), fsid: id as u64, verifier: verifier.to_be_bytes() }
     }
 }
 
-/// A data request, decoded by the reader for a worker.
+/// A data call for a worker.
 enum Op {
     Read {
         off: u64,
         count: u32,
     },
-    /// The data is `rec[at..at + len]`.
+    /// The data is at `at` in the call's record.
     Write {
         off: u64,
         stable: u32,
@@ -181,16 +160,37 @@ struct Call {
     conn: Arc<Conn>,
     xid: u32,
     op: Op,
-    /// The record, which holds a write's data.
     rec: AlignedBuf,
     received: Instant,
 }
 
-/// One client connection.
 struct Conn {
     sock: UnixStream,
     out: Outbox,
     pools: Arc<Pools>,
+}
+
+impl Conn {
+    fn close(&self) {
+        let _ = self.sock.shutdown(Shutdown::Both);
+    }
+
+    /// Sends a reply that the thread reading the connection made.
+    fn send(&self, mut head: Enc) -> io::Result<()> {
+        finish(&mut head, 0);
+        self.out.send(Reply::long(head.buf).uncounted())
+    }
+
+    /// Sends a worker's reply; `data` is what was read.
+    fn send_data(&self, mut head: Enc, data: Option<AlignedBuf>) -> io::Result<()> {
+        let len = data.as_ref().map_or(0, |d| d.len());
+        finish(&mut head, len);
+        let reply = Reply::long(head.buf);
+        self.out.send(match data {
+            Some(d) => reply.with_data(d, pad(len).len()),
+            None => reply,
+        })
+    }
 }
 
 impl Drop for Conn {
@@ -201,12 +201,11 @@ impl Drop for Conn {
     }
 }
 
-/// How the server runs.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tuning {
-    /// Threads for reads, and as many for writes and commits.
+    /// Threads for reads, and as many again for writes and commits.
     pub workers: usize,
-    /// Replies that wait for the same connection go out together.
+    /// See [`Outbox`].
     pub batching: bool,
 }
 
@@ -216,35 +215,28 @@ impl Default for Tuning {
     }
 }
 
-/// The buffers of records and replies, and what the connections' senders
-/// report back.
+/// The buffers of records and replies, and what the connections report back.
 struct Pools {
     small: BufPool,
     large: BufPool,
-    /// Data requests taken and not yet answered.
+    /// Data calls taken and not yet answered.
     in_flight: AtomicUsize,
-    /// Replies sent on the connections that have ended, and the send
-    /// rounds they took.
+    /// Replies on the connections that ended, and the rounds they were sent in.
     replies: AtomicU64,
     sends: AtomicU64,
 }
 
 impl Pools {
-    fn take(&self, len: usize) -> AlignedBuf {
-        if len <= SMALL_RECORD {
-            self.small.take(len)
+    fn of(&self, size: usize) -> &BufPool {
+        if size <= SMALL_RECORD {
+            &self.small
         } else {
-            self.large.take(len)
+            &self.large
         }
     }
 
-    fn put(&self, b: AlignedBuf) {
-        if b.capacity() == 0 {
-        } else if b.capacity() <= SMALL_RECORD {
-            self.small.put(b);
-        } else {
-            self.large.put(b);
-        }
+    fn take(&self, len: usize) -> AlignedBuf {
+        self.of(len).take(len)
     }
 }
 
@@ -254,20 +246,10 @@ impl outbox::Done for Pools {
     }
 
     fn recycle(&self, buf: AlignedBuf) {
-        self.put(buf);
+        if buf.capacity() > 0 {
+            self.of(buf.capacity()).put(buf);
+        }
     }
-}
-
-#[derive(Default)]
-struct Counters {
-    commands: AtomicU64,
-    command_ns: AtomicU64,
-    queued_ns: AtomicU64,
-    reads: AtomicU64,
-    read_queued_ns: AtomicU64,
-    errors: AtomicU64,
-    jukebox: AtomicU64,
-    connections: AtomicU64,
 }
 
 struct Shared {
@@ -276,46 +258,46 @@ struct Shared {
     id: Identity,
     reads: WorkQueue<Call>,
     others: WorkQueue<Call>,
-    /// Bytes of write records waiting for a worker, and its condition.
+    /// Bytes of writes that wait for a worker, and that they became fewer.
     queued: Mutex<usize>,
     queued_cv: Condvar,
     stopping: AtomicBool,
     conns: Mutex<Vec<Arc<Conn>>>,
+    readers: Mutex<Vec<JoinHandle<()>>>,
     pools: Arc<Pools>,
     batching: bool,
-    /// A write that does not cover whole sectors reads, merges and writes
-    /// them, with every other write kept out meanwhile.
+    /// Held alone by a write of partial sectors, which reads them first.
     order: RwLock<()>,
-    /// Users refused so far, each logged once.
+    /// The users refused so far: each is logged once.
     refused: Mutex<BTreeSet<u32>>,
-    n: Counters,
+    /// Of the data calls.
+    stats: Mutex<TargetStats>,
+    errors: AtomicU64,
+    /// Data calls answered "try later".
+    retries: AtomicU64,
+    connections: AtomicU64,
 }
 
-/// The NFS server of one disk.
+/// The NFS server of one disk. Dropping it stops it.
 pub(crate) struct Server {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
-    /// The listener's thread and socket path, when it listens.
     listener: Option<(JoinHandle<()>, PathBuf)>,
-    readers: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl Server {
-    /// Serves the engine's disk with `tuning.workers` threads for reads and
-    /// as many for writes and commits. Connections come from
-    /// [`Server::listen`] or [`Server::connection`].
     pub(crate) fn start(engine: Arc<Engine>, id: Identity, tuning: Tuning) -> io::Result<Server> {
-        let workers = tuning.workers;
         let shared = Arc::new(Shared {
             size: engine.virtual_size(),
             engine,
             id,
             reads: WorkQueue::new(),
             others: WorkQueue::new(),
-            queued: Mutex::new(0),
+            queued: Mutex::default(),
             queued_cv: Condvar::new(),
             stopping: AtomicBool::new(false),
-            conns: Mutex::new(Vec::new()),
+            conns: Mutex::default(),
+            readers: Mutex::default(),
             pools: Arc::new(Pools {
                 small: BufPool::new(256, SMALL_RECORD),
                 large: BufPool::new(64, MAX_RECORD),
@@ -324,88 +306,73 @@ impl Server {
                 sends: AtomicU64::new(0),
             }),
             batching: tuning.batching,
-            order: RwLock::new(()),
-            refused: Mutex::new(BTreeSet::new()),
-            n: Counters::default(),
+            order: RwLock::default(),
+            refused: Mutex::default(),
+            stats: Mutex::default(),
+            errors: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
+            connections: AtomicU64::new(0),
         });
-        let mut threads = Vec::new();
-        for i in 0..workers.max(1) * 2 {
-            let sh = shared.clone();
-            let (name, reads) = if i % 2 == 0 { ("nfs-read", true) } else { ("nfs-exec", false) };
-            threads.push(
-                thread::Builder::new()
-                    .name(name.into())
-                    .spawn(move || work(&sh, if reads { &sh.reads } else { &sh.others }))?,
-            );
+        let mut server = Server { shared, workers: Vec::new(), listener: None };
+        for _ in 0..tuning.workers.max(1) {
+            for name in ["nfs-read", "nfs-exec"] {
+                let sh = server.shared.clone();
+                let work = move || work(&sh, if name == "nfs-read" { &sh.reads } else { &sh.others });
+                server.workers.push(thread::Builder::new().name(name.into()).spawn(work)?);
+            }
         }
-        Ok(Server { shared, workers: threads, listener: None, readers: Arc::new(Mutex::new(Vec::new())) })
+        Ok(server)
     }
 
-    /// Accepts connections on `listener`, bound at `path`.
+    /// Accepts connections on `listener`, which is bound at `path`.
     pub(crate) fn listen(&mut self, listener: UnixListener, path: PathBuf) -> io::Result<()> {
-        let (sh, readers) = (self.shared.clone(), self.readers.clone());
-        let t = thread::Builder::new().name("nfs-accept".into()).spawn(move || {
+        let sh = self.shared.clone();
+        let accept = move || {
             for s in listener.incoming() {
                 if sh.stopping.load(Relaxed) {
                     break;
                 }
-                match s {
-                    Ok(s) => match start_reader(&sh, s) {
-                        Ok(t) => lock(&readers).push(t),
-                        Err(e) => warn!("cannot serve an NFS connection: {e}"),
-                    },
+                match s.map(|s| start_reader(&sh, s)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => warn!("cannot serve an NFS connection: {e}"),
                     Err(e) => {
                         warn!("accepting an NFS connection failed: {e}");
-                        thread::sleep(std::time::Duration::from_millis(100));
+                        thread::sleep(Duration::from_millis(100));
                     }
                 }
             }
-        })?;
-        self.listener = Some((t, path));
+        };
+        self.listener = Some((thread::Builder::new().name("nfs-accept".into()).spawn(accept)?, path));
         Ok(())
     }
 
-    /// Serves one connection made elsewhere (the tests' socket pairs).
     #[cfg(test)]
     pub(crate) fn connection(&self, s: UnixStream) -> io::Result<()> {
-        let t = start_reader(&self.shared, s)?;
-        lock(&self.readers).push(t);
-        Ok(())
+        start_reader(&self.shared, s)
     }
 
     pub(crate) fn stats(&self) -> TargetStats {
-        let n = &self.shared.n;
-        TargetStats {
-            commands: n.commands.load(Relaxed),
-            command_ns: n.command_ns.load(Relaxed),
-            queued_ns: n.queued_ns.load(Relaxed),
-            reads: n.reads.load(Relaxed),
-            read_queued_ns: n.read_queued_ns.load(Relaxed),
-            ..TargetStats::default()
-        }
+        *lock(&self.shared.stats)
     }
 
-    /// Data requests taken and not yet answered.
+    /// Data calls taken and not yet answered.
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.shared.pools.in_flight.load(Relaxed)
     }
 
-    /// Requests that failed, and requests answered "try later" because the
-    /// NAS was away.
+    /// Calls that failed, and data calls answered "try later".
     pub(crate) fn errors_and_retries(&self) -> (u64, u64) {
-        (self.shared.n.errors.load(Relaxed), self.shared.n.jukebox.load(Relaxed))
+        (self.shared.errors.load(Relaxed), self.shared.retries.load(Relaxed))
     }
 
     /// Connections made so far.
     pub(crate) fn connections(&self) -> u64 {
-        self.shared.n.connections.load(Relaxed)
+        self.shared.connections.load(Relaxed)
     }
 
-    /// Stops serving: closes every connection, and waits for the threads.
-    /// Requests not answered yet stay unanswered; a client that is still
-    /// mounted sends them again to the next server. Dropping the server
-    /// does the same.
+    /// Ends the connections and the threads. Calls that are still open get no answer: a client that stays
+    /// mounted sends them again to the next server.
     pub(crate) fn stop(mut self) {
         self.shut();
         let p = &self.shared.pools;
@@ -418,20 +385,18 @@ impl Server {
     fn shut(&mut self) {
         let sh = &self.shared;
         sh.stopping.store(true, Relaxed);
-        if let Some((t, path)) = self.listener.take() {
-            // Wakes the accepting thread, which then sees the flag.
-            let _ = UnixStream::connect(&path);
-            let _ = t.join();
+        if let Some((thread, path)) = self.listener.take() {
+            // Wakes it, to see the flag.
+            let _ = UnixStream::connect(path);
+            let _ = thread.join();
         }
         for c in lock(&sh.conns).drain(..) {
-            let _ = c.sock.shutdown(Shutdown::Both);
+            c.close();
         }
-        // Calls not taken yet are not answered: the client sends them again
-        // on its next connection.
-        drop(sh.reads.close_and_take());
-        drop(sh.others.close_and_take());
+        drop((sh.reads.close_and_take(), sh.others.close_and_take()));
         sh.queued_cv.notify_all();
-        let readers: Vec<_> = lock(&self.readers).drain(..).collect();
+        // Not under the lock while joining.
+        let readers = std::mem::take(&mut *lock(&sh.readers));
         for t in readers.into_iter().chain(self.workers.drain(..)) {
             let _ = t.join();
         }
@@ -444,50 +409,49 @@ impl Drop for Server {
     }
 }
 
-/// Socket buffers for each connection: macOS gives local sockets 8 KiB,
-/// so a 1 MiB read or write would move in 128 steps, and a reply would
-/// wait whenever the client had not yet read the ones before it.
-const SOCKET_BUFFER: i32 = 4 << 20;
-
 fn big_buffers(s: &UnixStream) {
     use std::os::unix::io::AsRawFd;
     extern "C" {
         fn setsockopt(fd: i32, level: i32, name: i32, value: *const std::ffi::c_void, len: u32) -> i32;
     }
+    // SOL_SOCKET, SO_SNDBUF and SO_RCVBUF.
     #[cfg(target_os = "linux")]
     const OPTS: (i32, [i32; 2]) = (1, [7, 8]);
     #[cfg(not(target_os = "linux"))]
     const OPTS: (i32, [i32; 2]) = (0xffff, [0x1001, 0x1002]);
     for name in OPTS.1 {
-        // SAFETY: an open descriptor and a pointer to an int of the length
-        // given. A smaller limit than asked for is fine.
-        unsafe { setsockopt(s.as_raw_fd(), OPTS.0, name, (&SOCKET_BUFFER as *const i32).cast(), 4) };
+        // SAFETY: an open socket, and a pointer to an integer of the length given. If the system allows less,
+        // less will do.
+        unsafe { setsockopt(s.as_raw_fd(), OPTS.0, name, std::ptr::from_ref(&SOCKET_BUFFER).cast(), 4) };
     }
 }
 
-fn start_reader(sh: &Arc<Shared>, s: UnixStream) -> io::Result<JoinHandle<()>> {
+fn start_reader(sh: &Arc<Shared>, s: UnixStream) -> io::Result<()> {
     big_buffers(&s);
     let out = Outbox::new(s.try_clone()?, sh.batching, sh.pools.clone());
     let conn = Arc::new(Conn { sock: s.try_clone()?, out, pools: sh.pools.clone() });
-    sh.n.connections.fetch_add(1, Relaxed);
+    sh.connections.fetch_add(1, Relaxed);
     lock(&sh.conns).push(conn.clone());
     if sh.stopping.load(Relaxed) {
-        let _ = conn.sock.shutdown(Shutdown::Both);
+        conn.close();
     }
-    let sh = sh.clone();
-    thread::Builder::new().name("nfs-rx".into()).spawn(move || {
-        let why = receive(&sh, &conn, s);
+    let shared = sh.clone();
+    let reader = move || {
+        let why = receive(&shared, &conn, s);
         debug!("NFS connection ended: {why}");
-        let _ = conn.sock.shutdown(Shutdown::Both);
-        lock(&sh.conns).retain(|c| !Arc::ptr_eq(c, &conn));
-    })
+        conn.close();
+        lock(&shared.conns).retain(|c| !Arc::ptr_eq(c, &conn));
+    };
+    let reader = thread::Builder::new().name("nfs-rx".into()).spawn(reader)?;
+    lock(&sh.readers).push(reader);
+    Ok(())
 }
 
-/// Reads and handles calls until the connection ends; returns why it did.
-fn receive(sh: &Arc<Shared>, conn: &Arc<Conn>, s: UnixStream) -> String {
+/// Handles calls until the connection ends; returns why it did.
+fn receive(sh: &Shared, conn: &Arc<Conn>, s: UnixStream) -> String {
     let mut rd = BufReader::with_capacity(64 << 10, s);
     loop {
-        let rec = match read_record(&mut rd, sh) {
+        let rec = match read_record(&mut rd, &sh.pools) {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return "the client closed it".into(),
             Err(e) => return format!("reading a call failed: {e}"),
@@ -501,83 +465,65 @@ fn receive(sh: &Arc<Shared>, conn: &Arc<Conn>, s: UnixStream) -> String {
     }
 }
 
-/// One RPC record, from its fragments (RFC 5531, record marking).
-fn read_record(rd: &mut impl Read, sh: &Shared) -> io::Result<AlignedBuf> {
-    let mut out: Option<AlignedBuf> = None;
+/// Joins the fragments of one RPC record. Each starts with its length; the top bit marks the last.
+fn read_record(rd: &mut impl Read, pools: &Pools) -> io::Result<AlignedBuf> {
+    let mut rec = AlignedBuf::new();
     loop {
-        let mut h = [0u8; 4];
-        rd.read_exact(&mut h)?;
-        let h = u32::from_be_bytes(h);
-        let len = (h & 0x7fff_ffff) as usize;
-        let have = out.as_ref().map_or(0, |b| b.len());
-        if have + len > MAX_RECORD {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("an RPC record of {} bytes", have + len)));
+        let mut mark = [0; 4];
+        rd.read_exact(&mut mark)?;
+        let mark = u32::from_be_bytes(mark);
+        let have = rec.len();
+        let len = have + (mark & 0x7fff_ffff) as usize;
+        if len > MAX_RECORD {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("an RPC record of {len} bytes")));
         }
-        match &mut out {
-            None => {
-                let mut b = sh.pools.take(len);
-                rd.read_exact(&mut b)?;
-                out = Some(b);
-            }
-            Some(b) => {
-                b.set_len(have + len);
-                rd.read_exact(&mut b[have..])?;
-            }
+        if rec.capacity() == 0 {
+            rec = pools.take(len);
         }
-        if h & 0x8000_0000 != 0 {
-            return Ok(out.unwrap_or_default());
+        rec.set_len(len);
+        rd.read_exact(&mut rec[have..])?;
+        if mark >> 31 == 1 {
+            return Ok(rec);
         }
     }
 }
 
-/// The start of a reply: record mark (set by [`finish`]), xid, an accepted
-/// reply with no verifier, and `stat`.
-fn accepted(xid: u32, stat: u32) -> Enc {
+/// The start of any reply: room for the record mark, xid and REPLY.
+fn reply_to(xid: u32) -> Enc {
     let mut e = Enc::new();
-    e.u32(0).u32(xid).u32(1).u32(0).u32(AUTH_NONE).u32(0).u32(stat);
+    e.u32(0).u32(xid).u32(1);
     e
 }
 
-/// Sets the record mark of a reply whose `data` (padded) follows `head`.
+fn accepted(xid: u32, stat: u32) -> Enc {
+    let mut e = reply_to(xid);
+    // MSG_ACCEPTED, and a verifier without content.
+    e.u32(0).u32(AUTH_NONE).u32(0).u32(stat);
+    e
+}
+
+/// Sets the record mark. `data` bytes and their padding follow `head`.
 fn finish(head: &mut Enc, data: usize) {
     let len = head.buf.len() - 4 + data + pad(data).len();
     head.buf[..4].copy_from_slice(&(0x8000_0000 | len as u32).to_be_bytes());
 }
 
-/// Sends a reply that the thread reading the connection made.
-fn send(conn: &Conn, mut head: Enc) -> io::Result<()> {
-    finish(&mut head, 0);
-    conn.out.send(Reply::long(head.buf).uncounted())
-}
-
-/// Sends a data call's reply, with `data` (read data) if any.
-fn send_data(conn: &Conn, mut head: Enc, data: Option<AlignedBuf>) -> io::Result<()> {
-    let len = data.as_ref().map_or(0, |d| d.len());
-    finish(&mut head, len);
-    let r = Reply::long(head.buf);
-    conn.out.send(match data {
-        Some(d) => r.with_data(d, pad(len).len()),
-        None => r,
-    })
-}
-
-/// A call's header.
 struct Head {
     xid: u32,
     prog: u32,
     vers: u32,
     procedure: u32,
-    /// AUTH_SYS's uid; none for AUTH_NONE.
+    /// `None` for AUTH_NONE.
     uid: Option<u32>,
-    /// Where the arguments start.
+    /// Where the arguments start in the record.
     args: usize,
 }
 
 enum Header {
     Call(Head),
-    /// Refused before the program saw it; the reply is ready.
+    /// With the reply that says so.
     Refused(Enc),
-    /// Not a call (a reply, say): ignored.
+    /// Not a call.
     Other,
 }
 
@@ -587,202 +533,186 @@ fn parse_head(rec: &[u8]) -> Result<Header, Short> {
     if d.u32()? != 0 {
         return Ok(Header::Other);
     }
+    // Both start with MSG_DENIED.
     if d.u32()? != 2 {
-        // MSG_DENIED, RPC_MISMATCH, versions 2 to 2.
-        let mut e = Enc::new();
-        e.u32(0).u32(xid).u32(1).u32(1).u32(0).u32(2).u32(2);
+        let mut e = reply_to(xid);
+        e.u32(1).u32(0).u32(2).u32(2); // RPC_MISMATCH: versions 2 to 2
         return Ok(Header::Refused(e));
     }
     let (prog, vers, procedure) = (d.u32()?, d.u32()?, d.u32()?);
     let flavor = d.u32()?;
-    let body = d.opaque(400)?;
+    let mut credentials = Dec::new(d.opaque(400)?);
     d.u32()?;
     d.opaque(400)?;
     let uid = match flavor {
         AUTH_NONE => None,
         AUTH_SYS => {
-            let mut b = Dec::new(body);
-            b.u32()?; // stamp
-            b.opaque(255)?; // machine name
-            Some(b.u32()?)
+            credentials.u32()?; // stamp
+            credentials.opaque(255)?; // machine name
+            Some(credentials.u32()?)
         }
         _ => {
-            // MSG_DENIED, AUTH_ERROR.
-            let mut e = Enc::new();
-            e.u32(0).u32(xid).u32(1).u32(1).u32(1).u32(AUTH_TOOWEAK);
+            let mut e = reply_to(xid);
+            e.u32(1).u32(1).u32(AUTH_TOOWEAK); // AUTH_ERROR
             return Ok(Header::Refused(e));
         }
     };
     Ok(Header::Call(Head { xid, prog, vers, procedure, uid, args: d.pos() }))
 }
 
-/// The NFS status for an error of the engine.
-fn status_of(e: &io::Error) -> u32 {
-    match (fault_of(e), e.kind()) {
-        (Some(Fault::NasWaiting), _) => NFS3ERR_JUKEBOX,
-        (None, io::ErrorKind::InvalidInput) => NFS3ERR_INVAL,
-        _ => NFS3ERR_IO,
-    }
+/// The sectors that hold `len` bytes at `off`: where they start on the disk, their length, and where the bytes
+/// are in them.
+fn sectors(off: u64, len: usize) -> (u64, usize, usize) {
+    let skip = (off % SECTOR as u64) as usize;
+    (off - skip as u64, (skip + len).next_multiple_of(SECTOR), skip)
 }
 
 impl Shared {
+    fn recycle(&self, buf: AlignedBuf) {
+        outbox::Done::recycle(&*self.pools, buf);
+    }
+
+    /// An error ends the connection.
     fn handle(&self, conn: &Arc<Conn>, rec: AlignedBuf) -> io::Result<()> {
-        let head = match parse_head(&rec) {
-            Ok(Header::Call(h)) => h,
-            Ok(Header::Refused(e)) => {
-                self.recycle(rec);
-                return send(conn, e);
+        let header = parse_head(&rec);
+        let reply = match header {
+            Ok(Header::Call(h))
+                if (h.prog, h.vers) == (NFS_PROG, 3)
+                    && matches!(h.procedure, PROC_READ | PROC_WRITE | PROC_COMMIT) =>
+            {
+                match self.data_call(&h, &rec) {
+                    Ok(op) => {
+                        self.queue(Call { conn: conn.clone(), xid: h.xid, op, rec, received: Instant::now() });
+                        return Ok(());
+                    }
+                    Err(e) => Some(e),
+                }
             }
-            Ok(Header::Other) => {
-                self.recycle(rec);
-                return Ok(());
-            }
+            Ok(Header::Call(h)) => Some(self.answer(&h, &rec[h.args..])),
+            Ok(Header::Refused(e)) => Some(e),
+            Ok(Header::Other) => None,
             Err(Short) => return Err(io::Error::new(io::ErrorKind::InvalidData, "a call with a broken header")),
         };
-        let xid = head.xid;
-        let reply = match (head.prog, head.vers) {
-            (NFS_PROG, 3) if matches!(head.procedure, PROC_READ | PROC_WRITE | PROC_COMMIT) => {
-                return self.take_data_call(conn, &head, rec);
-            }
-            (NFS_PROG, 3) => self.nfs(head.procedure, &rec[head.args..], head.uid),
-            (MOUNT_PROG, 3) => self.mount(head.procedure, &rec[head.args..], head.uid),
-            (NFS_PROG, _) | (MOUNT_PROG, _) => {
-                self.recycle(rec);
-                let mut e = accepted(xid, 2); // PROG_MISMATCH, versions 3 to 3
-                e.u32(3).u32(3);
-                return send(conn, e);
-            }
-            _ => {
-                self.recycle(rec);
-                return send(conn, accepted(xid, 1)); // PROG_UNAVAIL
-            }
-        };
         self.recycle(rec);
-        let e = match reply {
+        reply.map_or(Ok(()), |e| conn.send(e))
+    }
+
+    /// Answers a call that needs no worker.
+    fn answer(&self, h: &Head, args: &[u8]) -> Enc {
+        let body = match (h.prog, h.vers) {
+            (NFS_PROG, 3) => self.nfs(h.procedure, args, h.uid),
+            (MOUNT_PROG, 3) => self.mount(h.procedure, args, h.uid),
+            (NFS_PROG | MOUNT_PROG, _) => {
+                let mut e = accepted(h.xid, PROG_MISMATCH);
+                e.u32(3).u32(3); // versions 3 to 3
+                return e;
+            }
+            _ => return accepted(h.xid, PROG_UNAVAIL),
+        };
+        match body {
             Ok(Some(body)) => {
-                let mut e = accepted(xid, 0);
+                let mut e = accepted(h.xid, SUCCESS);
                 e.buf.extend_from_slice(&body.buf);
                 e
             }
-            Ok(None) => accepted(xid, 3), // PROC_UNAVAIL
-            Err(Short) => {
-                self.n.errors.fetch_add(1, Relaxed);
-                accepted(xid, 4) // GARBAGE_ARGS
-            }
-        };
-        send(conn, e)
+            Ok(None) => accepted(h.xid, PROC_UNAVAIL),
+            Err(Short) => self.garbage(h.xid),
+        }
     }
 
-    fn recycle(&self, rec: AlignedBuf) {
-        self.pools.put(rec);
+    fn garbage(&self, xid: u32) -> Enc {
+        self.errors.fetch_add(1, Relaxed);
+        accepted(xid, GARBAGE_ARGS)
     }
 
-    /// Whether `uid` may use the disk (root only); logs each other user once.
+    /// Only root may use the disk.
     fn allowed(&self, uid: Option<u32>) -> bool {
         if uid == Some(0) {
             return true;
         }
-        let who = uid.unwrap_or(u32::MAX);
-        if lock(&self.refused).insert(who) {
-            match uid {
-                Some(u) => warn!("refused the disk to uid {u}: only root may use it"),
-                None => warn!("refused the disk to a call without credentials: only root may use it"),
-            }
+        if lock(&self.refused).insert(uid.unwrap_or(u32::MAX)) {
+            let who = uid.map_or("a call without credentials".into(), |u| format!("uid {u}"));
+            warn!("refused the disk to {who}: only root may use it");
         }
         false
     }
 
     fn handle_of(&self, id: u64) -> [u8; 16] {
-        let mut h = [0u8; 16];
+        let mut h = [0; 16];
         h[..8].copy_from_slice(&self.id.key);
         h[8..].copy_from_slice(&id.to_be_bytes());
         h
     }
 
-    /// The object a file handle names, or the status that says why none.
-    fn id_of(&self, fh: &[u8]) -> Result<u64, u32> {
+    /// The object of the file handle that comes next.
+    fn object(&self, d: &mut Dec) -> Result<Result<u64, Refusal>, Short> {
+        let fh = d.opaque(64)?;
         if fh.len() != 16 {
-            return Err(NFS3ERR_BADHANDLE);
+            return Ok(Err((NFS3ERR_BADHANDLE, None)));
         }
-        let id = u64::from_be_bytes(fh[8..].try_into().unwrap());
-        if fh[..8] != self.id.key || !(id == ROOT_ID || id == FILE_ID) {
-            return Err(NFS3ERR_STALE);
-        }
-        Ok(id)
+        let ours = [ROOT_ID, FILE_ID].into_iter().find(|&id| self.handle_of(id) == fh);
+        Ok(ours.ok_or((NFS3ERR_STALE, None)))
     }
 
-    // ----- attributes -----------------------------------------------------
+    fn size_of(&self, id: u64) -> u64 {
+        if id == ROOT_ID {
+            4096
+        } else {
+            self.size
+        }
+    }
 
     fn fattr(&self, e: &mut Enc, id: u64) {
-        let dir = id == ROOT_ID;
-        let size = if dir { 4096 } else { self.size };
-        e.u32(if dir { 2 } else { 1 }) // NF3DIR or NF3REG
-            .u32(if dir { 0o700 } else { 0o600 })
-            .u32(if dir { 2 } else { 1 })
-            .u32(0) // uid root
-            .u32(0) // gid wheel
-            .u64(size)
-            .u64(size)
-            .u32(0)
-            .u32(0)
-            .u64(self.id.fsid)
-            .u64(id);
+        // Type, mode and links: a directory (NF3DIR) or a file (NF3REG).
+        let [kind, mode, links] = if id == ROOT_ID { [2, 0o700, 2] } else { [1, 0o600, 1] };
+        e.u32(kind).u32(mode).u32(links);
+        e.u32(0).u32(0); // of root
+        e.u64(self.size_of(id)).u64(self.size_of(id));
+        e.u64(0).u64(self.id.fsid).u64(id);
         for _ in 0..3 {
             e.u32(TIME).u32(0);
         }
     }
 
     fn post_attr(&self, e: &mut Enc, id: Option<u64>) {
-        match id {
-            Some(id) => {
-                e.bool(true);
-                self.fattr(e, id);
-            }
-            None => {
-                e.bool(false);
-            }
+        e.bool(id.is_some());
+        if let Some(id) = id {
+            self.fattr(e, id);
         }
     }
 
-    /// wcc_data: the attributes before and after, which never differ.
+    /// wcc_data: the attributes before and after the call.
     fn wcc(&self, e: &mut Enc, id: Option<u64>) {
-        match id {
-            Some(id) => {
-                let size = if id == ROOT_ID { 4096 } else { self.size };
-                e.bool(true).u64(size).u32(TIME).u32(0).u32(TIME).u32(0);
-            }
-            None => {
-                e.bool(false);
-            }
+        e.bool(id.is_some());
+        if let Some(id) = id {
+            e.u64(self.size_of(id)).u32(TIME).u32(0).u32(TIME).u32(0);
         }
         self.post_attr(e, id);
     }
 
-    // ----- MOUNT ----------------------------------------------------------
-
-    fn mount(&self, p: u32, args: &[u8], uid: Option<u32>) -> Result<Option<Enc>, Short> {
+    /// Results of a MOUNT procedure; `None` if there is no such one.
+    fn mount(&self, procedure: u32, args: &[u8], uid: Option<u32>) -> Result<Option<Enc>, Short> {
         let mut d = Dec::new(args);
         let mut r = Enc::new();
-        match p {
-            0 => {}
+        match procedure {
+            0 | 4 => {} // NULL, UMNTALL
             1 => {
-                // MNT(dirpath): the one export, whatever the path.
+                // MNT gives the one directory, whatever path is asked for.
                 d.opaque(1024)?;
                 if self.allowed(uid) {
-                    r.u32(0).opaque(&self.handle_of(ROOT_ID)).u32(1).u32(AUTH_SYS);
+                    r.u32(NFS3_OK).opaque(&self.handle_of(ROOT_ID)).u32(1).u32(AUTH_SYS);
                 } else {
                     r.u32(NFS3ERR_ACCES);
                 }
             }
             2 => {
-                r.bool(false); // DUMP: nobody is listed
+                r.bool(false); // DUMP lists nobody
             }
             3 => {
                 d.opaque(1024)?; // UMNT
             }
-            4 => {} // UMNTALL
             5 => {
-                // EXPORT: one directory, no groups.
+                // EXPORT: one directory, for no groups.
                 r.bool(true).opaque(EXPORT.as_bytes()).bool(false).bool(false);
             }
             _ => return Ok(None),
@@ -790,419 +720,322 @@ impl Shared {
         Ok(Some(r))
     }
 
-    // ----- NFS, everything but the data -----------------------------------
-
-    fn nfs(&self, p: u32, args: &[u8], uid: Option<u32>) -> Result<Option<Enc>, Short> {
+    /// Results of an NFS procedure other than the data calls; `None` if there is no such one.
+    fn nfs(&self, procedure: u32, args: &[u8], uid: Option<u32>) -> Result<Option<Enc>, Short> {
         let mut d = Dec::new(args);
         let mut r = Enc::new();
-        match p {
-            0 => {}
-            PROC_GETATTR => match self.id_of(d.opaque(64)?) {
-                Ok(id) => {
-                    r.u32(NFS3_OK);
+        match procedure {
+            0 => return Ok(Some(r)),
+            PROC_CREATE..=PROC_LINK => {
+                // Whatever would make, remove or rename something. The attributes are left out: two sets of
+                // wcc_data for RENAME, post_op_attr and wcc_data for LINK, else one wcc_data.
+                r.u32(NFS3ERR_ACCES);
+                let absent = match procedure {
+                    PROC_RENAME => 4,
+                    PROC_LINK => 3,
+                    _ => 2,
+                };
+                for _ in 0..absent {
+                    r.bool(false);
+                }
+                return Ok(Some(r));
+            }
+            PROC_COMMIT.. => return Ok(None),
+            _ => {}
+        }
+        let id = self.object(&mut d)?;
+        let directory = || match id? {
+            ROOT_ID => Ok(()),
+            id => Err((NFS3ERR_NOTDIR, Some(id))),
+        };
+        let done: Result<(), Refusal> = match procedure {
+            PROC_GETATTR => {
+                r.u32(id.map_or_else(|(status, _)| status, |_| NFS3_OK));
+                if let Ok(id) = id {
                     self.fattr(&mut r, id);
                 }
-                Err(s) => {
-                    r.u32(s);
-                }
-            },
+                Ok(())
+            }
             PROC_SETATTR => {
-                // SETATTR(fh, sattr3, guard): only the size can matter, and
-                // it cannot change; mode, owner and times are ignored.
-                let id = self.id_of(d.opaque(64)?);
                 let size = sattr_size(&mut d)?;
                 if d.bool()? {
-                    d.u32()?;
-                    d.u32()?;
+                    d.u64()?; // the ctime to guard against changes
                 }
-                let status = match id {
-                    Err(s) => s,
+                // Only the size matters, which cannot change; the rest is ignored.
+                r.u32(match id {
+                    Err((status, _)) => status,
                     Ok(_) if !self.allowed(uid) => NFS3ERR_ACCES,
                     Ok(id) if size.is_some_and(|s| id != FILE_ID || s != self.size) => NFS3ERR_INVAL,
                     Ok(_) => NFS3_OK,
-                };
-                r.u32(status);
+                });
                 self.wcc(&mut r, id.ok());
+                Ok(())
             }
             PROC_LOOKUP => {
-                let dir = self.id_of(d.opaque(64)?);
                 let name = d.opaque(255)?;
-                match dir {
-                    Ok(ROOT_ID) => {
-                        let found = match name {
-                            b"." | b".." => Some(ROOT_ID),
-                            n if n == FILE_NAME.as_bytes() => Some(FILE_ID),
-                            _ => None,
-                        };
-                        match found {
-                            Some(id) => {
-                                r.u32(NFS3_OK).opaque(&self.handle_of(id));
-                                self.post_attr(&mut r, Some(id));
-                                self.post_attr(&mut r, Some(ROOT_ID));
-                            }
-                            None => {
-                                r.u32(NFS3ERR_NOENT);
-                                self.post_attr(&mut r, Some(ROOT_ID));
-                            }
-                        }
-                    }
-                    Ok(id) => {
-                        r.u32(NFS3ERR_NOTDIR);
-                        self.post_attr(&mut r, Some(id));
-                    }
-                    Err(s) => {
-                        r.u32(s);
-                        self.post_attr(&mut r, None);
-                    }
-                }
+                let found = directory().and_then(|()| match name {
+                    b"." | b".." => Ok(ROOT_ID),
+                    n if n == FILE_NAME.as_bytes() => Ok(FILE_ID),
+                    _ => Err((NFS3ERR_NOENT, Some(ROOT_ID))),
+                });
+                found.map(|id| {
+                    r.u32(NFS3_OK).opaque(&self.handle_of(id));
+                    self.post_attr(&mut r, Some(id));
+                    self.post_attr(&mut r, Some(ROOT_ID));
+                })
             }
             PROC_ACCESS => {
-                let id = self.id_of(d.opaque(64)?);
                 let want = d.u32()?;
-                match id {
-                    Ok(id) => {
-                        let allowed = match (self.allowed(uid), id) {
-                            (false, _) => 0,
-                            (true, ROOT_ID) => ACCESS_READ | ACCESS_LOOKUP | ACCESS_EXECUTE,
-                            (true, _) => ACCESS_READ | ACCESS_MODIFY | ACCESS_EXTEND,
-                        };
-                        r.u32(NFS3_OK);
-                        self.post_attr(&mut r, Some(id));
-                        r.u32(want & allowed);
-                    }
-                    Err(s) => {
-                        r.u32(s);
-                        self.post_attr(&mut r, None);
-                    }
-                }
+                id.map(|id| {
+                    let allowed = match id {
+                        _ if !self.allowed(uid) => 0,
+                        ROOT_ID => ACCESS_READ | ACCESS_LOOKUP | ACCESS_EXECUTE,
+                        _ => ACCESS_READ | ACCESS_MODIFY | ACCESS_EXTEND,
+                    };
+                    r.u32(NFS3_OK);
+                    self.post_attr(&mut r, Some(id));
+                    r.u32(want & allowed);
+                })
             }
-            PROC_READLINK => {
-                // Nothing here is a link.
-                let id = self.id_of(d.opaque(64)?);
-                r.u32(id.map_or_else(|s| s, |_| NFS3ERR_INVAL));
-                self.post_attr(&mut r, id.ok());
-            }
-            8..=13 => {
-                // CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR: refused, with
-                // the directory's wcc_data.
-                r.u32(NFS3ERR_ACCES);
-                self.wcc(&mut r, None);
-            }
-            PROC_RENAME => {
-                r.u32(NFS3ERR_ACCES);
-                self.wcc(&mut r, None);
-                self.wcc(&mut r, None);
-            }
-            PROC_LINK => {
-                r.u32(NFS3ERR_ACCES);
-                self.post_attr(&mut r, None);
-                self.wcc(&mut r, None);
-            }
+            // Nothing here is a link.
+            PROC_READLINK => id.and_then(|id| Err((NFS3ERR_INVAL, Some(id)))),
             PROC_READDIR | PROC_READDIRPLUS => {
-                let dir = self.id_of(d.opaque(64)?);
                 let cookie = d.u64()?;
                 d.fixed(8)?;
-                let plus = p == PROC_READDIRPLUS;
-                match dir {
-                    Ok(ROOT_ID) => {
-                        r.u32(NFS3_OK);
-                        self.post_attr(&mut r, Some(ROOT_ID));
-                        r.fixed(&[0u8; 8]);
-                        let entries: [(u64, &[u8], u64); 3] =
-                            [(ROOT_ID, b".", 1), (ROOT_ID, b"..", 2), (FILE_ID, FILE_NAME.as_bytes(), 3)];
-                        for (id, name, ck) in entries {
-                            if ck <= cookie {
-                                continue;
-                            }
-                            r.bool(true).u64(id).opaque(name).u64(ck);
-                            if plus {
-                                self.post_attr(&mut r, Some(id));
-                                r.bool(true).opaque(&self.handle_of(id));
-                            }
+                directory().map(|()| {
+                    r.u32(NFS3_OK);
+                    self.post_attr(&mut r, Some(ROOT_ID));
+                    r.u64(0); // cookie verifier
+                    for (at, name, id) in [(1, ".", ROOT_ID), (2, "..", ROOT_ID), (3, FILE_NAME, FILE_ID)] {
+                        if at <= cookie {
+                            continue;
                         }
-                        r.bool(false).bool(true); // no more entries; eof
+                        r.bool(true).u64(id).opaque(name.as_bytes()).u64(at);
+                        if procedure == PROC_READDIRPLUS {
+                            self.post_attr(&mut r, Some(id));
+                            r.bool(true).opaque(&self.handle_of(id));
+                        }
                     }
-                    Ok(id) => {
-                        r.u32(NFS3ERR_NOTDIR);
-                        self.post_attr(&mut r, Some(id));
-                    }
-                    Err(s) => {
-                        r.u32(s);
-                        self.post_attr(&mut r, None);
-                    }
-                }
+                    r.bool(false).bool(true); // no other entry, and the end
+                })
             }
-            PROC_FSSTAT | PROC_FSINFO | PROC_PATHCONF => {
-                let id = self.id_of(d.opaque(64)?);
-                if let Err(s) = id {
-                    r.u32(s);
-                    self.post_attr(&mut r, None);
-                    return Ok(Some(r));
-                }
+            _ => id.map(|id| {
                 r.u32(NFS3_OK);
-                self.post_attr(&mut r, id.ok());
-                match p {
-                    // Bytes total, free and available; files likewise; the
-                    // attributes never change by themselves.
+                self.post_attr(&mut r, Some(id));
+                match procedure {
                     PROC_FSSTAT => {
+                        // Bytes in all, free and available; files likewise; for how long this holds.
                         r.u64(self.size * 2).u64(self.size).u64(self.size).u64(16).u64(0).u64(0).u32(0);
                     }
                     PROC_FSINFO => {
-                        r.u32(MAX_IO).u32(MAX_IO).u32(4096); // rtmax, rtpref, rtmult
-                        r.u32(MAX_IO).u32(WRITE_PREF).u32(4096); // wtmax, wtpref, wtmult
-                        r.u32(8192).u64(self.size).u32(0).u32(1); // dtpref, maxfilesize, time_delta
-                        r.u32(0x08 | 0x10); // FSF3_HOMOGENEOUS | FSF3_CANSETTIME
+                        // The most, the preferred and the unit: of reads, then of writes.
+                        r.u32(MAX_IO).u32(MAX_IO).u32(4096).u32(MAX_IO).u32(WRITE_PREF).u32(4096);
+                        // Preferred READDIR size, largest file, resolution of times (1 ns).
+                        r.u32(8192).u64(self.size).u32(0).u32(1);
+                        r.u32(0x08 | 0x10); // FSF3_HOMOGENEOUS, FSF3_CANSETTIME
                     }
                     _ => {
-                        // linkmax, name_max, no_trunc, chown_restricted,
-                        // case_insensitive, case_preserving
+                        // PATHCONF: linkmax, name_max, no_trunc, chown_restricted, case_insensitive, case_preserving
                         r.u32(1).u32(255).bool(true).bool(true).bool(false).bool(true);
                     }
                 }
-            }
-            _ => return Ok(None),
+            }),
+        };
+        if let Err((status, id)) = done {
+            r.u32(status);
+            self.post_attr(&mut r, id);
         }
         Ok(Some(r))
     }
 
-    // ----- NFS data -------------------------------------------------------
+    /// Reads the arguments of a READ, WRITE or COMMIT; an error is the reply to one that cannot be done.
+    fn data_call(&self, h: &Head, rec: &[u8]) -> Result<Op, Enc> {
+        let checked = self.data_op(h, &rec[h.args..]).map_err(|Short| self.garbage(h.xid))?;
+        checked.map_err(|(status, id)| {
+            let mut e = accepted(h.xid, SUCCESS);
+            e.u32(status);
+            if h.procedure == PROC_READ {
+                self.post_attr(&mut e, id);
+            } else {
+                self.wcc(&mut e, id);
+            }
+            e
+        })
+    }
 
-    /// Decodes a READ, WRITE or COMMIT and queues it for a worker, or
-    /// answers it at once when it cannot be done.
-    fn take_data_call(&self, conn: &Arc<Conn>, head: &Head, rec: AlignedBuf) -> io::Result<()> {
-        let xid = head.xid;
-        let decoded = (|| -> Result<Result<Op, (u32, Option<u64>)>, Short> {
-            let mut d = Dec::new(&rec[head.args..]);
-            let id = self.id_of(d.opaque(64)?);
-            let op = match head.procedure {
-                PROC_READ => Op::Read { off: d.u64()?, count: d.u32()? },
-                PROC_WRITE => {
-                    let off = d.u64()?;
-                    let _count = d.u32()?;
-                    let stable = d.u32()?;
-                    let len = d.u32()? as usize;
-                    let at = head.args + d.pos();
-                    if len > MAX_IO as usize {
-                        return Err(Short);
-                    }
-                    d.fixed(len)?;
-                    Op::Write { off, stable, at, len }
-                }
-                _ => {
-                    d.u64()?;
-                    d.u32()?;
-                    Op::Commit
-                }
-            };
-            Ok(match id {
-                Err(s) => Err((s, None)),
-                Ok(id) if !self.allowed(head.uid) => Err((NFS3ERR_ACCES, Some(id))),
-                Ok(ROOT_ID) => Err((NFS3ERR_ISDIR, Some(ROOT_ID))),
-                Ok(id) => match op {
-                    Op::Write { off, len, .. } if !off.checked_add(len as u64).is_some_and(|e| e <= self.size) => {
-                        Err((NFS3ERR_FBIG, Some(id)))
-                    }
-                    op => Ok(op),
-                },
-            })
-        })();
-        let op = match decoded {
-            Ok(Ok(op)) => op,
-            Ok(Err((status, id))) => {
-                self.recycle(rec);
-                let mut e = accepted(xid, 0);
-                e.u32(status);
-                if head.procedure == PROC_READ {
-                    self.post_attr(&mut e, id);
-                } else {
-                    self.wcc(&mut e, id);
-                }
-                return send(conn, e);
+    fn data_op(&self, h: &Head, args: &[u8]) -> Result<Result<Op, Refusal>, Short> {
+        let mut d = Dec::new(args);
+        let id = self.object(&mut d)?;
+        let off = d.u64()?;
+        let count = d.u32()?;
+        let mut end = Some(0);
+        let op = match h.procedure {
+            PROC_READ => Op::Read { off, count },
+            PROC_WRITE => {
+                let stable = d.u32()?;
+                let data = d.opaque(MAX_IO as usize)?;
+                end = off.checked_add(data.len() as u64);
+                let at = h.args + d.pos() - data.len() - pad(data.len()).len();
+                Op::Write { off, stable, at, len: data.len() }
             }
-            Err(Short) => {
-                self.recycle(rec);
-                self.n.errors.fetch_add(1, Relaxed);
-                return send(conn, accepted(xid, 4));
-            }
+            _ => Op::Commit,
         };
-        let call = Call { conn: conn.clone(), xid, op, rec, received: Instant::now() };
+        Ok(id.and_then(|id| match id {
+            _ if !self.allowed(h.uid) => Err((NFS3ERR_ACCES, Some(id))),
+            ROOT_ID => Err((NFS3ERR_ISDIR, Some(id))),
+            _ if !end.is_some_and(|e| e <= self.size) => Err((NFS3ERR_FBIG, Some(id))),
+            _ => Ok(op),
+        }))
+    }
+
+    fn queue(&self, call: Call) {
         if let Op::Write { len, .. } = call.op {
-            // Wait while the workers have much write data to get through.
-            let mut q = lock(&self.queued);
-            while *q > MAX_QUEUED_BYTES && !self.stopping.load(Relaxed) {
-                q = self.queued_cv.wait(q).unwrap_or_else(|e| e.into_inner());
-            }
-            *q += len;
+            let full = |q: &mut usize| *q > MAX_QUEUED_BYTES && !self.stopping.load(Relaxed);
+            *self.queued_cv.wait_while(lock(&self.queued), full).unwrap_or_else(|e| e.into_inner()) += len;
         }
         self.pools.in_flight.fetch_add(1, Relaxed);
-        if matches!(call.op, Op::Read { .. }) {
-            self.reads.push(call);
-        } else {
-            self.others.push(call);
+        match call.op {
+            Op::Read { .. } => self.reads.push(call),
+            _ => self.others.push(call),
         }
-        Ok(())
     }
 
-    /// Reads `n` bytes at `off` into `buf`, which need not be sector-aligned.
-    fn read_at(&self, off: u64, n: usize, buf: &mut AlignedBuf) -> io::Result<()> {
-        buf.set_len(n);
-        if n == 0 {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        if buf.is_empty() {
             return Ok(());
         }
-        let end = off + n as u64;
-        if off % SECTOR == 0 && end % SECTOR == 0 {
+        let (start, len, skip) = sectors(off, buf.len());
+        if len == buf.len() {
             return self.engine.read(off, buf);
         }
-        let (a0, a1) = (off / SECTOR * SECTOR, end.div_ceil(SECTOR) * SECTOR);
-        let mut t = self.pools.large.take((a1 - a0) as usize);
-        let r = self.engine.read(a0, &mut t);
-        if r.is_ok() {
-            buf.copy_from_slice(&t[(off - a0) as usize..(end - a0) as usize]);
+        let mut whole = self.pools.large.take(len);
+        let res = self.engine.read(start, &mut whole);
+        if res.is_ok() {
+            buf.copy_from_slice(&whole[skip..skip + buf.len()]);
         }
-        self.pools.large.put(t);
-        r
+        self.pools.large.put(whole);
+        res
     }
 
-    /// Writes `data` at `off`, which need not be sector-aligned.
     fn write_at(&self, off: u64, data: &[u8], fua: bool) -> io::Result<()> {
-        let end = off + data.len() as u64;
-        if off % SECTOR == 0 && end % SECTOR == 0 {
+        let (start, len, skip) = sectors(off, data.len());
+        if len == data.len() {
             let _shared = self.order.read().unwrap_or_else(|e| e.into_inner());
             return self.engine.write(off, data, fua);
         }
         let _alone = self.order.write().unwrap_or_else(|e| e.into_inner());
-        let (a0, a1) = (off / SECTOR * SECTOR, end.div_ceil(SECTOR) * SECTOR);
-        let mut t = self.pools.large.take((a1 - a0) as usize);
-        // Only the first and last sectors hold bytes that stay.
-        let r = (|| {
-            self.engine.read(a0, &mut t[..SECTOR as usize])?;
-            let last = (a1 - a0 - SECTOR) as usize;
+        let mut whole = self.pools.large.take(len);
+        let mut merge = || {
+            // Only the first and the last sector hold bytes that stay.
+            self.engine.read(start, &mut whole[..SECTOR])?;
+            let last = len - SECTOR;
             if last > 0 {
-                self.engine.read(a1 - SECTOR, &mut t[last..])?;
+                self.engine.read(start + last as u64, &mut whole[last..])?;
             }
-            t[(off - a0) as usize..(end - a0) as usize].copy_from_slice(data);
-            self.engine.write(a0, &t, fua)
-        })();
-        self.pools.large.put(t);
-        r
+            whole[skip..skip + data.len()].copy_from_slice(data);
+            self.engine.write(start, &whole, fua)
+        };
+        let res = merge();
+        self.pools.large.put(whole);
+        res
     }
 
-    /// Runs a data call; returns its reply, and whether the worker's read
-    /// buffer is the reply's data.
-    fn execute(&self, c: &Call, read_buf: &mut AlignedBuf) -> (Enc, bool) {
-        let mut e = accepted(c.xid, 0);
+    /// Runs a data call; returns its reply and what was read.
+    fn execute(&self, c: &Call) -> (Enc, Option<AlignedBuf>) {
+        let mut e = accepted(c.xid, SUCCESS);
         match c.op {
             Op::Read { off, count } => {
-                let n = if off >= self.size { 0 } else { (count.min(MAX_IO) as u64).min(self.size - off) as usize };
-                match self.read_at(off, n, read_buf) {
-                    Ok(()) => {
-                        e.u32(NFS3_OK);
-                        self.post_attr(&mut e, Some(FILE_ID));
-                        e.u32(n as u32).bool(off + n as u64 >= self.size).u32(n as u32);
-                        return (e, true);
-                    }
-                    Err(err) => {
-                        e.u32(self.failed("read", n, off, &err));
-                        self.post_attr(&mut e, Some(FILE_ID));
-                    }
+                let n = u64::from(count.min(MAX_IO)).min(self.size.saturating_sub(off)) as usize;
+                let mut buf = self.pools.take(n);
+                let res = self.read_at(off, &mut buf);
+                e.u32(self.status("read", n, off, &res));
+                self.post_attr(&mut e, Some(FILE_ID));
+                if res.is_ok() {
+                    e.u32(n as u32).bool(off.saturating_add(n as u64) >= self.size).u32(n as u32);
+                    return (e, Some(buf));
                 }
+                self.recycle(buf);
             }
             Op::Write { off, stable, at, len } => {
                 let fua = stable != UNSTABLE;
-                match self.write_at(off, &c.rec[at..at + len], fua) {
-                    Ok(()) => {
-                        e.u32(NFS3_OK);
-                        self.wcc(&mut e, Some(FILE_ID));
-                        e.u32(len as u32).u32(if fua { FILE_SYNC } else { UNSTABLE }).fixed(&self.id.verifier);
-                    }
-                    Err(err) => {
-                        e.u32(self.failed("write", len, off, &err));
-                        self.wcc(&mut e, Some(FILE_ID));
-                    }
+                let res = self.write_at(off, &c.rec[at..at + len], fua);
+                e.u32(self.status("write", len, off, &res));
+                self.wcc(&mut e, Some(FILE_ID));
+                if res.is_ok() {
+                    e.u32(len as u32).u32(if fua { FILE_SYNC } else { UNSTABLE }).fixed(&self.id.verifier);
                 }
             }
-            Op::Commit => match self.engine.flush() {
-                Ok(()) => {
-                    e.u32(NFS3_OK);
-                    self.wcc(&mut e, Some(FILE_ID));
+            Op::Commit => {
+                let res = self.engine.flush();
+                e.u32(self.status("commit", 0, 0, &res));
+                self.wcc(&mut e, Some(FILE_ID));
+                if res.is_ok() {
                     e.fixed(&self.id.verifier);
                 }
-                Err(err) => {
-                    e.u32(self.failed("commit", 0, 0, &err));
-                    self.wcc(&mut e, Some(FILE_ID));
-                }
-            },
+            }
         }
-        (e, false)
+        (e, None)
     }
 
-    /// Counts and logs a failed data call; returns its status.
-    fn failed(&self, what: &str, len: usize, off: u64, e: &io::Error) -> u32 {
-        let s = status_of(e);
-        if s == NFS3ERR_JUKEBOX {
-            self.n.jukebox.fetch_add(1, Relaxed);
+    /// The status for how a data call went; counts and logs a failure.
+    fn status(&self, what: &str, len: usize, off: u64, res: &io::Result<()>) -> u32 {
+        let Err(e) = res else { return NFS3_OK };
+        let fault = fault_of(e);
+        if fault == Some(Fault::NasWaiting) {
+            self.retries.fetch_add(1, Relaxed);
             debug!("NFS {what} of {len} bytes at {off}: the NAS is away, the client tries again later ({e})");
-        } else {
-            self.n.errors.fetch_add(1, Relaxed);
-            warn!("NFS {what} of {len} bytes at {off} failed: {e}");
+            return NFS3ERR_JUKEBOX;
         }
-        s
+        self.errors.fetch_add(1, Relaxed);
+        warn!("NFS {what} of {len} bytes at {off} failed: {e}");
+        if fault.is_none() && e.kind() == io::ErrorKind::InvalidInput {
+            NFS3ERR_INVAL
+        } else {
+            NFS3ERR_IO
+        }
     }
 }
 
-/// The size field of a sattr3, if set; the other fields are skipped.
+/// The size that a sattr3 sets, if any; reads past the rest.
 fn sattr_size(d: &mut Dec) -> Result<Option<u64>, Short> {
+    // Mode, uid and gid.
     for _ in 0..3 {
-        // mode, uid, gid
         if d.bool()? {
             d.u32()?;
         }
     }
     let size = if d.bool()? { Some(d.u64()?) } else { None };
+    // atime and mtime: 2 is SET_TO_CLIENT_TIME, which a time follows.
     for _ in 0..2 {
-        // atime, mtime: DONT_CHANGE, SET_TO_SERVER_TIME, or SET_TO_CLIENT_TIME and a time
         if d.u32()? == 2 {
-            d.u32()?;
-            d.u32()?;
+            d.u64()?;
         }
     }
     Ok(size)
 }
 
-fn work(sh: &Shared, q: &WorkQueue<Call>) {
-    let mut w = q.worker();
-    while let Some(mut c) = w.pop() {
-        let picked = Instant::now();
-        let queued = (picked - c.received).as_nanos() as u64;
-        let mut read_buf = match c.op {
-            Op::Read { count, .. } => sh.pools.take(count.min(MAX_IO) as usize),
-            _ => AlignedBuf::new(),
-        };
-        let (e, data) = sh.execute(&c, &mut read_buf);
-        let is_read = matches!(c.op, Op::Read { .. });
+fn work(sh: &Shared, calls: &WorkQueue<Call>) {
+    let mut calls = calls.worker();
+    while let Some(c) = calls.pop() {
+        let queued = c.received.elapsed().as_nanos() as u64;
+        let (reply, data) = sh.execute(&c);
         if let Op::Write { len, .. } = c.op {
             *lock(&sh.queued) -= len;
             sh.queued_cv.notify_all();
         }
-        sh.recycle(std::mem::take(&mut c.rec));
-        let n = &sh.n;
-        n.commands.fetch_add(1, Relaxed);
-        n.command_ns.fetch_add(c.received.elapsed().as_nanos() as u64, Relaxed);
-        n.queued_ns.fetch_add(queued, Relaxed);
-        if is_read {
-            n.reads.fetch_add(1, Relaxed);
-            n.read_queued_ns.fetch_add(queued, Relaxed);
+        sh.recycle(c.rec);
+        let mut n = lock(&sh.stats);
+        n.commands += 1;
+        n.command_ns += c.received.elapsed().as_nanos() as u64;
+        n.queued_ns += queued;
+        if matches!(c.op, Op::Read { .. }) {
+            n.reads += 1;
+            n.read_queued_ns += queued;
         }
-        let data = if data {
-            Some(read_buf)
-        } else {
-            sh.pools.put(read_buf);
-            None
-        };
-        // In flight until the client has its answer (the sender counts it).
-        if let Err(e) = send_data(&c.conn, e, data) {
+        drop(n);
+        if let Err(e) = c.conn.send_data(reply, data) {
             debug!("cannot send an NFS reply: {e}");
-            let _ = c.conn.sock.shutdown(Shutdown::Both);
+            c.conn.close();
         }
     }
 }

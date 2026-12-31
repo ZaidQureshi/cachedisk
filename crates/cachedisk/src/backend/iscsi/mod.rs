@@ -1,19 +1,6 @@
-//! The `iscsi` backend: the volume is a LUN that a NAS offers over iSCSI,
-//! found by its SCSI unit serial number. TrueNAS is the NAS it is tested
-//! with, but nothing here is particular to it.
-//!
-//! On Windows the volume is the disk that Windows' own initiator makes of
-//! the LUN ([`windows`]); on Linux and macOS cachedisk logs in to the NAS
-//! itself ([`initiator`]).
-//!
-//! ```text
-//! backend = iscsi             # optional: nas_serial says so
-//! nas_serial = 6589cfc000000a1b
-//! nas_target = iqn.2005-10.org.freenas.ctl:games
-//! nas_portal = 192.0.2.10     # address[:port], 3260 by default
-//! nas_chap_user = mypc        # with nas_chap_secret_file, if the target
-//! nas_chap_secret_file = games-nas-chap.txt   # uses CHAP
-//! ```
+//! The `iscsi` backend: the volume is a LUN that a NAS offers over iSCSI, found by its SCSI unit serial
+//! number. On Windows it is the disk that Windows' own initiator makes of the LUN; on Linux and macOS
+//! cachedisk logs in to the NAS itself ([`initiator`]).
 
 mod find;
 #[cfg_attr(windows, allow(dead_code))]
@@ -29,79 +16,68 @@ use super::{
 };
 use crate::lock::{self, Lock};
 use crate::names::Names;
+use crate::setup::plain;
 use cachedisk_engine::{IoMode, NasDevice, Storage};
-use iscsi_initiator::LoginOptions;
 use iscsi_target::{info, warn};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
-/// How cachedisk logs in to the NAS: on Windows the login the service makes
-/// when Windows has no session to it; elsewhere the login of cachedisk's own
-/// initiator.
+/// A login to the NAS: on Windows the one the service makes when Windows has no session to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NasLogin {
     /// The NAS target's IQN.
     pub target: String,
-    /// Its portal: address (or host name) and port.
+    /// Without brackets around an IPv6 address.
     pub address: String,
     pub port: u16,
-    /// One-way CHAP: our CHAP name, and the file holding the target's
-    /// secret.
+    /// Our CHAP name, and the file with the target's secret.
     pub chap: Option<(String, PathBuf)>,
+}
+
+impl NasLogin {
+    /// `address:port`, with an IPv6 address in brackets.
+    fn portal(&self) -> String {
+        if self.address.contains(':') {
+            format!("[{}]:{}", self.address, self.port)
+        } else {
+            format!("{}:{}", self.address, self.port)
+        }
+    }
 }
 
 pub(crate) struct Kind;
 
 pub(crate) static KIND: Kind = Kind;
 
+const fn optional(key: &'static str, about: &'static str, check: fn(&str) -> Result<(), String>) -> Setting {
+    Setting { key, about, needed: false, path: false, check }
+}
+
 static SETTINGS: [Setting; 6] = [
     Setting {
-        key: "nas_serial",
-        about: "the volume's SCSI serial number, as nas-find shows it",
         needed: true,
-        path: false,
-        check: any_value,
+        ..optional("nas_serial", "the volume's SCSI serial number, as nas-find shows it", any_value)
     },
+    optional(
+        "nas_target",
+        "the NAS target's iSCSI name (on Linux and macOS cachedisk logs in to it; on Windows the service does when \
+         Windows has no session to it)",
+        any_value,
+    ),
+    optional("nas_portal", "the NAS's address[:port] (port 3260 by default)", |v| portal(v).map(drop)),
+    optional("nas_chap_user", "the CHAP user name the NAS target takes, with nas_chap_secret_file", any_value),
     Setting {
-        key: "nas_target",
-        about: "the NAS target's iSCSI name (on Linux and macOS cachedisk logs in to it; on Windows the service \
-                does when Windows has no session to it)",
-        needed: false,
-        path: false,
-        check: any_value,
-    },
-    Setting {
-        key: "nas_portal",
-        about: "the NAS's address[:port] (port 3260 by default)",
-        needed: false,
-        path: false,
-        check: |v| portal(v).map(|_| ()),
-    },
-    Setting {
-        key: "nas_chap_user",
-        about: "the CHAP user name the NAS target takes, with nas_chap_secret_file",
-        needed: false,
-        path: false,
-        check: any_value,
-    },
-    Setting {
-        key: "nas_chap_secret_file",
-        about: "the file that holds the NAS target's CHAP secret",
-        needed: false,
         path: true,
-        check: any_value,
+        ..optional("nas_chap_secret_file", "the file that holds the NAS target's CHAP secret", any_value)
     },
-    Setting {
-        key: "nas_initiator_name",
-        about: "the iSCSI name cachedisk logs in to the NAS with on Linux and macOS (default \
-                iqn.2026-12.local.cachedisk.client:HOSTNAME)",
-        needed: false,
-        path: false,
-        check: |v| iscsi_name(v).map(|_| ()),
-    },
+    optional(
+        "nas_initiator_name",
+        "the iSCSI name cachedisk logs in to the NAS with on Linux and macOS (default \
+         iqn.2026-12.local.cachedisk.client:HOSTNAME)",
+        |v| iscsi_name(v).map(drop),
+    ),
 ];
 
 impl BackendKind for Kind {
@@ -124,22 +100,25 @@ impl BackendKind for Kind {
     fn configure(&self, s: &Settings) -> Result<Arc<dyn Backend>, String> {
         let serial = s.get("nas_serial").ok_or("set nas_serial")?.to_string();
         let chap = match (s.get("nas_chap_user"), s.path("nas_chap_secret_file")) {
-            (Some(u), Some(f)) => Some((u.to_string(), f)),
             (None, None) => None,
+            (Some(user), Some(file)) => Some((user.to_string(), file)),
             _ => return Err("set both nas_chap_user and nas_chap_secret_file, or neither".into()),
         };
         let login = match (s.get("nas_target"), s.get("nas_portal")) {
             (Some(target), Some(p)) => {
                 let (address, port) = portal(p)?;
-                Some(NasLogin { target: target.to_string(), address, port, chap })
+                Some(NasLogin { target: target.into(), address, port, chap })
             }
+            (Some(_), None) => return Err("nas_target needs nas_portal".into()),
             (None, None) if chap.is_none() => None,
             (None, _) => return Err("nas_portal and nas_chap_* need nas_target".into()),
-            (Some(_), None) => return Err("nas_target needs nas_portal".into()),
         };
         let initiator_name = s.get("nas_initiator_name").map(iscsi_name).transpose()?;
-        let volume = Volume { serial, login, initiator_name, names: s.names, io: s.io };
-        Ok(Arc::new(Iscsi::new(volume)))
+        Ok(Arc::new(Iscsi {
+            volume: Volume { serial, login, initiator_name, names: s.names, io: s.io },
+            #[cfg(windows)]
+            login_state: std::sync::Mutex::new(windows::LoginState::new()),
+        }))
     }
 
     fn setup(&self) -> Option<&'static dyn BackendSetup> {
@@ -150,23 +129,19 @@ impl BackendKind for Kind {
 /// What a drive's settings say about its iSCSI volume.
 #[derive(Clone, Debug)]
 pub(crate) struct Volume {
-    /// The LUN's SCSI unit serial number.
     pub serial: String,
-    /// The login: on Windows the service's own while Windows has none
-    /// (optional); elsewhere the one cachedisk makes (needed).
+    /// Optional on Windows, needed elsewhere.
     pub login: Option<NasLogin>,
-    /// The iSCSI name cachedisk logs in with (Linux and macOS); `None`: one
-    /// made from the host name.
+    /// `None`: one made from the host name.
     #[cfg_attr(windows, allow(dead_code))]
     pub initiator_name: Option<String>,
     #[cfg_attr(windows, allow(dead_code))]
     pub names: Names,
-    /// How the disk is read and written (Windows).
+    /// How Windows reads and writes the disk.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub io: IoMode,
 }
 
-/// A drive's iSCSI volume.
 #[derive(Debug)]
 pub(crate) struct Iscsi {
     pub volume: Volume,
@@ -175,14 +150,8 @@ pub(crate) struct Iscsi {
     login_state: std::sync::Mutex<windows::LoginState>,
 }
 
-impl Iscsi {
-    fn new(volume: Volume) -> Iscsi {
-        Iscsi {
-            volume,
-            #[cfg(windows)]
-            login_state: std::sync::Mutex::new(windows::LoginState::new()),
-        }
-    }
+fn volume_id(serial: &str) -> VolumeId {
+    VolumeId { backend: KIND.name(), value: serial.into() }
 }
 
 impl Backend for Iscsi {
@@ -191,13 +160,12 @@ impl Backend for Iscsi {
     }
 
     fn id(&self) -> VolumeId {
-        VolumeId { backend: KIND.name(), value: self.volume.serial.clone() }
+        volume_id(&self.volume.serial)
     }
 
     fn describe(&self) -> String {
         match &self.volume.login {
-            Some(l) if l.address.contains(':') => format!("{} at [{}]:{}", l.target, l.address, l.port),
-            Some(l) => format!("{} at {}:{}", l.target, l.address, l.port),
+            Some(l) => format!("{} at {}", l.target, l.portal()),
             None => format!("serial {}", self.volume.serial),
         }
     }
@@ -210,57 +178,39 @@ impl Backend for Iscsi {
         "NAS"
     }
 
-    /// On Windows the disk is taken offline first if it is not already; on
-    /// Linux and macOS cachedisk logs in to it, with an ISID of its own
-    /// (not `serve`'s).
+    /// On Windows this takes the disk offline first.
+    #[cfg(windows)]
     fn open(&self, how: OpenOptions) -> Result<(Arc<dyn Storage>, String), String> {
-        #[cfg(windows)]
-        {
-            let (f, d) = windows::open_serial_disk(&self.volume.serial, self.volume.io, how.any_bus)?;
-            Ok((Arc::new(f), windows::describe(&d)))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = how;
-            initiator::open_once(&self.volume, &self.volume.serial)
-        }
+        let (f, d) = windows::open_serial_disk(&self.volume.serial, self.volume.io, how.any_bus)?;
+        Ok((Arc::new(f), windows::describe(&d)))
     }
 
-    /// On Linux and macOS every login of this cache uses the ISID made from
-    /// the cache's ID (see [`initiator`]).
+    #[cfg(not(windows))]
+    fn open(&self, _: OpenOptions) -> Result<(Arc<dyn Storage>, String), String> {
+        initiator::open_once(&self.volume, &self.volume.serial)
+    }
+
     fn device(&self, cache_id: Option<&[u8]>) -> Result<(Arc<dyn NasDevice>, String), String> {
         #[cfg(windows)]
-        {
+        let dev = {
             let _ = cache_id;
-            let dev = windows::SerialDisk::new(self.volume.serial.clone(), self.volume.io);
-            let desc = dev.open_first()?;
-            Ok((Arc::new(dev), desc))
-        }
+            windows::SerialDisk::new(self.volume.serial.clone(), self.volume.io)
+        };
         #[cfg(not(windows))]
-        {
-            let dev = initiator::IscsiNas::new(&self.volume, &self.volume.serial, cache_id)?;
-            let desc = dev.open_first()?;
-            Ok((Arc::new(dev), desc))
-        }
+        let dev = initiator::IscsiNas::new(&self.volume, &self.volume.serial, cache_id)?;
+        let desc = dev.open_first()?;
+        Ok((Arc::new(dev), desc))
     }
 
-    /// The volume has no file to lock: a lock named after its serial
-    /// number, as before there were backends.
+    /// The lock's name is from before there were backends, so that older versions respect it.
     fn lock(&self) -> Result<Lock, String> {
         lock::lock_name(&self.volume.serial)
     }
 
+    #[cfg(windows)]
     fn bring_up(&self, normal: bool) -> Option<String> {
-        #[cfg(windows)]
-        {
-            let login = self.volume.login.as_ref()?;
-            self.login_state.lock().unwrap_or_else(|e| e.into_inner()).tick(login, normal)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = normal;
-            None
-        }
+        let login = self.volume.login.as_ref()?;
+        self.login_state.lock().unwrap_or_else(|e| e.into_inner()).tick(login, normal)
     }
 
     fn note_connection(&self, connection: Option<String>) {
@@ -273,24 +223,23 @@ impl Backend for Iscsi {
         }
     }
 
+    #[cfg(windows)]
     fn resized(&self) -> Result<(), String> {
-        #[cfg(windows)]
-        return windows::update_size(&self.volume.serial);
-        #[cfg(not(windows))]
-        Ok(())
+        windows::update_size(&self.volume.serial)
     }
 
     fn files(&self) -> Vec<PathBuf> {
-        self.volume.login.iter().filter_map(|l| l.chap.as_ref()).map(|(_, f)| f.clone()).collect()
+        let chap = self.volume.login.as_ref().and_then(|l| l.chap.as_ref());
+        chap.map(|(_, file)| file.clone()).into_iter().collect()
     }
 
     fn facts(&self) -> Vec<(&'static str, String)> {
-        let mut v = vec![("nas_serial", self.volume.serial.clone())];
+        let mut facts = vec![("nas_serial", self.volume.serial.clone())];
         if let Some(l) = &self.volume.login {
-            v.push(("nas_target", l.target.clone()));
-            v.push(("nas_portal", format!("{}:{}", l.address, l.port)));
+            facts.push(("nas_target", l.target.clone()));
+            facts.push(("nas_portal", format!("{}:{}", l.address, l.port)));
         }
-        v
+        facts
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -298,47 +247,41 @@ impl Backend for Iscsi {
     }
 }
 
-/// `address[:port]`, the port 3260 by default; an IPv6 address goes in
-/// brackets when a port follows.
+/// Splits `address[:port]`, port 3260 by default. An IPv6 address needs brackets only before a port, and
+/// loses them.
 pub(crate) fn portal(v: &str) -> Result<(String, u16), String> {
-    let bad = || format!("{v:?} is not address[:port]");
-    let (host, port) = if let Some(rest) = v.strip_prefix('[') {
-        let (h, after) = rest.split_once(']').ok_or_else(bad)?;
-        match after.strip_prefix(':') {
-            Some(p) => (h, Some(p)),
-            None if after.is_empty() => (h, None),
-            None => return Err(bad()),
-        }
-    } else {
-        match v.rsplit_once(':') {
-            Some((h, p)) if !h.contains(':') => (h, Some(p)),
-            _ => (v, None),
-        }
+    let split = || {
+        let (host, port) = match v.strip_prefix('[') {
+            Some(rest) => match rest.split_once(']')? {
+                (host, "") => (host, None),
+                (host, after) => (host, Some(after.strip_prefix(':')?)),
+            },
+            None => match v.split_once(':') {
+                Some((host, port)) if !port.contains(':') => (host, Some(port)),
+                _ => (v, None),
+            },
+        };
+        let port = port.map_or(Some(3260), |p| p.parse().ok().filter(|&p| p > 0))?;
+        (!host.is_empty() && !host.contains(char::is_whitespace)).then(|| (host.to_string(), port))
     };
-    let port = match port {
-        Some(p) => p.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(bad)?,
-        None => 3260,
-    };
-    if host.is_empty() || host.contains(char::is_whitespace) {
-        return Err(bad());
-    }
-    Ok((host.to_string(), port))
+    split().ok_or_else(|| format!("{v:?} is not address[:port]"))
 }
 
-/// An iSCSI name (RFC 3720, 3.2.6): `iqn.`, `eui.` or `naa.` and then
-/// letters, digits, `-`, `.` and `:`. Names are compared without regard to
-/// case, so it is kept in lower case.
+/// An iSCSI name (RFC 3720, 3.2.6), in lower case: names compare without regard to case.
 pub(crate) fn iscsi_name(v: &str) -> Result<String, String> {
     let n = v.to_ascii_lowercase();
-    let ok_prefix = ["iqn.", "eui.", "naa."].iter().any(|p| n.starts_with(p) && n.len() > p.len());
-    let ok_chars = n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'));
-    if !ok_prefix || !ok_chars || n.len() > 223 {
-        return Err(format!(
-            "{v:?} is not an iSCSI name (such as iqn.2026-12.local.cachedisk.client:mybox: letters, digits, '-', \
-             '.' and ':')"
-        ));
+    let known = ["iqn.", "eui.", "naa."].iter().any(|p| n.strip_prefix(p).is_some_and(|rest| !rest.is_empty()));
+    if known && n.len() <= 223 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:".contains(&b)) {
+        return Ok(n);
     }
-    Ok(n)
+    Err(format!(
+        "{v:?} is not an iSCSI name (such as iqn.2026-12.local.cachedisk.client:mybox: letters, digits, '-', '.' and \
+         ':')"
+    ))
+}
+
+fn usable_blocks(size: u32) -> bool {
+    size.is_power_of_two() && (512..=4096).contains(&size)
 }
 
 struct Setup;
@@ -377,147 +320,130 @@ impl BackendSetup for Setup {
         &QUESTIONS
     }
 
-    /// Discovery, then a look at each target's LUN 0 (as nas-find does).
     fn find(&self, answers: &Answers) -> Result<Found, String> {
         let portal = answers.get("nas_portal").ok_or("the NAS's address is needed (nas_portal)")?;
-        let mut o = LoginOptions::new(portal.trim(), "", find::initiator_name());
-        o.login_timeout = Duration::from_secs(10);
-        o.command_timeout = Duration::from_secs(30);
-        if let Some(user) = answers.get("nas_chap_user") {
-            let secret = answers.get("nas_chap_secret").ok_or("with a CHAP user name, give its secret too")?;
-            chap_secret(secret)?;
-            o.chap = Some((user.clone(), secret.as_bytes().to_vec()));
-        }
-        let found = find::find(&o)?;
-        Ok(Found {
-            about: vec![("portal", find::iscsi_initiator_portal(&o.portal)), ("initiator", o.initiator.clone())],
-            candidates: found.into_iter().map(candidate).collect(),
-        })
+        let initiator = find::initiator_name();
+        let chap = match answers.get("nas_chap_user") {
+            Some(user) => {
+                let secret = answers.get("nas_chap_secret").ok_or("with a CHAP user name, give its secret too")?;
+                check_secret(secret)?;
+                Some((user.clone(), secret.clone().into_bytes()))
+            }
+            None => None,
+        };
+        let o = find::search(portal, initiator, chap);
+        let candidates = find::find(&o)?.into_iter().map(candidate).collect();
+        let about = vec![("portal", find::iscsi_initiator_portal(&o.portal)), ("initiator", o.initiator)];
+        Ok(Found { about, candidates })
     }
 
     fn request(&self, m: &mut BTreeMap<String, String>) -> Result<Box<dyn Pick>, String> {
         let mut need = |k: &str| m.remove(k).ok_or_else(|| format!("the request has no {k}"));
-        let portal = crate::setup::plain("nas_portal", &need("nas_portal")?, 255)?;
+        let portal = plain("nas_portal", &need("nas_portal")?, 255)?;
         let target = iscsi_name(&need("nas_target")?)?;
-        let serial = crate::setup::plain("nas_serial", &need("nas_serial")?, 64)?;
+        let serial = plain("nas_serial", &need("nas_serial")?, 64)?;
         let chap = match (m.remove("nas_chap_user"), m.remove("nas_chap_secret")) {
-            (Some(u), Some(s)) => {
-                let u = crate::setup::plain("nas_chap_user", &u, 223)?;
-                chap_secret(&s)?;
-                Some((u, s))
-            }
             (None, None) => None,
+            (Some(user), Some(secret)) => {
+                let user = plain("nas_chap_user", &user, 223)?;
+                check_secret(&secret)?;
+                Some((user, secret))
+            }
             _ => return Err("give both nas_chap_user and nas_chap_secret, or neither".into()),
         };
         Ok(Box::new(Picked { portal, target, serial, chap }))
     }
 
-    /// On Windows the login to the NAS target ends too, unless another
-    /// drive uses the same target. On Linux and macOS the service's own
-    /// login ended with it.
+    /// Windows keeps its login to the target until it is told to end it; elsewhere the login ended with
+    /// the service.
+    #[cfg(windows)]
     fn release(&self, backend: &dyn Backend, others: &[Arc<dyn Backend>]) {
-        #[cfg(windows)]
-        if let Some(me) = backend.as_any().downcast_ref::<Iscsi>() {
-            let others: Vec<&Volume> =
-                others.iter().filter_map(|b| b.as_any().downcast_ref::<Iscsi>()).map(|i| &i.volume).collect();
-            windows::release(&me.volume, &others);
+        fn volume(b: &dyn Backend) -> Option<&Volume> {
+            b.as_any().downcast_ref::<Iscsi>().map(|i| &i.volume)
         }
-        #[cfg(not(windows))]
-        let _ = (backend, others);
+        if let Some(me) = volume(backend) {
+            let others: Vec<&Volume> = others.iter().filter_map(|b| volume(&**b)).collect();
+            windows::release(me, &others);
+        }
     }
 }
 
-/// One target as `volumes iscsi` lists it.
-/// A CHAP secret as the Windows initiator and TrueNAS take it; checked
-/// before a search too, where one they cannot take would only show as a
-/// refused login.
-fn chap_secret(s: &str) -> Result<(), String> {
-    if !(12..=16).contains(&s.len()) || !s.chars().all(|c| c.is_ascii_graphic()) {
-        return Err("nas_chap_secret must be 12 to 16 printable characters without spaces".into());
+/// What the Windows initiator and TrueNAS take. A search checks it too: there a bad one would only show as
+/// a refused login.
+fn check_secret(s: &str) -> Result<(), String> {
+    if (12..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_graphic()) {
+        return Ok(());
     }
-    Ok(())
+    Err("nas_chap_secret must be 12 to 16 printable characters without spaces".into())
 }
 
-/// A drive name from a target's name: its last part (TrueNAS's target
-/// name, after the IQN's colon).
+/// A drive name from the last part of a target's name.
 fn target_name(target: &str) -> Option<String> {
-    super::drive_name_from(target.rsplit([':', '.']).next().unwrap_or(target))
+    super::drive_name_from(target.rsplit([':', '.']).next()?)
 }
 
 fn candidate(f: find::Found) -> Candidate {
     let addresses = f.addresses.join(", ");
-    let name = target_name(&f.target);
-    match f.volume {
-        Ok((info, contents)) => {
-            let serial = info.serial.clone().filter(|s| !s.is_empty());
-            let blocked = if !info.block_size.is_power_of_two() || !(512..=4096).contains(&info.block_size) {
-                Some(format!("it has {}-byte blocks; cachedisk needs 512 to 4096", info.block_size))
-            } else if serial.is_none() {
-                Some("it has no serial number, which cachedisk finds it by".to_string())
-            } else if matches!(&contents, Contents::Other(w) if w.starts_with("too small")) {
-                Some("it is too small".to_string())
-            } else {
-                None
-            };
-            let mut pick = vec![("nas_target", f.target.clone())];
-            pick.extend(serial.clone().map(|s| ("nas_serial", s)));
-            Candidate {
-                pick,
-                named: f.target.clone(),
-                detail: format!(
-                    "{} {}, serial {}, at {addresses}",
-                    info.vendor,
-                    info.product,
-                    serial.as_deref().unwrap_or("?")
-                ),
-                title: f.target,
-                size: Some(info.size()),
-                sector: Some(info.block_size),
-                erases: match &contents {
-                    Contents::Other(what) => Some(format!("what it holds ({what})")),
-                    _ => None,
-                },
-                warnings: if info.unmap {
-                    Vec::new()
-                } else {
-                    vec!["not thin: deleted files will not free space on the NAS".to_string()]
-                },
-                contents: Ok(contents),
-                blocked,
-                volume: serial.map(|s| VolumeId { backend: KIND.name(), value: s }),
-                in_use_by: None,
-                name,
-            }
+    let mut c = Candidate {
+        name: target_name(&f.target),
+        pick: vec![("nas_target", f.target.clone())],
+        named: f.target.clone(),
+        title: f.target,
+        detail: format!("at {addresses}"),
+        size: None,
+        sector: None,
+        contents: Err(String::new()),
+        erases: None,
+        warnings: Vec::new(),
+        blocked: None,
+        volume: None,
+        in_use_by: None,
+    };
+    let (info, contents) = match f.volume {
+        Ok(volume) => volume,
+        Err(e) => {
+            c.blocked = Some(e.clone());
+            c.contents = Err(e);
+            return c;
         }
-        Err(e) => Candidate {
-            name,
-            pick: vec![("nas_target", f.target.clone())],
-            named: f.target.clone(),
-            title: f.target,
-            detail: format!("at {addresses}"),
-            size: None,
-            sector: None,
-            contents: Err(e.clone()),
-            erases: None,
-            warnings: Vec::new(),
-            blocked: Some(e),
-            volume: None,
-            in_use_by: None,
-        },
+    };
+    let serial = info.serial.as_deref().filter(|s| !s.is_empty());
+    let shown = serial.unwrap_or("?");
+    c.detail = format!("{} {}, serial {shown}, at {addresses}", info.vendor, info.product);
+    c.size = Some(info.size());
+    c.sector = Some(info.block_size);
+    let other = match &contents {
+        Contents::Other(what) => Some(what),
+        _ => None,
+    };
+    c.erases = other.map(|what| format!("what it holds ({what})"));
+    if !info.unmap {
+        c.warnings.push("not thin: deleted files will not free space on the NAS".into());
     }
+    c.blocked = if !usable_blocks(info.block_size) {
+        Some(format!("it has {}-byte blocks; cachedisk needs 512 to 4096", info.block_size))
+    } else if serial.is_none() {
+        Some("it has no serial number, which cachedisk finds it by".into())
+    } else if other.is_some_and(|what| what.starts_with("too small")) {
+        Some("it is too small".into())
+    } else {
+        None
+    };
+    c.pick.extend(serial.map(|s| ("nas_serial", s.into())));
+    c.volume = serial.map(volume_id);
+    c.contents = Ok(contents);
+    c
 }
 
 /// A NAS volume picked for a new drive.
 #[derive(Debug)]
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 struct Picked {
-    /// `address[:port]`, as the request gives it (the settings check it).
+    /// `address[:port]`, not checked: the settings check it.
     portal: String,
     target: String,
-    /// The volume's SCSI serial number, as nas-find showed it: setup checks
-    /// that the target's disk has it.
     serial: String,
-    /// One-way CHAP: our CHAP name and the target's secret.
+    /// Our CHAP name and the target's secret.
     chap: Option<(String, String)>,
 }
 
@@ -527,46 +453,43 @@ impl Pick for Picked {
     }
 
     fn id(&self) -> VolumeId {
-        VolumeId { backend: KIND.name(), value: self.serial.clone() }
+        volume_id(&self.serial)
     }
 
     fn settings(&self, dir: &Path, name: &str) -> PickSettings {
-        let mut lines =
-            format!("nas_serial = {}\nnas_target = {}\nnas_portal = {}\n", self.serial, self.target, self.portal);
-        let mut files = Vec::new();
-        if let Some((user, secret)) = &self.chap {
+        let Picked { portal, target, serial, chap } = self;
+        let mut s = PickSettings {
+            lines: format!("nas_serial = {serial}\nnas_target = {target}\nnas_portal = {portal}\n"),
+            files: Vec::new(),
+        };
+        if let Some((user, secret)) = chap {
             let file = dir.join(format!("{name}-nas-chap.txt"));
-            lines += &format!("nas_chap_user = {user}\nnas_chap_secret_file = {}\n", file.display());
-            files.push((file, secret.clone()));
+            s.lines += &format!("nas_chap_user = {user}\nnas_chap_secret_file = {}\n", file.display());
+            s.files.push((file, secret.clone()));
         }
-        PickSettings { lines, files }
+        s
     }
 
+    #[cfg(windows)]
     fn start(&self) -> Result<(), String> {
-        #[cfg(windows)]
-        return windows::start_initiator();
-        #[cfg(not(windows))]
-        Ok(())
+        windows::start_initiator()
     }
 
-    /// On Windows: logs in and waits for the disk. On Linux and macOS the
-    /// login comes with opening the volume, right after.
+    #[cfg(windows)]
     fn reach(&self, _: &Reach, undo: &mut Vec<UndoStep>) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            let (address, port) = portal(&self.portal)?;
-            let chap = self.chap.as_ref().map(|(u, s)| (u.as_str(), s.as_bytes()));
-            if let Some(id) = windows::log_in(&self.target, &address, port, chap)? {
-                undo.push(Box::new(move || windows::log_out(&id)));
-            }
-            windows::wait_for_disk(&self.serial)
+        let (address, port) = portal(&self.portal)?;
+        let chap = self.chap.as_ref().map(|(user, secret)| (user.as_str(), secret.as_bytes()));
+        if let Some(id) = windows::log_in(&self.target, &address, port, chap)? {
+            undo.push(Box::new(move || windows::log_out(&id)));
         }
-        #[cfg(not(windows))]
-        {
-            let _ = undo;
-            crate::setup::step(&format!("Logging in to {} on the NAS", self.target));
-            Ok(())
-        }
+        windows::wait_for_disk(&self.serial)
+    }
+
+    /// The login itself comes with opening the volume, right after.
+    #[cfg(not(windows))]
+    fn reach(&self, _: &Reach, _: &mut Vec<UndoStep>) -> Result<(), String> {
+        crate::setup::step(&format!("Logging in to {} on the NAS", self.target));
+        Ok(())
     }
 }
 

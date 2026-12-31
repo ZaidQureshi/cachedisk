@@ -1,24 +1,19 @@
-//! The status file: what `serve` (or the service) is doing, rewritten every
-//! second through a temporary file, for `cachedisk status`, `cachedisk stop`,
-//! the cachedisk app and scripts. One `key = value` per line; numbers also
-//! appear raw (keys ending in `_bytes`, `_unix` for Unix seconds and
-//! `_unix_ms` for Unix milliseconds) beside the text meant for people, and
-//! so do the details of the prefetch job (`prefetch_*`) beside its
-//! `prefetch` line. It holds no secrets, and every user of the computer may
-//! read it (on Windows too, where the folder it is in is for administrators
-//! only).
+//! The status file: what a serve is doing, for `cachedisk status`, the app and scripts, which may be any user's.
+//! It has one `key = value` per line. Numbers for scripts have keys ending in `_bytes`, `_unix` (seconds) or
+//! `_unix_ms`; the other lines are for people.
 
-use crate::admin::{fmt_size, parse_args};
+use crate::admin::{fmt_size, parse_switches};
 use crate::config::Config;
 use crate::json::{self, obj};
 use cachedisk_engine::format::LINE_SIZE;
 use cachedisk_engine::{LinkState, LinkStatus, Stats};
 use std::collections::{BTreeMap, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::fmt::Display;
+use std::io;
+use std::path::{absolute, Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// What serve is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Starting,
@@ -42,131 +37,157 @@ impl State {
     }
 }
 
-/// Seconds since the Unix epoch.
+fn since_epoch(t: SystemTime) -> Duration {
+    t.duration_since(UNIX_EPOCH).unwrap_or_default()
+}
+
 pub fn unix(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    since_epoch(t).as_secs()
 }
 
-/// Milliseconds since the Unix epoch: refusals and detaches are matched
-/// to the request that `cachedisk stop` or `detach` made, which can come
-/// within the same second as an earlier one.
+/// What tells whether a refusal or a detach came after the request: both can fall in one second.
 pub fn unix_ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    since_epoch(t).as_millis() as u64
 }
 
-/// Whether a status line is only for scripts: one of the raw numbers, or a
-/// detail of the prefetch job.
+/// Whether a line is only for scripts.
 fn is_raw(line: &str) -> bool {
     let key = line.split(" = ").next().unwrap_or("").trim();
     is_raw_key(key) || key.starts_with("prefetch_")
 }
 
-/// Whether a status key is one of the raw numbers for scripts.
 pub fn is_raw_key(key: &str) -> bool {
-    key.ends_with("_bytes") || key.ends_with("_unix") || key.ends_with("_unix_ms")
+    ["_bytes", "_unix", "_unix_ms"].iter().any(|end| key.ends_with(end))
 }
 
-/// `2026-12-11 14:40:12 UTC`.
-pub fn fmt_time(t: SystemTime) -> String {
-    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let (date, secs) = civil(d.as_secs());
-    format!("{date} {:02}:{:02}:{:02} UTC", secs / 3600, secs / 60 % 60, secs % 60)
-}
-
-/// `2026-12-11 14:40:12.123Z`, for the service's log lines.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn fmt_log_time(t: SystemTime) -> String {
-    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-    let (date, secs) = civil(d.as_secs());
-    format!("{date} {:02}:{:02}:{:02}.{:03}Z", secs / 3600, secs / 60 % 60, secs % 60, d.subsec_millis())
-}
-
-/// The date of a Unix time and the seconds into that day.
-fn civil(t: u64) -> (String, u64) {
-    let (days, secs) = ((t / 86_400) as i64, t % 86_400);
-    // Howard Hinnant's days_from_civil, inverted.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
+/// `2026-12-11 14:40:12`, in UTC.
+fn date_time(t: SystemTime) -> String {
+    let t = unix(t);
+    // Howard Hinnant's civil_from_days: years start in March, in eras of 400 years.
+    let z = (t / 86_400) as i64 + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    (format!("{year:04}-{month:02}-{day:02}"), secs)
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}", t / 3600 % 24, t / 60 % 60, t % 60)
 }
 
-/// The last warning or error logged, for the status file.
-static LAST_PROBLEM: Mutex<Option<(SystemTime, String)>> = Mutex::new(None);
+pub fn fmt_time(t: SystemTime) -> String {
+    date_time(t) + " UTC"
+}
 
-/// Remembers a warning or error line for the status file.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn fmt_log_time(t: SystemTime) -> String {
+    format!("{}.{:03}Z", date_time(t), since_epoch(t).subsec_millis())
+}
+
+pub(crate) fn mib(b: u64) -> String {
+    format!("{:.1} MiB", b as f64 / (1 << 20) as f64)
+}
+
+/// The last warning or error logged.
+fn last_problem() -> MutexGuard<'static, Option<(SystemTime, String)>> {
+    static LAST: Mutex<Option<(SystemTime, String)>> = Mutex::new(None);
+    LAST.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes a warning or error line of the log for the status file.
 pub fn note_problem(line: &str) {
-    // Log lines start with the seconds since start and the level.
+    // Without the seconds since the start that log lines begin with.
     let text = line.trim_start().split_once(' ').map_or(line, |(_, rest)| rest).trim();
-    *LAST_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()) = Some((SystemTime::now(), text.to_string()));
+    *last_problem() = Some((SystemTime::now(), text.into()));
 }
 
-fn last_problem() -> Option<(SystemTime, String)> {
-    LAST_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).clone()
+/// Counters as they were over the last `span`.
+struct Window<const N: usize> {
+    span: Duration,
+    seen: VecDeque<(Instant, [u64; N])>,
 }
 
-fn mib(b: u64) -> String {
-    format!("{:.1} MiB", b as f64 / (1u64 << 20) as f64)
+impl<const N: usize> Window<N> {
+    fn new(secs: u64) -> Self {
+        Window { span: Duration::from_secs(secs), seen: VecDeque::new() }
+    }
+
+    fn push(&mut self, now: Instant, counters: [u64; N]) {
+        self.seen.push_back((now, counters));
+        while self.seen.len() > 2 && now - self.seen[1].0 >= self.span {
+            self.seen.pop_front();
+        }
+    }
+
+    /// What the counters grew by, and in how many seconds.
+    fn growth(&self) -> ([u64; N], f64) {
+        let (Some(a), Some(b)) = (self.seen.front(), self.seen.back()) else { return ([0; N], 0.0) };
+        (std::array::from_fn(|i| b.1[i] - a.1[i]), (b.0 - a.0).as_secs_f64())
+    }
+}
+
+/// The text of the file.
+struct Lines(String);
+
+impl Lines {
+    fn add(&mut self, key: &str, value: impl Display) {
+        self.0 += &format!("{key} = {}\n", value.to_string().replace(['\r', '\n'], " "));
+    }
+
+    fn time(&mut self, key: &str, t: SystemTime) {
+        self.add(key, fmt_time(t));
+        self.add(&format!("{key}_unix"), unix(t));
+    }
 }
 
 /// Keeps the status of one serve and writes it out.
 pub struct StatusFile {
     path: PathBuf,
     name: String,
-    /// The configuration file and the cache, for the app: on Windows only
-    /// administrators can read the configuration.
-    config: PathBuf,
-    cache_path: PathBuf,
-    /// The volume (no secrets), so that the app can tell which volumes are
-    /// in use here: the backend's name, the volume's ID within it, and the
-    /// backend's own settings ([`crate::backend::Backend::facts`]).
-    backend: &'static str,
-    volume: String,
-    volume_about: String,
-    facts: Vec<(&'static str, String)>,
-    /// What the backend calls the volume and where it is, for the lines
-    /// written in words.
+    /// The lines that say what is served, from where. No secrets: on Windows only administrators can read the
+    /// configuration.
+    about: Vec<(&'static str, String)>,
     noun: &'static str,
     place: &'static str,
     state: State,
     since: SystemTime,
-    /// Written back bytes over time (for the rate over the last 10 s), and
-    /// read bytes and those from the SSD (for the hit rate over a minute).
-    wb: VecDeque<(Instant, u64)>,
-    reads: VecDeque<(Instant, u64, u64)>,
+    written_back: Window<1>,
+    /// Bytes read, and those of them from the SSD.
+    reads: Window<2>,
     stop_refused: Option<(SystemTime, String)>,
     detached: Option<SystemTime>,
     error: Option<String>,
     drive: String,
-    /// More `key = value` lines (prefetch).
     extra: Vec<(String, String)>,
     last_write: Option<Instant>,
     warned: bool,
 }
 
 impl StatusFile {
+    /// Writes the file too.
     pub fn new(cfg: &Config) -> StatusFile {
+        let full = |p: &Path| absolute(p).unwrap_or_else(|_| p.into()).to_string_lossy().into_owned();
+        let (backend, noun, place) = (&cfg.backend, cfg.backend.noun(), cfg.backend.place());
+        let mut about = vec![
+            ("config", full(&cfg.file)),
+            ("cache_path", full(&cfg.cache_path)),
+            ("backend", backend.kind().name().into()),
+            ("volume", backend.id().value),
+            ("volume_about", backend.describe()),
+            ("noun", noun.into()),
+            ("place", place.into()),
+        ];
+        about.extend(backend.facts());
         let mut s = StatusFile {
             path: cfg.status_path.clone(),
             name: cfg.name.clone(),
-            config: std::path::absolute(&cfg.file).unwrap_or_else(|_| cfg.file.clone()),
-            cache_path: std::path::absolute(&cfg.cache_path).unwrap_or_else(|_| cfg.cache_path.clone()),
-            backend: cfg.backend.kind().name(),
-            volume: cfg.backend.id().value,
-            volume_about: cfg.backend.describe(),
-            facts: cfg.backend.facts(),
-            noun: cfg.backend.noun(),
-            place: cfg.backend.place(),
+            about,
+            noun,
+            place,
             state: State::Starting,
             since: SystemTime::now(),
-            wb: VecDeque::new(),
-            reads: VecDeque::new(),
+            written_back: Window::new(10),
+            reads: Window::new(60),
             stop_refused: None,
             detached: None,
             error: None,
@@ -175,7 +196,7 @@ impl StatusFile {
             last_write: None,
             warned: false,
         };
-        s.write(None, None);
+        s.write(None);
         s
     }
 
@@ -183,280 +204,212 @@ impl StatusFile {
         self.state
     }
 
-    /// Moves to a new state and writes the file at once.
+    /// Writes the file at once.
     pub fn set_state(&mut self, state: State, stats: Option<(&Stats, &LinkStatus)>) {
         if state != self.state {
             self.state = state;
             self.since = SystemTime::now();
         }
-        self.write(stats.map(|s| s.0), stats.map(|s| s.1));
+        self.write(stats);
     }
 
-    /// What the host says about the drive ("logged in, disk 5", "-").
+    /// What the host says about the drive; "-" for nothing. This and the setters below show with the next tick
+    /// or state.
     pub fn set_drive(&mut self, drive: &str) {
-        self.drive = drive.to_string();
+        self.drive = drive.into();
     }
 
-    /// More lines for the file (prefetch progress); written with the next
-    /// tick or state.
     pub fn set_extra(&mut self, lines: Vec<(String, String)>) {
         self.extra = lines;
     }
 
-    /// A stop or detach was refused; written with the next tick or state.
     pub fn stop_refused(&mut self, why: &str) {
-        self.stop_refused = Some((SystemTime::now(), why.to_string()));
+        self.stop_refused = Some((SystemTime::now(), why.into()));
         self.last_write = None;
     }
 
-    /// A detach finished: everything is on the NAS and the volume is
-    /// released.
     pub fn set_detached(&mut self) {
         self.detached = Some(SystemTime::now());
     }
 
     pub fn set_error(&mut self, error: &str) {
-        self.error = Some(error.to_string());
+        self.error = Some(error.into());
     }
 
-    /// Rewrites the file if a second has passed since the last time.
+    /// Writes the file if that is a second ago.
     pub fn tick(&mut self, stats: &Stats, link: &LinkStatus) {
         let now = Instant::now();
-        self.wb.push_back((now, stats.wb_bytes));
-        self.reads.push_back((now, stats.read_bytes, stats.hit_bytes));
-        while self.wb.len() > 2 && now - self.wb[1].0 >= Duration::from_secs(10) {
-            self.wb.pop_front();
-        }
-        while self.reads.len() > 2 && now - self.reads[1].0 >= Duration::from_secs(60) {
-            self.reads.pop_front();
-        }
-        let due = match self.last_write {
-            Some(t) => now - t >= Duration::from_secs(1),
-            None => true,
-        };
-        if due {
-            self.write(Some(stats), Some(link));
+        self.written_back.push(now, [stats.wb_bytes]);
+        self.reads.push(now, [stats.read_bytes, stats.hit_bytes]);
+        if !self.last_write.is_some_and(|t| now - t < Duration::from_secs(1)) {
+            self.write(Some((stats, link)));
         }
     }
 
-    fn write(&mut self, stats: Option<&Stats>, link: Option<&LinkStatus>) {
+    fn write(&mut self, stats: Option<(&Stats, &LinkStatus)>) {
         self.last_write = Some(Instant::now());
-        let text = self.render(stats, link, SystemTime::now());
-        if let Err(e) = replace_file(&self.path, &text) {
-            if !self.warned {
-                self.warned = true;
+        if let Err(e) = replace_file(&self.path, &self.render(stats)) {
+            if !std::mem::replace(&mut self.warned, true) {
                 iscsi_target::warn!("cannot write the status file {}: {e}", self.path.display());
             }
         }
     }
 
-    fn render(&self, stats: Option<&Stats>, link: Option<&LinkStatus>, now: SystemTime) -> String {
-        let mut s = String::from("# cachedisk status, rewritten every second while serve runs\n");
-        let mut kv = |k: &str, v: &str| {
-            s += k;
-            s += " = ";
-            s += &v.replace(['\r', '\n'], " ");
-            s += "\n";
-        };
-        kv("name", &self.name);
-        let state = match self.state {
-            State::WaitingForNas => format!("waiting for the {}", self.noun),
-            s => s.as_str().to_string(),
-        };
-        kv("state", &state);
-        kv("state_since", &fmt_time(self.since));
-        kv("state_since_unix", &unix(self.since).to_string());
-        kv("pid", &std::process::id().to_string());
-        kv("version", env!("CARGO_PKG_VERSION"));
-        kv("updated", &fmt_time(now));
-        kv("updated_unix", &unix(now).to_string());
-        kv("config", &self.config.to_string_lossy());
-        kv("cache_path", &self.cache_path.to_string_lossy());
-        kv("backend", self.backend);
-        kv("volume", &self.volume);
-        // The volume in words, for the app's lines about the drive.
-        kv("volume_about", &self.volume_about);
-        kv("noun", self.noun);
-        kv("place", self.place);
-        for (k, v) in &self.facts {
-            kv(k, v);
+    fn render(&self, stats: Option<(&Stats, &LinkStatus)>) -> String {
+        let mut l = Lines("# cachedisk status, rewritten every second while serve runs\n".into());
+        l.add("name", &self.name);
+        match self.state {
+            State::WaitingForNas => l.add("state", format!("waiting for the {}", self.noun)),
+            s => l.add("state", s.as_str()),
         }
-        if let Some(l) = link {
-            let nas = match l.state {
-                LinkState::Up => "up".to_string(),
-                LinkState::Down => format!("down for {:.0} s ({})", l.duration.as_secs_f64(), l.reason),
-                LinkState::Fenced => format!("fenced ({})", l.reason),
-            };
-            kv("nas", &nas);
-            kv("nas_outages", &l.outages.to_string());
+        l.time("state_since", self.since);
+        l.add("pid", std::process::id());
+        l.add("version", env!("CARGO_PKG_VERSION"));
+        l.time("updated", SystemTime::now());
+        for (k, v) in &self.about {
+            l.add(k, v);
         }
-        kv("drive", &self.drive);
-        if let Some(st) = stats {
-            let (size, filled) = (st.index.slots * LINE_SIZE, st.index.used * LINE_SIZE);
-            if size > 0 {
-                kv("cache", &format!("{}, {:.1}% filled", fmt_size(size), filled as f64 * 100.0 / size as f64));
-            }
-            kv("cache_size_bytes", &size.to_string());
-            kv("cache_filled_bytes", &filled.to_string());
-            let log = &st.log;
-            if log.size > 0 {
-                kv(
-                    "log",
-                    &format!(
-                        "{} of {} used ({:.1}%), {} not yet sent",
-                        mib(log.used),
-                        mib(log.size),
-                        log.used as f64 * 100.0 / log.size as f64,
-                        mib(log.unsent)
-                    ),
-                );
-            } else {
-                kv("log", "none (write-through)");
-            }
-            kv("log_size_bytes", &log.size.to_string());
-            kv("log_used_bytes", &log.used.to_string());
-            kv("log_unsent_bytes", &log.unsent.to_string());
-            let rate = match (self.wb.front(), self.wb.back()) {
-                (Some(a), Some(b)) if b.0 > a.0 => (b.1 - a.1) as f64 / (b.0 - a.0).as_secs_f64(),
-                _ => 0.0,
+        if let Some((_, link)) = stats {
+            let nas = match link.state {
+                LinkState::Up => "up".into(),
+                LinkState::Down => format!("down for {:.0} s ({})", link.duration.as_secs_f64(), link.reason),
+                LinkState::Fenced => format!("fenced ({})", link.reason),
             };
-            kv("writeback", &format!("{}/s over the last 10 s, {} in all", mib(rate as u64), mib(st.wb_bytes)));
-            kv("writeback_per_second_bytes", &(rate as u64).to_string());
-            kv("written_back_bytes", &st.wb_bytes.to_string());
-            let (read, hit) = match (self.reads.front(), self.reads.back()) {
-                (Some(a), Some(b)) => (b.1 - a.1, b.2 - a.2),
-                _ => (0, 0),
-            };
-            if read > 0 {
-                kv(
-                    "reads",
-                    &format!(
-                        "{:.1}% from the SSD over the last minute ({} read)",
-                        hit as f64 * 100.0 / read as f64,
-                        mib(read)
-                    ),
-                );
-            } else {
-                kv("reads", "none in the last minute");
-            }
-            kv("reads_last_minute_bytes", &read.to_string());
-            kv("reads_from_ssd_last_minute_bytes", &hit.to_string());
-            if self.state == State::Detaching {
-                kv("detach_left", &mib(log.used));
-                kv("detach_left_bytes", &log.used.to_string());
-            }
+            l.add("nas", nas);
+            l.add("nas_outages", link.outages);
+        }
+        l.add("drive", &self.drive);
+        if let Some((stats, _)) = stats {
+            self.render_stats(&mut l, stats);
         }
         for (k, v) in &self.extra {
-            kv(k, v);
+            l.add(k, v);
         }
-        if let Some((t, p)) = last_problem() {
-            kv("last_problem", &format!("{}: {p}", fmt_time(t)));
+        if let Some((t, problem)) = &*last_problem() {
+            l.add("last_problem", format!("{}: {problem}", fmt_time(*t)));
         }
         if let Some((t, why)) = &self.stop_refused {
-            kv("stop_refused", &format!("{}: {why}", fmt_time(*t)));
-            kv("stop_refused_unix_ms", &unix_ms(*t).to_string());
+            l.add("stop_refused", format!("{}: {why}", fmt_time(*t)));
+            l.add("stop_refused_unix_ms", unix_ms(*t));
         }
         if let Some(t) = self.detached {
-            kv(
-                "detached",
-                &format!("{}: everything is on the {}, and the volume is released", fmt_time(t), self.place),
-            );
-            kv("detached_unix_ms", &unix_ms(t).to_string());
+            let how = format!("{}: everything is on the {}, and the volume is released", fmt_time(t), self.place);
+            l.add("detached", how);
+            l.add("detached_unix_ms", unix_ms(t));
         }
         if let Some(e) = &self.error {
-            kv("error", e);
+            l.add("error", e);
         }
-        s
+        l.0
+    }
+
+    fn render_stats(&self, l: &mut Lines, st: &Stats) {
+        let percent = |part: u64, all: u64| part as f64 * 100.0 / all as f64;
+        let (size, filled) = (st.index.slots * LINE_SIZE, st.index.used * LINE_SIZE);
+        if size > 0 {
+            l.add("cache", format!("{}, {:.1}% filled", fmt_size(size), percent(filled, size)));
+        }
+        l.add("cache_size_bytes", size);
+        l.add("cache_filled_bytes", filled);
+        let log = &st.log;
+        if log.size > 0 {
+            let (used, size, unsent) = (mib(log.used), mib(log.size), mib(log.unsent));
+            let full = percent(log.used, log.size);
+            l.add("log", format!("{used} of {size} used ({full:.1}%), {unsent} not yet sent"));
+        } else {
+            l.add("log", "none (write-through)");
+        }
+        l.add("log_size_bytes", log.size);
+        l.add("log_used_bytes", log.used);
+        l.add("log_unsent_bytes", log.unsent);
+        let ([sent], secs) = self.written_back.growth();
+        let rate = if secs > 0.0 { (sent as f64 / secs) as u64 } else { 0 };
+        l.add("writeback", format!("{}/s over the last 10 s, {} in all", mib(rate), mib(st.wb_bytes)));
+        l.add("writeback_per_second_bytes", rate);
+        l.add("written_back_bytes", st.wb_bytes);
+        let ([read, hit], _) = self.reads.growth();
+        if read > 0 {
+            let from_ssd = percent(hit, read);
+            l.add("reads", format!("{from_ssd:.1}% from the SSD over the last minute ({} read)", mib(read)));
+        } else {
+            l.add("reads", "none in the last minute");
+        }
+        l.add("reads_last_minute_bytes", read);
+        l.add("reads_from_ssd_last_minute_bytes", hit);
+        if self.state == State::Detaching {
+            l.add("detach_left", mib(log.used));
+            l.add("detach_left_bytes", log.used);
+        }
     }
 }
 
-/// Writes `path` through a temporary file, so readers never see half of it.
-/// On Windows the file gets its own permissions: SYSTEM, Administrators and
-/// its owner may change it, and every signed-in user may read it.
-fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+/// Goes on for a moment while it fails: on Windows a file that another program has open cannot be replaced, nor
+/// one that is being replaced be read.
+fn persist<T>(tries: u32, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..tries {
+        match f() {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(20)),
+            done => return done,
+        }
+    }
+    f()
+}
+
+/// Through a temporary file, so that readers never see half of it.
+fn replace_file(path: &Path, text: &str) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
     #[cfg(windows)]
     {
         use std::io::Write as _;
-        // A new file takes the permissions it is created with; one left by
-        // a crash would keep its own.
+        // Every user may read the file, though its folder is for administrators only. That is set when a file is
+        // created, so one that a crash left has to go.
         match std::fs::remove_file(&tmp) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let mut f = cachedisk_engine::win::create_readable_file(&tmp)?;
-        f.write_all(text.as_bytes())?;
+        cachedisk_engine::win::create_readable_file(Path::new(&tmp))?.write_all(text.as_bytes())?;
     }
     #[cfg(not(windows))]
     std::fs::write(&tmp, text)?;
-    // A reader can hold the file open for a moment (Windows refuses the
-    // rename then).
-    let mut tries = 0;
-    loop {
-        match std::fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(_) if tries < 5 => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(e),
-        }
-    }
+    persist(5, || std::fs::rename(&tmp, path))
 }
 
-/// The status file's keys and values.
 pub fn read_status(path: &Path) -> Result<BTreeMap<String, String>, String> {
-    let mut tries = 0;
-    let text = loop {
-        match std::fs::read_to_string(path) {
-            Ok(t) => break t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(format!("no status file at {} (serve has not run with this configuration)", path.display()))
-            }
-            Err(_) if tries < 10 => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    let text = persist(10, || std::fs::read_to_string(path)).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => {
+            format!("no status file at {} (serve has not run with this configuration)", path.display())
         }
-    };
+        _ => format!("cannot read {}: {e}", path.display()),
+    })?;
     Ok(parse_status(&text))
 }
 
 pub fn parse_status(text: &str) -> BTreeMap<String, String> {
     text.lines()
         .filter(|l| !l.trim_start().starts_with('#'))
-        .filter_map(|l| l.split_once(" = ").map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+        .filter_map(|l| l.split_once(" = "))
+        .map(|(k, v)| (k.trim().into(), v.trim().into()))
         .collect()
 }
 
-/// Seconds since the status file was last written, if it says.
+/// Seconds since the file was written, if it says.
 pub fn age(st: &BTreeMap<String, String>) -> Option<u64> {
-    let t: u64 = st.get("updated_unix")?.parse().ok()?;
-    Some(unix(SystemTime::now()).saturating_sub(t))
+    let written: u64 = st.get("updated_unix")?.parse().ok()?;
+    Some(unix(SystemTime::now()).saturating_sub(written))
 }
 
-/// `cachedisk status`: prints the status file, and says whether it is fresh.
 pub fn status(args: &[String]) -> Result<(), String> {
-    let mut as_json = false;
-    let cfg = parse_args(args, |a, _| {
-        as_json |= a == "--json";
-        Ok(a == "--json")
-    })?;
+    let (cfg, [as_json]) = parse_switches(args, ["--json"])?;
     if as_json {
-        let (st, error) = match read_status(&cfg.status_path) {
-            Ok(st) => (Some(st), None),
-            Err(e) => (None, Some(e)),
-        };
+        let st = read_status(&cfg.status_path);
         let out = obj()
             .add("name", cfg.name.as_str())
             .add("config", cfg.file.as_path())
             .add("status_path", cfg.status_path.as_path())
-            .add("status", st.as_ref().map(json::status_object))
-            .add("status_error", error)
-            .add("status_age_seconds", st.as_ref().and_then(age));
+            .add("status", st.as_ref().ok().map(json::status_object))
+            .add("status_error", st.as_ref().err().cloned())
+            .add("status_age_seconds", st.as_ref().ok().and_then(age));
         print!("{}", out.pretty());
         return Ok(());
     }
@@ -465,16 +418,19 @@ pub fn status(args: &[String]) -> Result<(), String> {
         println!("service = {s}");
     }
     let st = read_status(&cfg.status_path)?;
+    // As it stands in the file: the lines are in an order for people.
     let text = std::fs::read_to_string(&cfg.status_path).unwrap_or_default();
     for line in text.lines().filter(|l| !l.starts_with('#') && !is_raw(l)) {
         println!("{line}");
     }
-    match (st.get("state").map(String::as_str), age(&st)) {
-        (Some("stopped"), _) => {}
-        (_, Some(a)) if a > 5 => {
+    if st.get("state").is_some_and(|s| s == "stopped") {
+        return Ok(());
+    }
+    match age(&st) {
+        Some(a) if a > 5 => {
             println!("(this was written {a} s ago and not since: serve is not running, or is stuck)")
         }
-        (_, None) => println!("(the file does not say when it was written)"),
+        None => println!("(the file does not say when it was written)"),
         _ => {}
     }
     Ok(())

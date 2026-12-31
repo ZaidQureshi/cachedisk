@@ -1,15 +1,6 @@
-//! `cachedisk backend-check`: tests the volume a drive's settings name,
-//! through its backend, against what the engine relies on (the contract at
-//! the top of [`crate::backend`]), as far as a program can: its sizes, that
-//! reads and writes land where they should (the first and the last sector
-//! too), many threads at once, flushes, opening it again and trims; with
-//! `--outage`, that it fails and comes back when the person cuts it off and
-//! brings it back. Whoever writes a backend runs it until it passes.
-//!
-//! It writes to the volume, so it refuses one that holds anything unless
-//! told that its data may go, and writes zeros where it wrote at the end. What it
-//! cannot test is rule 3 itself, that a flushed write survives a power cut
-//! of the volume: it only flags flushes too fast to have reached a disk.
+//! `cachedisk backend-check`: tests a volume, through its backend, against the rules at the top of
+//! [`crate::backend`], as far as a program can. It cannot test that a flushed write survives a power cut:
+//! it only flags flushes too fast to have reached a disk.
 
 use super::{contents_of, Contents, OpenOptions};
 use crate::admin::{self, fmt_size};
@@ -27,42 +18,33 @@ const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
 /// The bytes each stamp covers: the smallest sector there is.
 const UNIT: u64 = 512;
-/// The smallest volume the checks fit on.
 const MIN_SIZE: u64 = 16 * MIB;
-/// What each unit a check writes starts with.
 const MAGIC: [u8; 8] = *b"cdcheck1";
-/// What a read's buffer holds before the read: a read that leaves part of
-/// it alone shows up.
+/// Fills a buffer before a read: what the read leaves alone shows up.
 const CANARY: u8 = 0xA5;
-/// Threads of the check of many threads at once.
-const THREADS: usize = 16;
-/// Rounds of writes of each of those threads.
-const ROUNDS: usize = 4;
+const THREADS: u64 = 16;
+const ROUNDS: u64 = 4;
+
+// Where the checks write, without overlap: 16 stretches of 256 KiB, one per thread, and one they share;
+// the flushes; the outage; then at `Checker::middle` 2 MiB and a write from an unaligned buffer, 5 MiB
+// further 2 MiB to trim, and the last MiB of the volume.
+const STRETCH: u64 = 256 * KIB;
+const THREADS_AT: u64 = 2 * MIB;
+const FLUSHES_AT: u64 = 7 * MIB;
+const OUTAGE_AT: u64 = 7 * MIB + 512 * KIB;
 
 pub(crate) fn backend_check(args: &[String]) -> Result<(), String> {
-    let (mut yes, mut outage, mut any_bus) = (false, false, false);
-    let cfg = admin::parse_args(args, |a, _| {
-        match a {
-            "--yes-destroy-data" => yes = true,
-            "--outage" => outage = true,
-            "--any-bus" => any_bus = true,
-            _ => return Ok(false),
-        }
-        Ok(true)
-    })?;
+    let (cfg, [yes, outage, any_bus]) =
+        admin::parse_switches(args, ["--yes-destroy-data", "--outage", "--any-bus"])?;
     let _lock = lock::lock_volume(&cfg)?;
-    let backend = cfg.backend.clone();
-    let how = OpenOptions { any_bus };
-    let (vol, desc) = backend.open(how)?;
-    println!("{}: {desc}", admin::noun_line(&cfg));
-    let open = || backend.open(how).map(|(s, _)| s);
+    let backend = &cfg.backend;
+    let vol = admin::open_shown(&cfg, any_bus)?;
+    let open = || backend.open(OpenOptions { any_bus }).map(|(s, _)| s);
     let mut say = |f: &Finding| {
         println!("{:<8} {}: {}", f.level.word(), f.check, f.text);
         let _ = io::stdout().flush();
     };
-    let mut nonce = [0u8; 8];
-    iscsi_target::random::fill(&mut nonce).map_err(|e| format!("cannot get random bytes: {e}"))?;
-    let mut ch = Checker::new(vol, &open, u64::from_le_bytes(nonce), &mut say);
+    let mut ch = Checker::new(vol, &open, u64::from_le_bytes(admin::random()?), &mut say);
     if ch.sizes_step() {
         match ch.contents()? {
             Contents::Blank => println!("Its first and last MiB are blank."),
@@ -77,8 +59,7 @@ pub(crate) fn backend_check(args: &[String]) -> Result<(), String> {
             other => println!("It {}: --yes-destroy-data, so it is written over.", held(&other)),
         }
         ch.run();
-        if outage && ch.findings.iter().all(|f| f.level != Level::Failed) {
-            // Serve's way to the volume: opened again after an outage.
+        if outage && ch.count(Level::Failed) == 0 {
             ch.close();
             match backend.device(None) {
                 Ok((dev, _)) => ch.outage_step(&*dev, &mut ask),
@@ -87,8 +68,7 @@ pub(crate) fn backend_check(args: &[String]) -> Result<(), String> {
         }
         ch.blank_step();
     }
-    let failed = ch.findings.iter().filter(|f| f.level == Level::Failed).count();
-    let warnings = ch.findings.iter().filter(|f| f.level == Level::Warning).count();
+    let failed = ch.count(Level::Failed);
     if failed > 0 {
         return Err(format!(
             "backend-check: {failed} check{} failed; the {} does not meet what cachedisk needs of a volume",
@@ -96,31 +76,25 @@ pub(crate) fn backend_check(args: &[String]) -> Result<(), String> {
             backend.noun()
         ));
     }
-    let left = if ch.blanked {
-        "Where it wrote, the volume holds zeros again: image-format prepares it for a drive."
-    } else {
-        "It holds test data now: image-format prepares it for a drive."
+    let warnings = match ch.count(Level::Warning) {
+        0 => String::new(),
+        1 => ", with a warning".into(),
+        n => format!(", with {n} warnings"),
     };
-    match warnings {
-        0 => println!("backend-check passed. {left}"),
-        1 => println!("backend-check passed, with a warning. {left}"),
-        n => println!("backend-check passed, with {n} warnings. {left}"),
-    }
+    let left = if ch.blanked { "Where it wrote, the volume holds zeros again" } else { "It holds test data now" };
+    println!("backend-check passed{warnings}. {left}: image-format prepares it for a drive.");
     if !outage {
         println!("With --outage it also asks you to cut the volume off and bring it back, and checks both.");
     }
     Ok(())
 }
 
-/// "holds cachedisk volume ...", "holds other data (...)".
 fn held(c: &Contents) -> String {
     match c {
-        Contents::Cachedisk(h) => format!(
-            "holds cachedisk volume {} ({:?}, {} virtual disk)",
-            h.image_uuid,
-            h.label,
-            fmt_size(h.virtual_size)
-        ),
+        Contents::Cachedisk(h) => {
+            let size = fmt_size(h.virtual_size);
+            format!("holds cachedisk volume {} ({:?}, {size} virtual disk)", h.image_uuid, h.label)
+        }
         other => other.describe(),
     }
 }
@@ -130,19 +104,17 @@ fn ask(text: &str) -> Result<(), String> {
     println!("\n{text}");
     print!("Press Enter once that is done: ");
     let _ = io::stdout().flush();
-    let mut line = String::new();
-    match io::stdin().lock().read_line(&mut line) {
+    match io::stdin().lock().read_line(&mut String::new()) {
         Ok(0) => Err("--outage needs someone to press Enter, and standard input is closed".into()),
         Ok(_) => Ok(()),
         Err(e) => Err(format!("cannot read standard input: {e}")),
     }
 }
 
-/// How a check came out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Level {
     Ok,
-    /// Something a program cannot tell is wrong, but often is.
+    /// What is often wrong, but a program cannot tell.
     Warning,
     Failed,
 }
@@ -157,7 +129,6 @@ impl Level {
     }
 }
 
-/// One check's outcome.
 #[derive(Clone, Debug)]
 pub(crate) struct Finding {
     pub level: Level,
@@ -165,130 +136,81 @@ pub(crate) struct Finding {
     pub text: String,
 }
 
-/// How long the outage check waits.
+/// How long the outage check waits: for errors after the cut, for the volume to open again once it is
+/// back, and then for a call made during the outage to return.
 pub(crate) struct Limits {
-    /// For errors after the volume was cut off.
     pub cut: Duration,
-    /// For the volume to open again once it is back.
     pub back: Duration,
-    /// For a call made during the outage to return once the volume is back.
     pub answer: Duration,
 }
 
-impl Default for Limits {
-    fn default() -> Limits {
-        Limits { cut: Duration::from_secs(60), back: Duration::from_secs(120), answer: Duration::from_secs(60) }
-    }
-}
-
-/// What a unit should read as.
+/// What a unit should read as; the number is a write's generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Expect {
-    /// What the write of this generation put there.
     Stamp(u64),
-    /// Zeros, or what that write put there: it was trimmed.
+    /// It was trimmed after that write.
     ZeroOr(u64),
 }
 
-/// Where each check writes, in a volume of `size` bytes (at least
-/// [`MIN_SIZE`]): none overlaps another.
-struct Layout {
-    /// 16 stretches of 256 KiB, one per thread, then 256 KiB the threads
-    /// share sector by sector.
-    threads: u64,
-    flush: u64,
-    outage: u64,
-    /// 2 MiB in the middle of the volume, then a write from a buffer that
-    /// is not aligned.
-    middle: u64,
-    /// 2 MiB, trimmed in parts.
-    trim: u64,
-    /// The last MiB.
-    last: u64,
+/// What each unit that was written should hold, by offset.
+type Model = BTreeMap<u64, Expect>;
+
+fn units(off: u64, len: u64) -> impl Iterator<Item = u64> {
+    (off..off + len).step_by(UNIT as usize)
 }
 
-fn layout(size: u64) -> Layout {
-    let middle = (size / 2 / MIB * MIB).max(8 * MIB);
-    Layout {
-        threads: 2 * MIB,
-        flush: 7 * MIB,
-        outage: 7 * MIB + 512 * KIB,
-        middle,
-        trim: middle + 5 * MIB,
-        last: size - MIB,
-    }
-}
-
-/// Fills `out` (whole units) with what a write of generation `gen` at
-/// `off` puts there: each unit starts with [`MAGIC`], the run's nonce, its
-/// own offset and the generation, then bytes that follow from those.
+/// Fills `out` with what write `gen` puts at `off`: each unit has the magic, the run's nonce, its own
+/// offset and the generation, then bytes that follow from those.
 fn stamp(nonce: u64, off: u64, gen: u64, out: &mut [u8]) {
-    for (i, u) in out.chunks_mut(UNIT as usize).enumerate() {
-        let at = off + i as u64 * UNIT;
+    for (u, at) in out.chunks_mut(UNIT as usize).zip((off..).step_by(UNIT as usize)) {
         u[..8].copy_from_slice(&MAGIC);
         u[8..16].copy_from_slice(&nonce.to_le_bytes());
         u[16..24].copy_from_slice(&at.to_le_bytes());
         u[24..32].copy_from_slice(&gen.to_le_bytes());
-        let mut x = (nonce ^ at.rotate_left(17) ^ gen.rotate_left(41)) | 1;
-        for c in u[32..].chunks_mut(8) {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            c.copy_from_slice(&x.to_le_bytes()[..c.len()]);
+        let mut rng = Rng((nonce ^ at.rotate_left(17) ^ gen.rotate_left(41)) | 1);
+        for c in u[32..].chunks_exact_mut(8) {
+            c.copy_from_slice(&rng.next().to_le_bytes());
         }
     }
 }
 
-/// What a unit at `at` holds, in words, when it is not what `want` says;
-/// `None` when it is.
+/// What the unit `got`, read at `at`, holds instead of what it should, in words.
 fn wrong(nonce: u64, at: u64, got: &[u8], want: Expect) -> Option<String> {
-    let mut b = [0u8; UNIT as usize];
-    let is = |g: u64, b: &mut [u8; UNIT as usize]| {
-        stamp(nonce, at, g, b);
-        got == &b[..]
+    let (gen, wanted) = match want {
+        Expect::Stamp(g) => (g, "the data written there"),
+        Expect::ZeroOr(g) => (g, "zeros or the data written there (it was trimmed)"),
     };
-    let zero = got.iter().all(|&x| x == 0);
-    let (fine, g) = match want {
-        Expect::Stamp(g) => (is(g, &mut b), g),
-        Expect::ZeroOr(g) => (zero || is(g, &mut b), g),
-    };
-    if fine {
+    let mut right = [0; UNIT as usize];
+    stamp(nonce, at, gen, &mut right);
+    let all = |b: u8| got.iter().all(|&x| x == b);
+    if got == right || (matches!(want, Expect::ZeroOr(_)) && all(0)) {
         return None;
     }
-    let num = |r: std::ops::Range<usize>| u64::from_le_bytes(got[r].try_into().unwrap());
-    let found = if zero {
-        "zeros".to_string()
-    } else if got.iter().all(|&x| x == CANARY) {
-        "what the buffer held before the read: the read did not fill it".to_string()
-    } else if got[..8] == MAGIC && num(8..16) == nonce {
-        let (off, gen) = (num(16..24), num(24..32));
-        if off != at {
-            format!("the data of a write to offset {off}")
-        } else if gen < g {
-            "the data of an earlier write there".to_string()
-        } else if gen > g {
-            "the data of a later write there".to_string()
-        } else {
-            "the right write's data, damaged".to_string()
-        }
-    } else if got[..8] == MAGIC {
-        "data an earlier backend-check left".to_string()
+    let num = |at: usize| u64::from_le_bytes(got[at..at + 8].try_into().unwrap());
+    let found = if all(0) {
+        "zeros"
+    } else if all(CANARY) {
+        "what the buffer held before the read: the read did not fill it"
+    } else if got[..8] != MAGIC {
+        "data no write of this check put there"
+    } else if num(8) != nonce {
+        "data an earlier backend-check left"
+    } else if num(16) != at {
+        &format!("the data of a write to offset {}", num(16))
+    } else if num(24) < gen {
+        "the data of an earlier write there"
+    } else if num(24) > gen {
+        "the data of a later write there"
     } else {
-        "data no write of this check put there".to_string()
-    };
-    let wanted = match want {
-        Expect::Stamp(_) => "the data written there",
-        Expect::ZeroOr(_) => "zeros or the data written there (it was trimmed)",
+        "the right write's data, damaged"
     };
     Some(format!("the 512 bytes at offset {at} hold {found}, not {wanted}"))
 }
 
-/// Compares `got`, read at `off`, with what the units that were written
-/// should hold; units never written are not compared.
-fn compare(nonce: u64, model: &BTreeMap<u64, Expect>, off: u64, got: &[u8]) -> Result<(), String> {
-    let (mut first, mut bad, mut seen) = (None, 0u64, 0u64);
-    for (i, u) in got.chunks(UNIT as usize).enumerate() {
-        let at = off + i as u64 * UNIT;
+/// Compares `got`, read at `off`, with the model; units never written are not compared.
+fn compare(nonce: u64, model: &Model, off: u64, got: &[u8]) -> Result<(), String> {
+    let (mut first, mut bad, mut seen) = (None, 0, 0);
+    for (u, at) in got.chunks(UNIT as usize).zip((off..).step_by(UNIT as usize)) {
         let Some(&want) = model.get(&at) else { continue };
         seen += 1;
         if let Some(w) = wrong(nonce, at, u, want) {
@@ -296,15 +218,30 @@ fn compare(nonce: u64, model: &BTreeMap<u64, Expect>, off: u64, got: &[u8]) -> R
             first.get_or_insert(w);
         }
     }
-    match first {
-        None => Ok(()),
-        Some(w) if bad == 1 => Err(format!("after a read of {} at {off}: {w}", fmt_size(got.len() as u64))),
-        Some(w) => Err(format!(
-            "after a read of {} at {off}: {w}; {} more of its {seen} written units are wrong too",
-            fmt_size(got.len() as u64),
-            bad - 1
-        )),
-    }
+    let Some(w) = first else { return Ok(()) };
+    let more = match bad {
+        1 => String::new(),
+        _ => format!("; {} more of its {seen} written units are wrong too", bad - 1),
+    };
+    Err(format!("after a read of {} at {off}: {w}{more}", fmt_size(got.len() as u64)))
+}
+
+/// Writes stamped data of generation `gen` and notes it in the model. Returns how long the write took.
+fn write(vol: &dyn Storage, nonce: u64, model: &mut Model, gen: u64, off: u64, len: u64) -> Result<Duration, String> {
+    let mut b = AlignedBuf::zeroed(len as usize);
+    stamp(nonce, off, gen, &mut b);
+    let t = Instant::now();
+    vol.write_at(off, &b).map_err(|e| format!("a write of {} at {off} failed: {e}", fmt_size(len)))?;
+    let took = t.elapsed();
+    model.extend(units(off, len).map(|u| (u, Expect::Stamp(gen))));
+    Ok(took)
+}
+
+fn read(vol: &dyn Storage, off: u64, len: u64) -> Result<AlignedBuf, String> {
+    let mut b = AlignedBuf::zeroed(len as usize);
+    b.fill(CANARY);
+    vol.read_at(off, &mut b).map_err(|e| format!("a read of {} at {off} failed: {e}", fmt_size(len)))?;
+    Ok(b)
 }
 
 fn median(v: &mut [Duration]) -> Duration {
@@ -321,47 +258,48 @@ fn fmt_dur(d: Duration) -> String {
     }
 }
 
+/// Xorshift; the state must not be 0.
 struct Rng(u64);
 
 impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
+    fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
-        self.0 % n
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
     }
 }
 
-/// What a check returns: how it came out and what it found, or why it
-/// failed.
+/// How a check came out and what it found, or why it failed.
 type Outcome = Result<(Level, String), String>;
+
+type Open<'a> = &'a dyn Fn() -> Result<Arc<dyn Storage>, String>;
+type Ask<'a> = &'a mut dyn FnMut(&str) -> Result<(), String>;
 
 /// Runs the checks on one volume.
 pub(crate) struct Checker<'a> {
-    /// Opens the volume again, as a command that uses it once does.
-    open: &'a dyn Fn() -> Result<Arc<dyn Storage>, String>,
+    open: Open<'a>,
+    /// `None` while the volume is closed.
     vol: Option<Arc<dyn Storage>>,
     size: u64,
     sector: u64,
-    /// This run's own: what earlier runs left differs.
+    /// This run's own, unlike in what earlier runs left.
     nonce: u64,
     gen: u64,
-    /// What each unit that was written should hold, by offset.
-    model: BTreeMap<u64, Expect>,
+    model: Model,
     say: &'a mut dyn FnMut(&Finding),
     pub findings: Vec<Finding>,
     pub limits: Limits,
-    /// Whether what the checks wrote is zeros again.
+    /// Whether everything written is zeros again.
     pub blanked: bool,
 }
 
 impl<'a> Checker<'a> {
-    pub fn new(
-        vol: Arc<dyn Storage>,
-        open: &'a dyn Fn() -> Result<Arc<dyn Storage>, String>,
-        nonce: u64,
-        say: &'a mut dyn FnMut(&Finding),
-    ) -> Checker<'a> {
+    pub fn new(vol: Arc<dyn Storage>, open: Open<'a>, nonce: u64, say: &'a mut dyn FnMut(&Finding)) -> Checker<'a> {
         Checker {
             open,
             vol: Some(vol),
@@ -369,10 +307,14 @@ impl<'a> Checker<'a> {
             sector: 0,
             nonce,
             gen: 0,
-            model: BTreeMap::new(),
+            model: Model::new(),
             say,
             findings: Vec::new(),
-            limits: Limits::default(),
+            limits: Limits {
+                cut: Duration::from_secs(60),
+                back: Duration::from_secs(120),
+                answer: Duration::from_secs(60),
+            },
             blanked: false,
         }
     }
@@ -383,20 +325,22 @@ impl<'a> Checker<'a> {
         self.findings.push(f);
     }
 
-    /// Runs a check and reports it; whether it did not fail.
-    fn step(&mut self, check: &'static str, f: fn(&mut Self) -> Outcome) -> bool {
+    fn count(&self, level: Level) -> usize {
+        self.findings.iter().filter(|f| f.level == level).count()
+    }
+
+    fn step(&mut self, check: &'static str, f: impl FnOnce(&mut Self) -> Outcome) {
         let (level, text) = f(self).unwrap_or_else(|e| (Level::Failed, e));
         self.report(level, check, text);
-        level != Level::Failed
     }
 
-    /// The sizes: whether the other checks can run.
+    /// Whether the other checks can run.
     pub fn sizes_step(&mut self) -> bool {
-        self.step("sizes", Self::sizes)
+        self.step("sizes", Self::sizes);
+        self.count(Level::Failed) == 0
     }
 
-    /// The checks that write, once the sizes passed and the volume may be
-    /// written.
+    /// The checks that write, for a volume whose sizes passed.
     pub fn run(&mut self) {
         self.step("reads and writes", Self::placement);
         self.step("threads", Self::threads);
@@ -407,36 +351,27 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Lets go of the volume.
     pub fn close(&mut self) {
         self.vol = None;
     }
 
-    pub fn outage_step(&mut self, dev: &dyn NasDevice, ask: &mut dyn FnMut(&str) -> Result<(), String>) {
-        let (level, text) = self.outage(dev, ask).unwrap_or_else(|e| (Level::Failed, e));
-        self.report(level, "outage", text);
+    pub fn outage_step(&mut self, dev: &dyn NasDevice, ask: Ask) {
+        self.step("outage", |c| c.outage(dev, ask));
     }
 
-    /// Writes zeros over everything the checks wrote, and flushes: a
-    /// volume that was all zeros before is all zeros again, and any reads
-    /// as blank.
+    /// Writes zeros over everything the checks wrote, so that any volume reads as blank.
     pub fn blank_step(&mut self) {
         if self.model.is_empty() {
             return;
         }
         if self.vol.is_none() {
-            match (self.open)() {
-                Ok(v) => self.vol = Some(v),
-                Err(_) => return,
-            }
+            self.vol = (self.open)().ok();
         }
-        let l = layout(self.size);
-        let spans = [(0, 8 * MIB), (l.middle, 3 * MIB), (l.trim, 2 * MIB), (l.last, MIB)];
+        let Some(v) = &self.vol else { return };
         let zeros = AlignedBuf::zeroed(MIB as usize);
-        let v = self.vol().clone();
-        let r = spans
+        let r = [(0, 8), (self.middle(), 3), (self.trim_at(), 2), (self.size - MIB, 1)]
             .iter()
-            .flat_map(|&(off, len)| (off..off + len).step_by(MIB as usize))
+            .flat_map(|&(off, mibs)| (0..mibs).map(move |i| off + i * MIB))
             .try_for_each(|at| v.write_at(at, &zeros))
             .and_then(|_| v.flush());
         match r {
@@ -445,19 +380,24 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn vol(&self) -> &Arc<dyn Storage> {
-        self.vol.as_ref().expect("the volume is open")
+    fn middle(&self) -> u64 {
+        (self.size / 2 / MIB * MIB).max(8 * MIB)
     }
 
-    /// What the volume holds, from its first and last MiB.
+    fn trim_at(&self) -> u64 {
+        self.middle() + 5 * MIB
+    }
+
+    fn vol(&self) -> &dyn Storage {
+        &**self.vol.as_ref().expect("the volume is open")
+    }
+
     pub fn contents(&self) -> Result<Contents, String> {
-        let mut first = AlignedBuf::zeroed(MIB as usize);
-        let mut last = AlignedBuf::zeroed(MIB as usize);
-        let v = self.vol();
-        v.read_at(0, &mut first)
-            .and_then(|_| v.read_at(self.size - MIB, &mut last))
-            .map_err(|e| format!("cannot read the volume: {e}"))?;
-        Ok(contents_of(&first, &last, self.sector as usize))
+        let mut ends = [0, self.size - MIB].map(|off| (off, AlignedBuf::zeroed(MIB as usize)));
+        for (off, b) in &mut ends {
+            self.vol().read_at(*off, b).map_err(|e| format!("cannot read the volume: {e}"))?;
+        }
+        Ok(contents_of(&ends[0].1, &ends[1].1, self.sector as usize))
     }
 
     fn next_gen(&mut self) -> u64 {
@@ -465,32 +405,15 @@ impl<'a> Checker<'a> {
         self.gen
     }
 
-    fn expect(&mut self, off: u64, len: u64, e: Expect) {
-        for u in (off..off + len).step_by(UNIT as usize) {
-            self.model.insert(u, e);
-        }
-    }
-
-    /// Writes data of a new generation over `len` bytes at `off`, and notes
-    /// what they should read as.
     fn write(&mut self, off: u64, len: u64) -> Result<Duration, String> {
         let gen = self.next_gen();
-        let mut b = AlignedBuf::zeroed(len as usize);
-        stamp(self.nonce, off, gen, &mut b);
-        let t = Instant::now();
-        self.vol().write_at(off, &b).map_err(|e| format!("a write of {} at {off} failed: {e}", fmt_size(len)))?;
-        let took = t.elapsed();
-        self.expect(off, len, Expect::Stamp(gen));
-        Ok(took)
+        let vol = self.vol.as_ref().expect("the volume is open");
+        write(&**vol, self.nonce, &mut self.model, gen, off, len)
     }
 
-    /// Reads `len` bytes at `off` in one call into a buffer full of
-    /// [`CANARY`], and compares what was written there.
+    /// Reads in one call and compares with what was written there.
     fn read(&self, off: u64, len: u64) -> Result<(), String> {
-        let mut b = AlignedBuf::zeroed(len as usize);
-        b.fill(CANARY);
-        self.vol().read_at(off, &mut b).map_err(|e| format!("a read of {} at {off} failed: {e}", fmt_size(len)))?;
-        compare(self.nonce, &self.model, off, &b)
+        compare(self.nonce, &self.model, off, &read(self.vol(), off, len)?)
     }
 
     fn flush(&self) -> Result<Duration, String> {
@@ -499,24 +422,23 @@ impl<'a> Checker<'a> {
         Ok(t.elapsed())
     }
 
-    /// Reads everything that was written, in reads of up to 1 MiB.
+    /// Reads everything that was written, in reads of up to 1 MiB, and returns how many bytes that is.
     fn verify_all(&self) -> Result<u64, String> {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         for &u in self.model.keys() {
             match ranges.last_mut() {
-                Some((s, e)) if *e == u && *e - *s < MIB => *e += UNIT,
-                _ => ranges.push((u, u + UNIT)),
+                Some((off, len)) if *off + *len == u && *len < MIB => *len += UNIT,
+                _ => ranges.push((u, UNIT)),
             }
         }
-        for &(s, e) in &ranges {
-            self.read(s, e - s)?;
+        for &(off, len) in &ranges {
+            self.read(off, len)?;
         }
-        Ok(ranges.iter().map(|(s, e)| e - s).sum())
+        Ok(self.model.len() as u64 * UNIT)
     }
 
     fn sizes(&mut self) -> Outcome {
-        let v = self.vol();
-        let (size, s) = (v.size(), v.sector_size() as u64);
+        let (size, s) = (self.vol().size(), self.vol().sector_size() as u64);
         if !s.is_power_of_two() || !(512..=4096).contains(&s) {
             return Err(format!("its sector size is {s} bytes; it must be 512, 1024, 2048 or 4096"));
         }
@@ -530,143 +452,101 @@ impl<'a> Checker<'a> {
         Ok((Level::Ok, format!("{} ({size} bytes) in {s}-byte sectors", fmt_size(size))))
     }
 
-    /// Writes and reads at the edges and in the middle, of several sizes,
-    /// and through buffers that are not aligned.
     fn placement(&mut self) -> Outcome {
-        let (size, s) = (self.size, self.sector);
-        let l = layout(size);
+        let (size, s, middle) = (self.size, self.sector, self.middle());
+        let last = size - MIB;
         self.write(0, s)?;
         self.write(s, 64 * KIB)?;
         self.write(size - s, s)?;
-        self.write(l.last + s, MIB - 2 * s)?;
-        self.write(l.middle, 2 * MIB)?;
+        self.write(last + s, MIB - 2 * s)?;
+        self.write(middle, 2 * MIB)?;
         let mut rng = Rng(self.nonce | 1);
-        let span = 2 * MIB / s;
+        let mut any_sector = || middle + s * rng.below(2 * MIB / s);
         for _ in 0..32 {
-            self.write(l.middle + s * rng.below(span), s)?;
+            self.write(any_sector(), s)?;
         }
-        // From a buffer at an odd address: the engine's buffers are not
-        // always aligned.
-        let odd = l.middle + 2 * MIB;
+        // The engine's buffers are not always aligned.
+        let odd = middle + 2 * MIB;
         let len = 16 * s;
         let gen = self.next_gen();
-        let mut v = vec![0u8; len as usize + 1];
-        stamp(self.nonce, odd, gen, &mut v[1..]);
+        let mut b = vec![0; len as usize + 1];
+        stamp(self.nonce, odd, gen, &mut b[1..]);
         self.vol()
-            .write_at(odd, &v[1..])
+            .write_at(odd, &b[1..])
             .map_err(|e| format!("a write from a buffer that is not aligned failed: {e}"))?;
-        self.expect(odd, len, Expect::Stamp(gen));
+        self.model.extend(units(odd, len).map(|u| (u, Expect::Stamp(gen))));
 
         self.read(0, 128 * KIB)?;
         self.read(0, s)?;
         self.read(size - s, s)?;
-        self.read(l.last, MIB)?;
-        self.read(l.middle, 2 * MIB)?;
+        self.read(last, MIB)?;
+        self.read(middle, 2 * MIB)?;
         for _ in 0..64 {
-            self.read(l.middle + s * rng.below(span), s)?;
+            self.read(any_sector(), s)?;
         }
         // Across 64 KiB boundaries, where requests are often split.
         for k in 1..8 {
-            self.read(l.middle + k * 64 * KIB - s, 3 * s)?;
+            self.read(middle + k * 64 * KIB - s, 3 * s)?;
         }
-        let mut v = vec![CANARY; len as usize + 1];
+        b.fill(CANARY);
         self.vol()
-            .read_at(odd, &mut v[1..])
+            .read_at(odd, &mut b[1..])
             .map_err(|e| format!("a read into a buffer that is not aligned failed: {e}"))?;
-        compare(self.nonce, &self.model, odd, &v[1..])?;
-        Ok((
-            Level::Ok,
-            "they land where they should: the first and the last sector, 2 MiB in one request, single sectors, \
-             and buffers that are not aligned"
-                .into(),
-        ))
+        compare(self.nonce, &self.model, odd, &b[1..])?;
+        let text = "they land where they should: the first and the last sector, 2 MiB in one request, single sectors, \
+                    and buffers that are not aligned";
+        Ok((Level::Ok, text.into()))
     }
 
-    /// Many threads at once, each in a stretch of its own and in sectors
-    /// between the others' sectors; after each round, one thread reads it
-    /// all (a later round would hide a write an earlier one lost).
+    /// Threads write at once, each in a stretch of its own and in sectors between the others' sectors.
+    /// After each round one thread reads it all: a later round would hide a write an earlier one lost.
     fn threads(&mut self) -> Outcome {
-        let base = layout(self.size).threads;
-        let s = self.sector;
-        let chunk = 256 * KIB;
-        let shared = base + THREADS as u64 * chunk;
-        let shared_len = 256 * KIB;
-        let end = shared + shared_len;
-        let gens = Arc::new(AtomicU64::new(self.gen + 1));
-        let nonce = self.nonce;
-        let (mut writes, mut reads) = (0, 0);
-        for round in 0..ROUNDS as u64 {
-            let workers: Vec<_> = (0..THREADS as u64)
-                .map(|t| {
-                    let vol = self.vol().clone();
-                    let gens = gens.clone();
-                    thread::spawn(move || -> Result<(BTreeMap<u64, Expect>, u64, u64), String> {
-                        let mut rng = Rng((nonce ^ (round * 64 + t + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1);
-                        let mut model = BTreeMap::new();
-                        let (mut writes, mut reads) = (0, 0);
-                        let mut put = |model: &mut BTreeMap<u64, Expect>, off: u64, len: u64| {
-                            let gen = gens.fetch_add(1, Relaxed);
-                            let mut b = AlignedBuf::zeroed(len as usize);
-                            stamp(nonce, off, gen, &mut b);
-                            vol.write_at(off, &b).map_err(|e| {
-                                format!("thread {t}: a write of {} at {off} failed: {e}", fmt_size(len))
-                            })?;
-                            for u in (off..off + len).step_by(UNIT as usize) {
-                                model.insert(u, Expect::Stamp(gen));
-                            }
-                            writes += 1;
-                            Ok::<_, String>(())
-                        };
-                        // Its sectors among the others' first, while every
-                        // thread is at it.
-                        let mut j = t;
-                        while j * s < shared_len {
-                            put(&mut model, shared + j * s, s)?;
-                            j += THREADS as u64;
-                        }
-                        let own = base + t * chunk;
-                        for _ in 0..4 {
-                            let len = s * (1 + rng.below((64 * KIB / s).max(1)));
-                            let off = own + s * rng.below((chunk - len) / s + 1);
-                            put(&mut model, off, len)?;
-                            // What a thread wrote, it reads back at once.
-                            let mut r = AlignedBuf::zeroed(len as usize);
-                            r.fill(CANARY);
-                            vol.read_at(off, &mut r)
-                                .map_err(|e| format!("thread {t}: a read of {} at {off} failed: {e}", fmt_size(len)))?;
-                            reads += 1;
-                            compare(nonce, &model, off, &r)
-                                .map_err(|e| format!("thread {t} read back its own write at once: {e}"))?;
-                        }
-                        Ok((model, writes, reads))
-                    })
-                })
-                .collect();
-            let mut failed = None;
-            for w in workers {
-                match w.join() {
-                    Ok(Ok((m, w, r))) => {
-                        self.model.extend(m);
-                        writes += w;
-                        reads += r;
-                    }
-                    Ok(Err(e)) => {
-                        failed.get_or_insert(e);
-                    }
-                    Err(_) => {
-                        failed.get_or_insert("a thread panicked".to_string());
-                    }
+        let (s, nonce) = (self.sector, self.nonce);
+        let shared = THREADS_AT + THREADS * STRETCH;
+        for round in 0..ROUNDS {
+            let gens = AtomicU64::new(self.gen + 1);
+            let vol = self.vol();
+            let work = |t: u64| -> Result<Model, String> {
+                let failed = |e: String| format!("thread {t}: {e}");
+                let mut model = Model::new();
+                let put = |model: &mut Model, off, len| {
+                    write(vol, nonce, model, gens.fetch_add(1, Relaxed), off, len).map_err(failed)
+                };
+                // First its sectors among the others', while every thread is at it.
+                for off in (shared + t * s..shared + STRETCH).step_by((THREADS * s) as usize) {
+                    put(&mut model, off, s)?;
+                }
+                let mut rng = Rng((nonce ^ (round * 64 + t + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1);
+                for _ in 0..4 {
+                    let len = s * (1 + rng.below(64 * KIB / s));
+                    let off = THREADS_AT + t * STRETCH + s * rng.below((STRETCH - len) / s + 1);
+                    put(&mut model, off, len)?;
+                    compare(nonce, &model, off, &read(vol, off, len).map_err(failed)?)
+                        .map_err(|e| format!("thread {t} read back its own write at once: {e}"))?;
+                }
+                Ok(model)
+            };
+            let results: Vec<_> = thread::scope(|scope| {
+                let work = &work;
+                let threads: Vec<_> = (0..THREADS).map(|t| scope.spawn(move || work(t))).collect();
+                threads.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("a thread panicked".into()))).collect()
+            });
+            self.gen = gens.into_inner();
+            let mut failed = Ok(());
+            for r in results {
+                match r {
+                    Ok(model) => self.model.extend(model),
+                    Err(e) => failed = failed.and(Err(e)),
                 }
             }
-            self.gen = gens.load(Relaxed);
-            if let Some(e) = failed {
-                return Err(e);
-            }
-            for off in (base..end).step_by(chunk as usize) {
-                self.read(off, chunk.min(end - off))
+            failed?;
+            for i in 0..=THREADS {
+                self.read(THREADS_AT + i * STRETCH, STRETCH)
                     .map_err(|e| format!("one thread read it all after round {} of {ROUNDS}: {e}", round + 1))?;
             }
         }
+        let reads = ROUNDS * THREADS * 4;
+        let writes = reads + ROUNDS * STRETCH / s;
         Ok((
             Level::Ok,
             format!(
@@ -676,20 +556,17 @@ impl<'a> Checker<'a> {
         ))
     }
 
-    /// Flushes return, and take longer than a plain write.
     fn flushes(&mut self) -> Outcome {
-        let l = layout(self.size);
         let small = self.sector.max(4 * KIB);
-        let at = |i: u64| l.flush + i * small;
+        let at = |i: u64| FLUSHES_AT + i * small;
         for i in 0..2 {
             self.write(at(i), small)?;
             self.flush()?;
         }
-        let mut plain = Vec::new();
+        let (mut plain, mut flushes) = (Vec::new(), Vec::new());
         for i in 0..16 {
             plain.push(self.write(at(i), small)?);
         }
-        let mut flushes = Vec::new();
         for i in 16..32 {
             self.write(at(i), small)?;
             flushes.push(self.flush()?);
@@ -698,26 +575,24 @@ impl<'a> Checker<'a> {
         self.flush()?;
         let (w, f) = (median(&mut plain), median(&mut flushes));
         let text = format!("a write of {} takes {}, a flush after it {}", fmt_size(small), fmt_dur(w), fmt_dur(f));
-        if f <= w.max(Duration::from_micros(20)) {
-            return Ok((
-                Level::Warning,
-                format!(
-                    "{text}: no longer than the write. Either the volume keeps what it took through a power cut \
-                     (as a disk with power-loss protection does), or flushes do not reach stable storage, and a \
-                     power cut can lose writes the drive took for safe (as with a NAS volume whose sync writes \
-                     are turned off). Make sure it is the first"
-                ),
-            ));
+        if f > w.max(Duration::from_micros(20)) {
+            return Ok((Level::Ok, text));
         }
-        Ok((Level::Ok, text))
+        Ok((
+            Level::Warning,
+            format!(
+                "{text}: no longer than the write. Either the volume keeps what it took through a power cut (as a \
+                 disk with power-loss protection does), or flushes do not reach stable storage, and a power cut can \
+                 lose writes the drive took for safe (as with a NAS volume whose sync writes are turned off). Make \
+                 sure it is the first"
+            ),
+        ))
     }
 
-    /// Lets go of the volume and opens it again: the same volume, with
-    /// everything written so far.
     fn reopen(&mut self) -> Outcome {
         self.flush()?;
         let (size, sector) = (self.size, self.sector);
-        self.vol = None;
+        self.close();
         let v = (self.open)().map_err(|e| format!("cannot open the volume again: {e}"))?;
         let (s2, sec2) = (v.size(), v.sector_size() as u64);
         self.vol = Some(v);
@@ -730,146 +605,128 @@ impl<'a> Checker<'a> {
         Ok((Level::Ok, format!("the same size, and all {} written so far is there", fmt_size(n))))
     }
 
-    /// Trims leave zeros or the old data, only where they reach.
     fn trims(&mut self) -> Outcome {
-        let l = layout(self.size);
-        let s = self.sector;
-        self.write(l.trim, 2 * MIB)?;
+        let (at, s) = (self.trim_at(), self.sector);
+        self.write(at, 2 * MIB)?;
         self.flush()?;
-        let ranges = [(l.trim + 256 * KIB, MIB), (l.trim + 3 * MIB / 2 + 3 * s, 5 * s)];
+        let ranges = [(at + 256 * KIB, MIB), (at + 3 * MIB / 2 + 3 * s, 5 * s)];
         let mut failed = None;
         for (off, len) in ranges {
-            match self.vol().trim(off, len) {
-                Ok(()) => {
-                    for u in (off..off + len).step_by(UNIT as usize) {
-                        if let Some(Expect::Stamp(g)) = self.model.get(&u).copied() {
-                            self.model.insert(u, Expect::ZeroOr(g));
-                        }
+            if let Err(e) = self.vol().trim(off, len) {
+                failed.get_or_insert(e);
+                continue;
+            }
+            for u in units(off, len) {
+                self.model.entry(u).and_modify(|x| {
+                    if let Expect::Stamp(g) = *x {
+                        *x = Expect::ZeroOr(g);
                     }
-                }
-                Err(e) => {
-                    failed.get_or_insert(e);
-                }
+                });
             }
         }
-        self.read(l.trim, 2 * MIB).map_err(|e| format!("after trims: {e}"))?;
+        self.read(at, 2 * MIB).map_err(|e| format!("after trims: {e}"))?;
         if let Some(e) = failed {
-            return Ok((
-                Level::Warning,
-                format!("a trim failed ({e}), and left the data as it was: the drive's trims never free space on the volume"),
-            ));
+            let text = format!(
+                "a trim failed ({e}), and left the data as it was: the drive's trims never free space on the volume"
+            );
+            return Ok((Level::Warning, text));
         }
         let (off, len) = ranges[0];
-        let mut b = AlignedBuf::zeroed(len as usize);
-        self.vol().read_at(off, &mut b).map_err(|e| format!("a read of {} at {off} failed: {e}", fmt_size(len)))?;
-        let units = len / UNIT;
+        let b = read(self.vol(), off, len)?;
+        let all = len / UNIT;
         let zeros = b.chunks(UNIT as usize).filter(|u| u.iter().all(|&x| x == 0)).count() as u64;
         let how = match zeros {
-            0 => "read as before (the volume takes trims as advice, or drops them)".to_string(),
-            z if z == units => "read as zeros".to_string(),
-            z => format!("read as zeros in {z} of {units} places, and as before in the rest"),
+            0 => "read as before (the volume takes trims as advice, or drops them)".into(),
+            z if z == all => "read as zeros".into(),
+            z => format!("read as zeros in {z} of {all} places, and as before in the rest"),
         };
         Ok((Level::Ok, format!("trimmed sectors {how}, and nothing else changed")))
     }
 
-    /// The person cuts the volume off and brings it back: calls fail (or
-    /// stop answering) while it is away; it opens again, as serve opens it,
-    /// with what was flushed before the cut.
-    fn outage(&mut self, dev: &dyn NasDevice, ask: &mut dyn FnMut(&str) -> Result<(), String>) -> Outcome {
-        let l = layout(self.size);
-        let s = self.sector;
+    fn outage(&mut self, dev: &dyn NasDevice, ask: Ask) -> Outcome {
         let old = dev.open().map_err(|e| format!("cannot open the volume as serve does: {e}"))?;
         self.vol = Some(old.clone());
-        self.write(l.outage, 64 * KIB)?;
+        self.write(OUTAGE_AT, 64 * KIB)?;
         self.flush()?;
         ask("Cut the volume off now, the way it fails for real: pull the disk out, turn the NAS off or unplug its \
              network, or stop the server.")?;
-        // Calls through the old handle, on a thread of their own: they may
-        // not answer at all while the volume is away.
+        // On a thread of their own: calls through the old handle may not answer while the volume is away.
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
         let gen = self.next_gen();
-        {
-            let (vol, stop, ended, nonce, cut) =
-                (old.clone(), stop.clone(), ended.clone(), self.nonce, self.limits.cut);
-            let at = l.outage + 64 * KIB;
-            thread::spawn(move || {
-                let start = Instant::now();
-                let mut b = AlignedBuf::zeroed(s as usize);
-                stamp(nonce, at, gen, &mut b);
-                let mut r = AlignedBuf::zeroed(64 * KIB as usize);
-                let outcome = loop {
-                    let res =
-                        vol.write_at(at, &b).and_then(|_| vol.flush()).and_then(|_| vol.read_at(at - 64 * KIB, &mut r));
-                    if let Err(e) = res {
-                        break Some(e.to_string());
-                    }
-                    if start.elapsed() > cut || stop.load(Relaxed) {
-                        break None;
-                    }
-                    thread::sleep(Duration::from_millis(100));
-                };
-                let _ = tx.send(outcome);
-                ended.store(true, Relaxed);
-            });
-        }
-        let during = match rx.recv_timeout(self.limits.cut + self.limits.answer) {
+        let Limits { cut, back, answer } = self.limits;
+        let (vol, stopped, done, nonce, s) = (old.clone(), stop.clone(), ended.clone(), self.nonce, self.sector);
+        thread::spawn(move || {
+            let start = Instant::now();
+            let at = OUTAGE_AT + 64 * KIB;
+            let mut b = AlignedBuf::zeroed(s as usize);
+            stamp(nonce, at, gen, &mut b);
+            let mut r = AlignedBuf::zeroed(64 * KIB as usize);
+            let outcome = loop {
+                let calls =
+                    vol.write_at(at, &b).and_then(|_| vol.flush()).and_then(|_| vol.read_at(OUTAGE_AT, &mut r));
+                if let Err(e) = calls {
+                    break Some(e.to_string());
+                }
+                if start.elapsed() > cut || stopped.load(Relaxed) {
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(100));
+            };
+            let _ = tx.send(outcome);
+            done.store(true, Relaxed);
+        });
+        let during = match rx.recv_timeout(cut + answer) {
             Ok(Some(e)) => format!("calls failed while it was away ({e})"),
             Ok(None) => {
-                stop.store(true, Relaxed);
                 return Err(format!(
                     "for {} s after the cut, writes, flushes and reads still succeeded: either the volume was not \
                      cut off, or its backend hides an outage, and a flush that succeeds then is no promise",
-                    self.limits.cut.as_secs()
+                    cut.as_secs()
                 ));
             }
             Err(_) => "calls stopped answering while it was away (the engine gives up on them at its deadlines)".into(),
         };
         ask("Bring the volume back now: plug the disk in, turn the NAS on or plug its network in, or start the \
              server.")?;
-        // Opened again as the engine does, while the old handle is still
-        // held.
+        // As the engine does, while the old handle is still held.
         let start = Instant::now();
         let new = loop {
             match dev.open() {
-                Ok(v) => break v,
-                Err(e) if start.elapsed() >= self.limits.back => {
-                    stop.store(true, Relaxed);
-                    return Err(format!(
-                        "the volume did not open again within {} s of coming back: {e}",
-                        self.limits.back.as_secs()
-                    ));
-                }
+                Ok(v) => break Ok(v),
+                Err(e) if start.elapsed() >= back => break Err(e),
                 Err(_) => thread::sleep(Duration::from_millis(500)),
             }
         };
-        let back = start.elapsed().as_secs_f64();
+        let took = start.elapsed().as_secs_f64();
         stop.store(true, Relaxed);
-        self.vol = Some(new);
+        self.vol = Some(new.map_err(|e| {
+            format!("the volume did not open again within {} s of coming back: {e}", back.as_secs())
+        })?);
         drop(old);
-        self.read(l.outage, 64 * KIB).map_err(|e| format!("once it was back: {e}"))?;
-        self.write(l.outage + 128 * KIB, 64 * KIB)?;
+        self.read(OUTAGE_AT, 64 * KIB).map_err(|e| format!("once it was back: {e}"))?;
+        self.write(OUTAGE_AT + 128 * KIB, 64 * KIB)?;
         self.flush()?;
-        self.read(l.outage + 128 * KIB, 64 * KIB)?;
+        self.read(OUTAGE_AT + 128 * KIB, 64 * KIB)?;
         let t = Instant::now();
-        while !ended.load(Relaxed) && t.elapsed() < self.limits.answer {
+        while !ended.load(Relaxed) && t.elapsed() < answer {
             thread::sleep(Duration::from_millis(50));
         }
         let text = format!(
-            "{during}; it opened again {back:.0} s after it was back, with all that was flushed before the cut"
+            "{during}; it opened again {took:.0} s after it was back, with all that was flushed before the cut"
         );
-        if !ended.load(Relaxed) {
-            return Ok((
-                Level::Warning,
-                format!(
-                    "{text}. But a call made while it was away had not returned {} s later: the engine sends no \
-                     new write until such a call returns",
-                    self.limits.answer.as_secs()
-                ),
-            ));
+        if ended.load(Relaxed) {
+            return Ok((Level::Ok, text));
         }
-        Ok((Level::Ok, text))
+        Ok((
+            Level::Warning,
+            format!(
+                "{text}. But a call made while it was away had not returned {} s later: the engine sends no new \
+                 write until such a call returns",
+                answer.as_secs()
+            ),
+        ))
     }
 }
 

@@ -1,11 +1,8 @@
-//! One-way CHAP (RFC 1994, as used by iSCSI in RFC 7143 section 12.1.3):
-//! the target sends a random challenge and the initiator proves it knows
-//! the shared secret by returning MD5(identifier, secret, challenge).
+//! One-way CHAP with MD5 (RFC 1994; RFC 7143, 12.1.3).
 
-use crate::md5::Md5;
+use crate::md5::md5;
 use std::fmt;
 
-/// The user name and secret an initiator must present.
 #[derive(Clone)]
 pub struct ChapCredentials {
     pub user: String,
@@ -18,88 +15,50 @@ impl fmt::Debug for ChapCredentials {
     }
 }
 
-/// The response a holder of `secret` gives to a challenge.
 pub fn response(id: u8, secret: &[u8], challenge: &[u8]) -> [u8; 16] {
-    let mut m = Md5::default();
-    m.update(&[id]);
-    m.update(secret);
-    m.update(challenge);
-    m.finish()
+    md5(&[&[id], secret, challenge].concat())
 }
 
-/// Encodes binary data as an iSCSI hex constant: `0x` and lowercase hex.
 pub fn encode_hex(b: &[u8]) -> String {
-    let mut s = String::with_capacity(2 + 2 * b.len());
-    s.push_str("0x");
-    for x in b {
-        s.push_str(&format!("{x:02x}"));
-    }
-    s
+    b.iter().fold("0x".to_string(), |hex, x| hex + &format!("{x:02x}"))
 }
 
-/// Decodes an iSCSI binary value: `0x` followed by hex digits, or `0b`
-/// followed by base64 (RFC 7143, section 6.1).
+/// Decodes `0x` hex, where an odd number of digits implies a leading zero, or `0b` base64 (RFC 7143, 6.1).
 pub fn decode_binary(v: &str) -> Option<Vec<u8>> {
-    let v = v.trim();
-    if let Some(h) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
-        let h = h.as_bytes();
-        // An odd number of digits has an implied leading zero.
-        let mut out = Vec::with_capacity(h.len().div_ceil(2));
-        let (first, rest) = if h.len() % 2 == 1 { h.split_at(1) } else { h.split_at(0) };
-        if !first.is_empty() {
-            out.push(hex_val(first[0])?);
-        }
-        for pair in rest.chunks(2) {
-            out.push(hex_val(pair[0])? << 4 | hex_val(pair[1])?);
-        }
-        return (!out.is_empty()).then_some(out);
-    }
-    if let Some(b) = v.strip_prefix("0b").or_else(|| v.strip_prefix("0B")) {
-        return base64_decode(b);
-    }
-    None
-}
-
-fn hex_val(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
+    let (prefix, digits) = v.trim().split_at_checked(2)?;
+    let bytes = match prefix {
+        "0x" | "0X" => digits
+            .as_bytes()
+            .rchunks(2)
+            .rev()
+            .map(|pair| pair.iter().try_fold(0, |n, &c| Some(n << 4 | (c as char).to_digit(16)? as u8)))
+            .collect(),
+        "0b" | "0B" => decode_base64(digits.trim_end_matches('=').as_bytes()),
         _ => None,
-    }
+    };
+    bytes.filter(|b| !b.is_empty())
 }
 
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let val = |c: u8| -> Option<u32> {
-        Some(match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        } as u32)
-    };
-    let s = s.trim_end_matches('=').as_bytes();
-    if s.is_empty() || s.len() % 4 == 1 {
+fn decode_base64(digits: &[u8]) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if digits.len() % 4 == 1 {
         return None;
     }
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    for chunk in s.chunks(4) {
-        let mut acc = 0u32;
-        for &c in chunk {
-            acc = acc << 6 | val(c)?;
+    let mut out = Vec::new();
+    for chunk in digits.chunks(4) {
+        let mut bits = 0;
+        for c in chunk {
+            bits = bits << 6 | ALPHABET.iter().position(|a| a == c)? as u32;
         }
-        acc <<= 6 * (4 - chunk.len() as u32);
-        let bytes = acc.to_be_bytes();
-        out.extend_from_slice(&bytes[1..chunk.len()]);
+        bits <<= 6 * (4 - chunk.len());
+        out.extend_from_slice(&bits.to_be_bytes()[1..chunk.len()]);
     }
     Some(out)
 }
 
 /// Compares in time that does not depend on where the inputs differ.
 pub fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
 #[cfg(test)]

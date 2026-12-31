@@ -1,85 +1,69 @@
-//! Byte-addressed storage: the NAS volume and the SSD cache file or
-//! partition.
-
 use crate::align::{BufPool, ALIGN};
 use std::collections::HashMap;
-use std::fs::File;
+use std::fmt;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Condvar, Mutex, RwLock};
 use std::time::Duration;
 
-/// A device addressed in bytes. Implementations are used from many threads
-/// at once.
-///
-/// Every offset and length passed in is a multiple of [`Storage::sector_size`],
-/// and every range lies within [`Storage::size`]. Buffers need no particular
-/// alignment, but 4 KiB-aligned buffers are fastest.
+/// A device addressed in bytes, used from many threads at once. Offsets and lengths are multiples of
+/// the sector size and within the size. Buffers may have any alignment; [`ALIGN`] is fastest.
 pub trait Storage: Send + Sync {
-    /// Size in bytes.
     fn size(&self) -> u64;
 
-    /// The I/O granularity in bytes: a power of two between 512 and 4096.
+    /// A power of two from 512 to 4096.
     fn sector_size(&self) -> u32;
 
-    /// Fills `buf` from `off`.
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()>;
 
-    /// Writes all of `buf` at `off`. The data is visible to later reads when
-    /// this returns, but durable only after [`Storage::flush`].
+    /// Later reads see the data when this returns, but it is durable only after [`Storage::flush`].
     fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()>;
 
-    /// Makes every completed write durable.
     fn flush(&self) -> io::Result<()>;
 
-    /// Tells the device that a range is no longer used. Afterwards the range
-    /// reads as zeros or as its old contents. Best effort.
-    fn trim(&self, off: u64, len: u64) -> io::Result<()> {
-        let _ = (off, len);
+    /// Best effort: the range then reads as zeros or as its old contents.
+    fn trim(&self, _off: u64, _len: u64) -> io::Result<()> {
         Ok(())
     }
 
-    /// A new handle on the device for reads made outside this object that
-    /// see what it writes, or `None` when there is no file behind it. On
-    /// Windows it is opened anew, for unbuffered overlapped reads, so that
-    /// it can be bound to an I/O completion port of its own; elsewhere it
-    /// is a duplicate of the descriptor, in the same caching mode. Reads
-    /// through it need 4 KiB-aligned buffers, offsets and lengths.
+    /// A new handle for reads made outside this object that see its writes, or `None` without a file
+    /// behind it. On Windows it is opened anew, for unbuffered overlapped reads, so that it can have a
+    /// completion port of its own; elsewhere it is a duplicate, in the same caching mode. Buffers,
+    /// offsets and lengths of its reads must be aligned to 4 KiB.
     fn reader(&self) -> Option<io::Result<File>> {
         None
     }
 }
 
-fn check_range(off: u64, len: u64, sector: u32, size: u64) -> io::Result<()> {
-    let s = sector as u64;
-    if off % s != 0 || len % s != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("I/O at {off} of {len} bytes is not aligned to {s}-byte sectors"),
-        ));
+fn invalid(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg)
+}
+
+fn check_range(dev: &impl Storage, off: u64, len: u64) -> io::Result<()> {
+    let (sector, size) = (dev.sector_size() as u64, dev.size());
+    if off % sector != 0 || len % sector != 0 {
+        return Err(invalid(format!("I/O at {off} of {len} bytes is not aligned to {sector}-byte sectors")));
     }
     if off.checked_add(len).map_or(true, |end| end > size) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("I/O at {off} of {len} bytes is beyond the end ({size} bytes)"),
-        ));
+        return Err(invalid(format!("I/O at {off} of {len} bytes is beyond the end ({size} bytes)")));
     }
     Ok(())
 }
 
-/// Switches that make a [`MemStorage`] fail, for tests.
+/// Make a [`MemStorage`] fail.
 #[derive(Default)]
 pub struct Faults {
     pub fail_reads: AtomicBool,
     pub fail_writes: AtomicBool,
     pub fail_flushes: AtomicBool,
     pub fail_trims: AtomicBool,
-    /// Reads that overlap this byte range `[start, end)` fail.
+    /// Reads that overlap these bytes, `[start, end)`, fail.
     pub bad_range: Mutex<Option<(u64, u64)>>,
 }
 
-/// Operation counters of a [`MemStorage`].
 #[derive(Default)]
 pub struct IoCounters {
     pub reads: AtomicU64,
@@ -90,23 +74,18 @@ pub struct IoCounters {
     pub trims: AtomicU64,
 }
 
-const CHUNK_SHIFT: u32 = 20;
-const CHUNK: u64 = 1 << CHUNK_SHIFT;
+const CHUNK: u64 = 1 << 20;
 
-/// Writes since the last flush, kept so that a power loss can be simulated.
+/// What a power loss needs to know about the time since the last flush.
 #[derive(Default)]
 struct Volatile {
-    /// Every write since the last flush, in order.
     log: Vec<(u64, Vec<u8>)>,
-    /// The flushed contents of every sector written since the last flush.
-    durable: HashMap<u64, Box<[u8]>>,
+    /// The flushed contents of every sector written.
+    durable: HashMap<u64, Vec<u8>>,
 }
 
-/// Sparse in-memory storage for tests and the RAM disk target. Memory is
-/// allocated in 1 MiB chunks on first write; untouched ranges read as zeros.
-///
-/// It can inject faults, add latency, and simulate a volatile write cache
-/// that loses unflushed writes at a power loss.
+/// Sparse memory, allocated in 1 MiB chunks on first write, for tests and the RAM disk target. It can
+/// inject faults, add latency, and simulate a write cache that a power loss empties.
 pub struct MemStorage {
     size: u64,
     sector: u32,
@@ -121,11 +100,10 @@ impl MemStorage {
     pub fn new(size: u64, sector: u32) -> Self {
         assert!(sector.is_power_of_two() && (512..=4096).contains(&sector));
         assert_eq!(size % sector as u64, 0, "size must be a whole number of sectors");
-        let n = size.div_ceil(CHUNK) as usize;
         MemStorage {
             size,
             sector,
-            chunks: (0..n).map(|_| RwLock::new(None)).collect(),
+            chunks: (0..size.div_ceil(CHUNK)).map(|_| RwLock::default()).collect(),
             faults: Faults::default(),
             io: IoCounters::default(),
             delay_us: AtomicU64::new(0),
@@ -133,132 +111,109 @@ impl MemStorage {
         }
     }
 
-    /// Keeps unflushed writes apart so [`MemStorage::power_loss`] can drop
-    /// them.
-    pub fn with_volatile_cache(mut self) -> Self {
-        self.volatile = Some(Mutex::new(Volatile::default()));
-        self
+    pub fn with_volatile_cache(self) -> Self {
+        Self { volatile: Some(Mutex::default()), ..self }
     }
 
-    /// Sleeps this long in every read and write, to widen race windows.
     pub fn set_delay(&self, d: Duration) {
         self.delay_us.store(d.as_micros() as u64, Relaxed);
     }
 
-    fn pause(&self) {
+    fn begin(&self, off: u64, len: usize, fail: &AtomicBool, what: &str) -> io::Result<()> {
+        check_range(self, off, len as u64)?;
         let us = self.delay_us.load(Relaxed);
         if us > 0 {
             std::thread::sleep(Duration::from_micros(us));
         }
+        injected(fail.load(Relaxed), what)
     }
 
-    /// Calls `f(chunk index, offset in chunk, range in the buffer)` for each
-    /// piece of a byte range.
-    fn split(&self, off: u64, len: usize, mut f: impl FnMut(usize, usize, std::ops::Range<usize>)) {
-        let mut off = off;
-        let mut pos = 0usize;
+    /// Calls `f` with the chunk, the offset in it and the range in the buffer of each piece.
+    fn split(&self, off: u64, len: usize, mut f: impl FnMut(&RwLock<Option<Box<[u8]>>>, usize, Range<usize>)) {
+        let mut pos = 0;
         while pos < len {
-            let ci = (off >> CHUNK_SHIFT) as usize;
-            let co = (off & (CHUNK - 1)) as usize;
-            let n = (CHUNK as usize - co).min(len - pos);
-            f(ci, co, pos..pos + n);
+            let at = off + pos as u64;
+            let in_chunk = (at % CHUNK) as usize;
+            let n = (CHUNK as usize - in_chunk).min(len - pos);
+            f(&self.chunks[(at / CHUNK) as usize], in_chunk, pos..pos + n);
             pos += n;
-            off += n as u64;
         }
     }
 
     fn raw_read(&self, off: u64, buf: &mut [u8]) {
-        self.split(off, buf.len(), |ci, co, r| {
-            let g = self.chunks[ci].read().unwrap();
-            match g.as_deref() {
-                Some(c) => buf[r.clone()].copy_from_slice(&c[co..co + r.len()]),
-                None => buf[r].fill(0),
-            }
+        self.split(off, buf.len(), |chunk, at, r| match chunk.read().unwrap().as_deref() {
+            Some(c) => buf[r.clone()].copy_from_slice(&c[at..at + r.len()]),
+            None => buf[r].fill(0),
         });
     }
 
     fn raw_write(&self, off: u64, buf: &[u8]) {
-        self.split(off, buf.len(), |ci, co, r| {
-            let mut g = self.chunks[ci].write().unwrap();
-            let c = g.get_or_insert_with(|| vec![0u8; CHUNK as usize].into_boxed_slice());
-            c[co..co + r.len()].copy_from_slice(&buf[r]);
+        self.split(off, buf.len(), |chunk, at, r| {
+            let mut c = chunk.write().unwrap();
+            let c = c.get_or_insert_with(|| vec![0; CHUNK as usize].into());
+            c[at..at + r.len()].copy_from_slice(&buf[r]);
         });
     }
 
-    /// Applies a write, remembering the flushed contents of the sectors it
-    /// covers when a volatile cache is simulated.
     fn tracked_write(&self, off: u64, buf: &[u8]) {
-        match &self.volatile {
-            None => self.raw_write(off, buf),
-            Some(v) => {
-                let mut v = v.lock().unwrap();
-                let s = self.sector as u64;
-                for sec in off / s..(off + buf.len() as u64) / s {
-                    v.durable.entry(sec).or_insert_with(|| {
-                        let mut old = vec![0u8; s as usize];
-                        self.raw_read(sec * s, &mut old);
-                        old.into_boxed_slice()
-                    });
-                }
-                self.raw_write(off, buf);
-                v.log.push((off, buf.to_vec()));
-            }
+        let Some(v) = &self.volatile else { return self.raw_write(off, buf) };
+        let mut v = v.lock().unwrap();
+        let sector = self.sector as u64;
+        for at in (off..off + buf.len() as u64).step_by(sector as usize) {
+            v.durable.entry(at).or_insert_with(|| {
+                let mut old = vec![0; sector as usize];
+                self.raw_read(at, &mut old);
+                old
+            });
         }
+        self.raw_write(off, buf);
+        v.log.push((off, buf.to_vec()));
     }
 
-    /// Writes made since the last flush (with a simulated volatile cache).
     pub fn unflushed_writes(&self) -> usize {
         self.volatile.as_ref().map_or(0, |v| v.lock().unwrap().log.len())
     }
 
-    /// Simulates a power loss: of the writes since the last flush, only
-    /// those for which `keep(index, offset, length)` returns true survive.
-    /// Needs [`MemStorage::with_volatile_cache`].
-    pub fn power_loss(&self, mut keep: impl FnMut(usize, u64, usize) -> bool) {
+    /// Goes back to the flushed contents and calls `replay` for each write since the flush, in order.
+    fn lose_power(&self, mut replay: impl FnMut(usize, u64, &[u8])) {
         let v = self.volatile.as_ref().expect("power_loss needs with_volatile_cache");
         let mut v = v.lock().unwrap();
-        let s = self.sector as u64;
-        for (&sec, old) in &v.durable {
-            self.raw_write(sec * s, old);
+        let Volatile { log, durable } = std::mem::take(&mut *v);
+        for (at, old) in durable {
+            self.raw_write(at, &old);
         }
-        for (i, (off, data)) in v.log.iter().enumerate() {
-            if keep(i, *off, data.len()) {
-                self.raw_write(*off, data);
-            }
+        for (i, (off, data)) in log.iter().enumerate() {
+            replay(i, *off, data);
         }
-        v.log.clear();
-        v.durable.clear();
     }
 
-    /// Like [`MemStorage::power_loss`], but decided sector by sector, so
-    /// that writes can be torn: `keep(index, offset)` is asked for every
-    /// sector of every write since the last flush, in order.
+    /// Of the writes since the last flush, only those for which `keep(index, offset, length)` is true
+    /// survive. Needs [`MemStorage::with_volatile_cache`].
+    pub fn power_loss(&self, mut keep: impl FnMut(usize, u64, usize) -> bool) {
+        self.lose_power(|i, off, data| {
+            if keep(i, off, data.len()) {
+                self.raw_write(off, data);
+            }
+        });
+    }
+
+    /// Like [`MemStorage::power_loss`], but tears writes: `keep(index, offset)` decides on each sector.
     pub fn power_loss_torn(&self, mut keep: impl FnMut(usize, u64) -> bool) {
-        let v = self.volatile.as_ref().expect("power_loss_torn needs with_volatile_cache");
-        let mut v = v.lock().unwrap();
-        let s = self.sector as u64;
-        for (&sec, old) in &v.durable {
-            self.raw_write(sec * s, old);
-        }
-        for (i, (off, data)) in v.log.iter().enumerate() {
-            for (j, piece) in data.chunks(s as usize).enumerate() {
-                let at = off + j as u64 * s;
+        self.lose_power(|i, off, data| {
+            for (at, piece) in (off..).step_by(self.sector as usize).zip(data.chunks(self.sector as usize)) {
                 if keep(i, at) {
                     self.raw_write(at, piece);
                 }
             }
-        }
-        v.log.clear();
-        v.durable.clear();
-    }
-
-    fn check(&self, off: u64, len: usize) -> io::Result<()> {
-        check_range(off, len as u64, self.sector, self.size)
+        });
     }
 }
 
-fn injected(what: &str) -> io::Error {
-    io::Error::other(format!("injected {what} failure"))
+fn injected(fail: bool, what: &str) -> io::Result<()> {
+    if fail {
+        return Err(io::Error::other(format!("injected {what} failure")));
+    }
+    Ok(())
 }
 
 impl Storage for MemStorage {
@@ -271,28 +226,18 @@ impl Storage for MemStorage {
     }
 
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.check(off, buf.len())?;
-        self.pause();
-        if self.faults.fail_reads.load(Relaxed) {
-            return Err(injected("read"));
-        }
-        if let Some((s, e)) = *self.faults.bad_range.lock().unwrap() {
-            if off < e && s < off + buf.len() as u64 {
-                return Err(injected("read"));
-            }
-        }
+        let len = buf.len() as u64;
+        self.begin(off, buf.len(), &self.faults.fail_reads, "read")?;
+        let bad = *self.faults.bad_range.lock().unwrap();
+        injected(bad.is_some_and(|(start, end)| off < end && start < off + len), "read")?;
         self.raw_read(off, buf);
         self.io.reads.fetch_add(1, Relaxed);
-        self.io.read_bytes.fetch_add(buf.len() as u64, Relaxed);
+        self.io.read_bytes.fetch_add(len, Relaxed);
         Ok(())
     }
 
     fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
-        self.check(off, buf.len())?;
-        self.pause();
-        if self.faults.fail_writes.load(Relaxed) {
-            return Err(injected("write"));
-        }
+        self.begin(off, buf.len(), &self.faults.fail_writes, "write")?;
         self.tracked_write(off, buf);
         self.io.writes.fetch_add(1, Relaxed);
         self.io.write_bytes.fetch_add(buf.len() as u64, Relaxed);
@@ -300,93 +245,75 @@ impl Storage for MemStorage {
     }
 
     fn flush(&self) -> io::Result<()> {
-        if self.faults.fail_flushes.load(Relaxed) {
-            return Err(injected("flush"));
-        }
+        injected(self.faults.fail_flushes.load(Relaxed), "flush")?;
         if let Some(v) = &self.volatile {
-            let mut v = v.lock().unwrap();
-            v.log.clear();
-            v.durable.clear();
+            *v.lock().unwrap() = Volatile::default();
         }
         self.io.flushes.fetch_add(1, Relaxed);
         Ok(())
     }
 
     fn trim(&self, off: u64, len: u64) -> io::Result<()> {
-        check_range(off, len, self.sector, self.size)?;
-        if self.faults.fail_trims.load(Relaxed) {
-            return Err(injected("trim"));
-        }
+        check_range(self, off, len)?;
+        injected(self.faults.fail_trims.load(Relaxed), "trim")?;
         self.io.trims.fetch_add(1, Relaxed);
         if self.volatile.is_some() {
-            // Simulated as a write of zeros so a power loss can undo it.
-            let zeros = vec![0u8; CHUNK as usize];
-            let mut pos = off;
-            while pos < off + len {
-                let n = (off + len - pos).min(CHUNK);
-                self.tracked_write(pos, &zeros[..n as usize]);
-                pos += n;
+            // Writes zeros, so that a power loss can undo it.
+            let zeros = vec![0; CHUNK as usize];
+            for at in (off..off + len).step_by(CHUNK as usize) {
+                self.tracked_write(at, &zeros[..CHUNK.min(off + len - at) as usize]);
             }
             return Ok(());
         }
-        self.split(off, len as usize, |ci, co, r| {
-            let mut g = self.chunks[ci].write().unwrap();
-            if co == 0 && r.len() as u64 == CHUNK {
-                *g = None;
-            } else if let Some(c) = g.as_deref_mut() {
-                c[co..co + r.len()].fill(0);
+        self.split(off, len as usize, |chunk, at, r| {
+            let mut c = chunk.write().unwrap();
+            if r.len() as u64 == CHUNK {
+                *c = None;
+            } else if let Some(c) = c.as_deref_mut() {
+                c[at..at + r.len()].fill(0);
             }
         });
         Ok(())
     }
 }
 
-/// A file or device opened with the platform's positional I/O.
-///
-/// On Windows, I/O on one synchronous handle is serialized by the I/O
-/// manager, so the file is either opened several times, each request
-/// borrowing a handle ([`IoMode::Handles`]), or opened once for overlapped
-/// I/O, where requests never wait for each other ([`IoMode::Overlapped`]).
 pub struct FileStorage {
     io: Io,
     size: u64,
     sector: u32,
-    /// Unbuffered I/O: buffers that are not 4 KiB-aligned are copied
-    /// through aligned ones.
+    /// Unbuffered I/O, which needs aligned buffers: others are copied through `bounce`.
     aligned: bool,
     bounce: BufPool,
     trim: TrimMode,
     flush: FlushMode,
 }
 
-/// How a [`FileStorage`] on Windows issues its I/O. Elsewhere both modes use
-/// the positional I/O of one file descriptor, which never serializes.
+/// How a [`FileStorage`] on Windows issues its I/O; the I/O manager serializes requests on one
+/// synchronous handle. Elsewhere both modes use one descriptor, which never serializes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoMode {
     /// This many synchronous handles; each request borrows one.
     Handles(usize),
-    /// One handle opened for overlapped I/O; each request waits for its own
-    /// completion.
+    /// One handle; each request waits for its own completion.
     Overlapped,
 }
 
 impl IoMode {
-    /// Parses `handles`, `handles:N` or `overlapped`; plain `handles` uses
-    /// `default_handles` handles.
+    /// Takes `handles` (for `default_handles`), `handles:N` with N from 1 to 64, or `overlapped`.
     pub fn parse(s: &str, default_handles: usize) -> Option<IoMode> {
         match s.trim() {
             "overlapped" => Some(IoMode::Overlapped),
             "handles" => Some(IoMode::Handles(default_handles)),
-            other => {
-                let n: usize = other.strip_prefix("handles:")?.parse().ok()?;
+            s => {
+                let n = s.strip_prefix("handles:")?.parse().ok()?;
                 (1..=64).contains(&n).then_some(IoMode::Handles(n))
             }
         }
     }
 }
 
-impl std::fmt::Display for IoMode {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for IoMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             IoMode::Handles(n) => write!(f, "{n} synchronous handles"),
             IoMode::Overlapped => write!(f, "overlapped I/O"),
@@ -400,32 +327,24 @@ enum Io {
     Overlapped(crate::win::OverlappedFile),
 }
 
-/// How [`FileStorage`] passes trims on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrimMode {
-    /// Trims are dropped.
     Ignore,
-    /// A raw Windows disk: IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES.
     #[cfg(windows)]
     Disk,
-    /// A Linux block device: BLKDISCARD.
     #[cfg(target_os = "linux")]
     Discard,
-    /// A macOS disk: DKIOCUNMAP.
     #[cfg(target_os = "macos")]
     Unmap,
 }
 
-/// How [`FileStorage`] makes the writes that returned durable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FlushMode {
-    /// fdatasync (Linux: for a block device it also flushes the device's
-    /// cache), F_FULLFSYNC on a macOS file, FlushFileBuffers on Windows
-    /// (for a disk it sends the disk a cache flush).
+    /// fdatasync, F_FULLFSYNC on macOS, FlushFileBuffers on Windows; on a Linux or Windows disk they
+    /// flush the disk's cache too.
     Data,
-    /// A macOS disk: its own synchronize request. On a device node fsync
-    /// returns without reaching the disk's cache and F_FULLFSYNC fails with
-    /// ENOTTY.
+    /// A macOS disk's own synchronize request: on a device node fsync does not reach the disk's cache
+    /// and F_FULLFSYNC fails with ENOTTY.
     #[cfg(target_os = "macos")]
     Disk,
 }
@@ -433,64 +352,48 @@ pub(crate) enum FlushMode {
 struct Handles {
     files: Vec<File>,
     free: Mutex<Vec<usize>>,
-    cv: std::sync::Condvar,
+    returned: Condvar,
 }
 
 impl Handles {
     fn new(files: Vec<File>) -> Self {
-        let free = Mutex::new((0..files.len()).collect());
-        Handles { files, free, cv: std::sync::Condvar::new() }
+        Handles { free: Mutex::new((0..files.len()).collect()), files, returned: Condvar::new() }
     }
 
     fn with<R>(&self, f: impl FnOnce(&File) -> R) -> R {
-        if self.files.len() == 1 {
-            return f(&self.files[0]);
+        if let [only] = &self.files[..] {
+            return f(only);
         }
-        let i = {
-            let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(i) = free.pop() {
-                    break i;
-                }
-                free = self.cv.wait(free).unwrap_or_else(|e| e.into_inner());
-            }
-        };
+        let free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = self.returned.wait_while(free, |free| free.is_empty()).unwrap_or_else(|e| e.into_inner());
+        let i = free.pop().expect("a free handle");
+        drop(free);
         let r = f(&self.files[i]);
         self.free.lock().unwrap_or_else(|e| e.into_inner()).push(i);
-        self.cv.notify_one();
+        self.returned.notify_one();
         r
     }
 }
 
 impl FileStorage {
-    /// Opens an existing regular file for reading and writing. Its size must
-    /// be a whole number of sectors.
     pub fn open(path: &Path, sector: u32) -> io::Result<Self> {
-        let open = || std::fs::OpenOptions::new().read(true).write(true).open(path);
-        let first = open()?;
-        let size = first.metadata()?.len();
+        let handles = if cfg!(windows) { 16 } else { 1 };
+        let open = |_| OpenOptions::new().read(true).write(true).open(path);
+        let files = (0..handles).map(open).collect::<io::Result<Vec<File>>>()?;
+        let size = files[0].metadata()?.len();
         if !sector.is_power_of_two() || !(512..=4096).contains(&sector) || size % sector as u64 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{}: size {size} is not a whole number of {sector}-byte sectors", path.display()),
-            ));
-        }
-        let mut files = vec![first];
-        if cfg!(windows) {
-            for _ in 1..16 {
-                files.push(open()?);
-            }
+            let path = path.display();
+            return Err(invalid(format!("{path}: size {size} is not a whole number of {sector}-byte sectors")));
         }
         Ok(Self::from_files(files, size, sector, false, TrimMode::Ignore))
     }
 
-    /// Wraps handles that are all open on the same file or device.
+    /// `files` are all open on the same file or device; `aligned` says that they are unbuffered.
     pub(crate) fn from_files(files: Vec<File>, size: u64, sector: u32, aligned: bool, trim: TrimMode) -> Self {
         assert!(!files.is_empty());
         Self::with_io(Io::Handles(Handles::new(files)), size, sector, aligned, trim)
     }
 
-    /// Wraps one handle opened for overlapped I/O.
     #[cfg(windows)]
     pub(crate) fn from_overlapped(
         file: crate::win::OverlappedFile,
@@ -506,27 +409,20 @@ impl FileStorage {
         FileStorage { io, size, sector, aligned, bounce: BufPool::new(32, 16 << 20), trim, flush: FlushMode::Data }
     }
 
-    /// Another handle on the same open files, their descriptors duplicated:
-    /// what the files hold (an exclusive open, a lock) both share, and it
-    /// lasts until the last of them is closed.
+    /// Shares the open files: an exclusive open or a lock lasts until the last clone is closed.
     pub fn try_clone(&self) -> io::Result<Self> {
         let files = match &self.io {
-            Io::Handles(h) => h.files.iter().map(File::try_clone).collect::<io::Result<Vec<File>>>()?,
+            Io::Handles(h) => h.files.iter().map(File::try_clone).collect::<io::Result<_>>()?,
             #[cfg(windows)]
             Io::Overlapped(_) => {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, "a handle for overlapped I/O is not cloned"))
             }
         };
-        let mut s = Self::with_io(Io::Handles(Handles::new(files)), self.size, self.sector, self.aligned, self.trim);
-        s.flush = self.flush;
-        Ok(s)
+        Ok(Self::from_files(files, self.size, self.sector, self.aligned, self.trim).with_flush(self.flush))
     }
 
-    /// Makes writes durable the way `flush` says instead.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub(crate) fn with_flush(mut self, flush: FlushMode) -> Self {
-        self.flush = flush;
-        self
+    pub(crate) fn with_flush(self, flush: FlushMode) -> Self {
+        Self { flush, ..self }
     }
 
     fn pread(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
@@ -545,39 +441,14 @@ impl FileStorage {
         }
     }
 
-    fn misaligned(&self, p: *const u8) -> bool {
-        self.aligned && p as usize % ALIGN != 0
+    fn misaligned(&self, buf: &[u8]) -> bool {
+        self.aligned && buf.as_ptr() as usize % ALIGN != 0
     }
 
-    /// One of the handles, to open readers from.
-    fn any_file(&self) -> &File {
-        match &self.io {
-            Io::Handles(h) => &h.files[0],
-            #[cfg(windows)]
-            Io::Overlapped(f) => f.file(),
-        }
-    }
-
-    /// Creates a new file of `size` bytes (sparse where the file system
-    /// allows) and opens it.
     pub fn create(path: &Path, size: u64, sector: u32) -> io::Result<Self> {
-        let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
-        f.set_len(size)?;
-        drop(f);
+        OpenOptions::new().write(true).create_new(true).open(path)?.set_len(size)?;
         Self::open(path, sector)
     }
-}
-
-/// See [`Storage::reader`]. A buffered Windows handle's writes sit in the
-/// system cache, where an unbuffered reader would not see them.
-#[cfg(windows)]
-fn reader_of(f: &File, unbuffered: bool) -> Option<io::Result<File>> {
-    unbuffered.then(|| crate::win::reopen_for_overlapped_reads(f))
-}
-
-#[cfg(not(windows))]
-fn reader_of(f: &File, _unbuffered: bool) -> Option<io::Result<File>> {
-    Some(f.try_clone())
 }
 
 #[cfg(unix)]
@@ -590,16 +461,15 @@ fn pwrite(f: &File, off: u64, buf: &[u8]) -> io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(f, buf, off)
 }
 
+/// Repeats `step`, which does I/O from a position on, until `len` bytes are done; `end` is the error
+/// for a step that does nothing.
 #[cfg(windows)]
-fn pread(f: &File, mut off: u64, mut buf: &mut [u8]) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        match f.seek_read(buf, off) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) => {
-                buf = &mut buf[n..];
-                off += n as u64;
-            }
+fn whole(len: usize, end: io::ErrorKind, mut step: impl FnMut(usize) -> io::Result<usize>) -> io::Result<()> {
+    let mut done = 0;
+    while done < len {
+        match step(done) {
+            Ok(0) => return Err(end.into()),
+            Ok(n) => done += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
@@ -608,20 +478,15 @@ fn pread(f: &File, mut off: u64, mut buf: &mut [u8]) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn pwrite(f: &File, mut off: u64, mut buf: &[u8]) -> io::Result<()> {
+fn pread(f: &File, off: u64, buf: &mut [u8]) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        match f.seek_write(buf, off) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => {
-                buf = &buf[n..];
-                off += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
+    whole(buf.len(), io::ErrorKind::UnexpectedEof, |at| f.seek_read(&mut buf[at..], off + at as u64))
+}
+
+#[cfg(windows)]
+fn pwrite(f: &File, off: u64, buf: &[u8]) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    whole(buf.len(), io::ErrorKind::WriteZero, |at| f.seek_write(&buf[at..], off + at as u64))
 }
 
 impl Storage for FileStorage {
@@ -634,28 +499,40 @@ impl Storage for FileStorage {
     }
 
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
-        check_range(off, buf.len() as u64, self.sector, self.size)?;
-        if self.misaligned(buf.as_ptr()) {
-            let mut t = self.bounce.get(buf.len());
-            self.pread(off, &mut t)?;
-            buf.copy_from_slice(&t);
-            return Ok(());
+        check_range(self, off, buf.len() as u64)?;
+        if !self.misaligned(buf) {
+            return self.pread(off, buf);
         }
-        self.pread(off, buf)
-    }
-
-    fn reader(&self) -> Option<io::Result<File>> {
-        reader_of(self.any_file(), self.aligned)
+        let mut t = self.bounce.get(buf.len());
+        self.pread(off, &mut t)?;
+        buf.copy_from_slice(&t);
+        Ok(())
     }
 
     fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
-        check_range(off, buf.len() as u64, self.sector, self.size)?;
-        if self.misaligned(buf.as_ptr()) {
-            let mut t = self.bounce.get(buf.len());
-            t.copy_from_slice(buf);
-            return self.pwrite(off, &t);
+        check_range(self, off, buf.len() as u64)?;
+        if !self.misaligned(buf) {
+            return self.pwrite(off, buf);
         }
-        self.pwrite(off, buf)
+        let mut t = self.bounce.get(buf.len());
+        t.copy_from_slice(buf);
+        self.pwrite(off, &t)
+    }
+
+    #[cfg(windows)]
+    fn reader(&self) -> Option<io::Result<File>> {
+        let f = match &self.io {
+            Io::Handles(h) => &h.files[0],
+            Io::Overlapped(f) => f.file(),
+        };
+        // An unbuffered reader would not see a buffered handle's writes, which sit in the system cache.
+        self.aligned.then(|| crate::win::reopen_for_overlapped_reads(f))
+    }
+
+    #[cfg(not(windows))]
+    fn reader(&self) -> Option<io::Result<File>> {
+        let Io::Handles(h) = &self.io;
+        Some(h.files[0].try_clone())
     }
 
     fn flush(&self) -> io::Result<()> {
@@ -669,22 +546,19 @@ impl Storage for FileStorage {
     }
 
     fn trim(&self, off: u64, len: u64) -> io::Result<()> {
-        check_range(off, len, self.sector, self.size)?;
-        match self.trim {
-            TrimMode::Ignore => Ok(()),
+        check_range(self, off, len)?;
+        match (&self.io, self.trim) {
+            (_, TrimMode::Ignore) => Ok(()),
             #[cfg(windows)]
-            TrimMode::Disk => match &self.io {
-                Io::Handles(h) => h.with(|f| crate::win::trim_disk(&crate::win::Ioctl::Sync(f), off, len)),
-                Io::Overlapped(f) => crate::win::trim_disk(&crate::win::Ioctl::Overlapped(f), off, len),
-            },
+            (Io::Handles(h), TrimMode::Disk) => {
+                h.with(|f| crate::win::trim_disk(&crate::win::Ioctl::Sync(f), off, len))
+            }
+            #[cfg(windows)]
+            (Io::Overlapped(f), TrimMode::Disk) => crate::win::trim_disk(&crate::win::Ioctl::Overlapped(f), off, len),
             #[cfg(target_os = "linux")]
-            TrimMode::Discard => match &self.io {
-                Io::Handles(h) => h.with(|f| crate::unix::discard(f, off, len)),
-            },
+            (Io::Handles(h), TrimMode::Discard) => h.with(|f| crate::unix::discard(f, off, len)),
             #[cfg(target_os = "macos")]
-            TrimMode::Unmap => match &self.io {
-                Io::Handles(h) => h.with(|f| crate::unix::unmap(f, off, len)),
-            },
+            (Io::Handles(h), TrimMode::Unmap) => h.with(|f| crate::unix::unmap(f, off, len)),
         }
     }
 }

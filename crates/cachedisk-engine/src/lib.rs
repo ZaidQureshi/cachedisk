@@ -1,14 +1,4 @@
-//! The cachedisk cache engine: an SSD cache in front of a network block device
-//! (a TrueNAS zvol shared over iSCSI).
-//!
-//! The NAS volume starts with a small header ([`format::ImageHeader`]); the
-//! virtual disk Windows sees begins 1 MiB in. The cache device (a partition
-//! or a preallocated file) holds a superblock, two areas for the saved cache
-//! map, an optional write log ([`log`]), and 256 KiB line slots. See
-//! [`engine`] for how reads, writes and restarts work.
-//!
-//! The crate uses only the standard library (and the workspace's aligned-buf
-//! crate).
+//! An SSD cache in front of a network block device; standard library only.
 
 pub use aligned_buf as align;
 pub mod crc32c;

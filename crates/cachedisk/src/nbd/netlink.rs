@@ -1,201 +1,25 @@
-//! Generic netlink, just enough for the kernel's "nbd" family
-//! (include/uapi/linux/nbd-netlink.h): connect, reconfigure, disconnect.
-//! All three need CAP_SYS_ADMIN.
+//! What it takes of generic netlink to command the kernel's "nbd" family (include/uapi/linux/nbd-netlink.h).
+//! Every command needs CAP_SYS_ADMIN.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::process::{Command, Stdio};
 
-const AF_NETLINK: i32 = 16;
-const SOCK_RAW: i32 = 3;
-const SOCK_CLOEXEC: i32 = 0o2_000_000;
-const NETLINK_GENERIC: i32 = 16;
 const NLM_F_REQUEST: u16 = 0x01;
 const NLM_F_ACK: u16 = 0x04;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
+/// Of a message: nlmsghdr, then genlmsghdr.
+const NL_HEAD: usize = 16;
+const HEAD: usize = 20;
+
 const GENL_ID_CTRL: u16 = 16;
 const CTRL_CMD_GETFAMILY: u8 = 3;
 const CTRL_ATTR_FAMILY_ID: u16 = 1;
 const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+
 const NLA_F_NESTED: u16 = 1 << 15;
 const NLA_F_NET_BYTEORDER: u16 = 1 << 14;
-
-#[repr(C)]
-struct SockaddrNl {
-    nl_family: u16,
-    nl_pad: u16,
-    nl_pid: u32,
-    nl_groups: u32,
-}
-
-extern "C" {
-    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
-    fn bind(fd: i32, addr: *const SockaddrNl, len: u32) -> i32;
-    fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
-    fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
-}
-
-/// One generic netlink request: headers, then attributes.
-pub(crate) struct Msg {
-    buf: Vec<u8>,
-}
-
-impl Msg {
-    pub(crate) fn new(family: u16, cmd: u8, version: u8) -> Msg {
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_len, set when sent
-        buf.extend_from_slice(&family.to_ne_bytes());
-        buf.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
-        buf.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_seq, set when sent
-        buf.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid: the kernel fills it
-        buf.extend_from_slice(&[cmd, version, 0, 0]);
-        Msg { buf }
-    }
-
-    pub(crate) fn put(&mut self, ty: u16, data: &[u8]) -> &mut Msg {
-        self.buf.extend_from_slice(&((4 + data.len()) as u16).to_ne_bytes());
-        self.buf.extend_from_slice(&ty.to_ne_bytes());
-        self.buf.extend_from_slice(data);
-        while self.buf.len() % 4 != 0 {
-            self.buf.push(0);
-        }
-        self
-    }
-
-    pub(crate) fn put_u32(&mut self, ty: u16, v: u32) -> &mut Msg {
-        self.put(ty, &v.to_ne_bytes())
-    }
-
-    pub(crate) fn put_u64(&mut self, ty: u16, v: u64) -> &mut Msg {
-        self.put(ty, &v.to_ne_bytes())
-    }
-
-    pub(crate) fn put_str(&mut self, ty: u16, s: &str) -> &mut Msg {
-        let mut d = s.as_bytes().to_vec();
-        d.push(0);
-        self.put(ty, &d)
-    }
-
-    /// Starts a nested attribute; pass the result to `end_nest`.
-    pub(crate) fn begin_nest(&mut self, ty: u16) -> usize {
-        let at = self.buf.len();
-        self.buf.extend_from_slice(&0u16.to_ne_bytes());
-        self.buf.extend_from_slice(&(ty | NLA_F_NESTED).to_ne_bytes());
-        at
-    }
-
-    pub(crate) fn end_nest(&mut self, at: usize) {
-        let len = (self.buf.len() - at) as u16;
-        self.buf[at..at + 2].copy_from_slice(&len.to_ne_bytes());
-    }
-}
-
-type Attrs = Vec<(u16, Vec<u8>)>;
-
-fn parse_attrs(mut b: &[u8]) -> Attrs {
-    let mut out = Vec::new();
-    while b.len() >= 4 {
-        let len = u16::from_ne_bytes([b[0], b[1]]) as usize;
-        let ty = u16::from_ne_bytes([b[2], b[3]]) & !(NLA_F_NESTED | NLA_F_NET_BYTEORDER);
-        if len < 4 || len > b.len() {
-            break;
-        }
-        out.push((ty, b[4..len].to_vec()));
-        let next = (len + 3) & !3;
-        if next >= b.len() {
-            break;
-        }
-        b = &b[next..];
-    }
-    out
-}
-
-struct Socket {
-    fd: OwnedFd,
-    seq: u32,
-}
-
-impl Socket {
-    fn open() -> io::Result<Socket> {
-        // SAFETY: plain socket(2); the result is checked before use.
-        let fd = unsafe { socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: fd is a new descriptor that nothing else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let sa = SockaddrNl { nl_family: AF_NETLINK as u16, nl_pad: 0, nl_pid: 0, nl_groups: 0 };
-        // SAFETY: sa is a valid sockaddr_nl for the call's duration.
-        if unsafe { bind(fd.as_raw_fd(), &sa, std::mem::size_of::<SockaddrNl>() as u32) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Socket { fd, seq: 0 })
-    }
-
-    /// Sends `msg` and returns the attributes of each reply message that
-    /// came before the kernel's acknowledgement.
-    fn request(&mut self, mut msg: Msg) -> io::Result<Vec<Attrs>> {
-        self.seq = self.seq.wrapping_add(1);
-        let seq = self.seq;
-        let len = msg.buf.len() as u32;
-        msg.buf[0..4].copy_from_slice(&len.to_ne_bytes());
-        msg.buf[8..12].copy_from_slice(&seq.to_ne_bytes());
-        // SAFETY: the buffer is valid for its length.
-        if unsafe { send(self.fd.as_raw_fd(), msg.buf.as_ptr(), msg.buf.len(), 0) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut replies = Vec::new();
-        let mut buf = vec![0u8; 65536];
-        loop {
-            // SAFETY: the buffer is valid for its length.
-            let n = unsafe { recv(self.fd.as_raw_fd(), buf.as_mut_ptr(), buf.len(), 0) };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(e);
-            }
-            let n = n as usize;
-            let mut off = 0;
-            while off + 16 <= n {
-                let word = |at: usize| u32::from_ne_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
-                let mlen = word(off) as usize;
-                let mtype = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
-                let mseq = word(off + 8);
-                if mlen < 16 || off + mlen > n {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "bad netlink message"));
-                }
-                if mseq == seq {
-                    match mtype {
-                        NLMSG_ERROR if mlen >= 20 => {
-                            let err = word(off + 16) as i32;
-                            return if err == 0 { Ok(replies) } else { Err(io::Error::from_raw_os_error(-err)) };
-                        }
-                        NLMSG_DONE => return Ok(replies),
-                        _ if mlen >= 20 => replies.push(parse_attrs(&buf[off + 20..off + mlen])),
-                        _ => {}
-                    }
-                }
-                off += (mlen + 3) & !3;
-            }
-        }
-    }
-
-    /// Resolves a generic netlink family by name.
-    fn family(&mut self, name: &str) -> io::Result<u16> {
-        let mut m = Msg::new(GENL_ID_CTRL, CTRL_CMD_GETFAMILY, 1);
-        m.put_str(CTRL_ATTR_FAMILY_NAME, name);
-        for attrs in self.request(m)? {
-            for (ty, data) in attrs {
-                if ty == CTRL_ATTR_FAMILY_ID && data.len() >= 2 {
-                    return Ok(u16::from_ne_bytes([data[0], data[1]]));
-                }
-            }
-        }
-        Err(io::Error::new(io::ErrorKind::NotFound, format!("no generic netlink family {name}")))
-    }
-}
 
 const VERSION: u8 = 1;
 const CMD_CONNECT: u8 = 1;
@@ -213,14 +37,154 @@ const ATTR_BACKEND_IDENTIFIER: u16 = 10;
 const SOCK_ITEM: u16 = 1;
 const SOCK_FD: u16 = 1;
 
-/// What a new device is given.
+/// A request being built. Its length and sequence number are filled in when it is sent.
+struct Msg {
+    buf: Vec<u8>,
+}
+
+impl Msg {
+    fn new(family: u16, cmd: u8, version: u8) -> Msg {
+        let mut buf = vec![0; HEAD];
+        buf[4..6].copy_from_slice(&family.to_ne_bytes());
+        buf[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
+        buf[16..18].copy_from_slice(&[cmd, version]);
+        Msg { buf }
+    }
+
+    /// Adds an attribute whose data `fill` appends.
+    fn attr(&mut self, ty: u16, fill: impl FnOnce(&mut Msg)) -> &mut Msg {
+        let at = self.buf.len();
+        self.buf.extend_from_slice(&[0; 2]);
+        self.buf.extend_from_slice(&ty.to_ne_bytes());
+        fill(self);
+        let end = self.buf.len();
+        self.buf[at..at + 2].copy_from_slice(&((end - at) as u16).to_ne_bytes());
+        // The padding is not part of the attribute's length.
+        self.buf.resize(end.next_multiple_of(4), 0);
+        self
+    }
+
+    fn put(&mut self, ty: u16, data: &[u8]) -> &mut Msg {
+        self.attr(ty, |m| m.buf.extend_from_slice(data))
+    }
+
+    fn put_u64(&mut self, ty: u16, v: u64) -> &mut Msg {
+        self.put(ty, &v.to_ne_bytes())
+    }
+
+    fn put_str(&mut self, ty: u16, s: &str) -> &mut Msg {
+        self.put(ty, &[s.as_bytes(), &[0]].concat())
+    }
+}
+
+type Attrs = Vec<(u16, Vec<u8>)>;
+
+fn parse_attrs(mut b: &[u8]) -> Attrs {
+    let mut out = Vec::new();
+    while let [l0, l1, t0, t1, ..] = *b {
+        let len = usize::from(u16::from_ne_bytes([l0, l1]));
+        let Some(data) = b.get(4..len) else { break };
+        out.push((u16::from_ne_bytes([t0, t1]) & !(NLA_F_NESTED | NLA_F_NET_BYTEORDER), data.to_vec()));
+        b = b.get(len.next_multiple_of(4)..).unwrap_or_default();
+    }
+    out
+}
+
+/// The start of the first attribute `ty` that is long enough.
+fn find<const N: usize>(attrs: &Attrs, ty: u16) -> Option<[u8; N]> {
+    attrs.iter().filter(|a| a.0 == ty).find_map(|a| a.1.first_chunk().copied())
+}
+
+/// The result of a system call that returns less than 0 for an error.
+fn check(r: isize) -> io::Result<usize> {
+    usize::try_from(r).map_err(|_| io::Error::last_os_error())
+}
+
+struct Socket {
+    fd: OwnedFd,
+    seq: u32,
+}
+
+impl Socket {
+    fn open() -> io::Result<Socket> {
+        extern "C" {
+            fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+            fn bind(fd: i32, addr: *const [u16; 6], len: u32) -> i32;
+        }
+        const AF_NETLINK: i32 = 16;
+        const SOCK_RAW: i32 = 3;
+        const SOCK_CLOEXEC: i32 = 0o2_000_000;
+        const NETLINK_GENERIC: i32 = 16;
+        // SAFETY: only integers.
+        let fd = check(unsafe { socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC) } as isize)?;
+        // SAFETY: a new descriptor that nothing else owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
+        // A sockaddr_nl of 12 bytes: the family, then a port and groups of 0, for the kernel to choose.
+        let addr = [AF_NETLINK as u16, 0, 0, 0, 0, 0];
+        // SAFETY: the address is valid for the length given.
+        check(unsafe { bind(fd.as_raw_fd(), &addr, 12) } as isize)?;
+        Ok(Socket { fd, seq: 0 })
+    }
+
+    /// Sends `msg`, and returns the attributes of all replies up to the kernel's acknowledgement.
+    fn request(&mut self, mut msg: Msg) -> io::Result<Attrs> {
+        extern "C" {
+            fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
+            fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let len = msg.buf.len();
+        msg.buf[..4].copy_from_slice(&(len as u32).to_ne_bytes());
+        msg.buf[8..12].copy_from_slice(&self.seq.to_ne_bytes());
+        let fd = self.fd.as_raw_fd();
+        // SAFETY: the buffer is valid for its length.
+        check(unsafe { send(fd, msg.buf.as_ptr(), len, 0) })?;
+        let mut attrs = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        loop {
+            // SAFETY: as above.
+            let n = match check(unsafe { recv(fd, buf.as_mut_ptr(), buf.len(), 0) }) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                r => r?,
+            };
+            let mut rest = &buf[..n];
+            while rest.len() >= NL_HEAD {
+                let word = |at: usize| u32::from_ne_bytes([rest[at], rest[at + 1], rest[at + 2], rest[at + 3]]);
+                let len = word(0) as usize;
+                if len < NL_HEAD || len > rest.len() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "bad netlink message"));
+                }
+                if word(8) == self.seq {
+                    match u16::from_ne_bytes([rest[4], rest[5]]) {
+                        NLMSG_ERROR if len >= HEAD => {
+                            let err = word(NL_HEAD) as i32;
+                            return if err == 0 { Ok(attrs) } else { Err(io::Error::from_raw_os_error(-err)) };
+                        }
+                        NLMSG_DONE => return Ok(attrs),
+                        _ => attrs.extend(parse_attrs(rest.get(HEAD..len).unwrap_or_default())),
+                    }
+                }
+                rest = rest.get(len.next_multiple_of(4)..).unwrap_or_default();
+            }
+        }
+    }
+
+    fn family(&mut self, name: &str) -> io::Result<u16> {
+        let mut m = Msg::new(GENL_ID_CTRL, CTRL_CMD_GETFAMILY, 1);
+        m.put_str(CTRL_ATTR_FAMILY_NAME, name);
+        find(&self.request(m)?, CTRL_ATTR_FAMILY_ID)
+            .map(u16::from_ne_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("no generic netlink family {name}")))
+    }
+}
+
 pub(crate) struct Connect<'a> {
     pub size: u64,
     pub block: u64,
-    /// Seconds before a request counts as lost; 0 keeps the block layer's
-    /// timer and never drops the connection for a slow request.
+    /// Seconds before a request counts as lost. 0 keeps the block layer's timer, which never drops the connection
+    /// for a slow request.
     pub timeout: u64,
-    /// Seconds requests wait for a new connection once the old one died.
+    /// Seconds that requests wait for a new connection once the old one died.
     pub dead_timeout: u64,
     pub server_flags: u64,
     pub backend: &'a str,
@@ -228,23 +192,16 @@ pub(crate) struct Connect<'a> {
     pub fds: &'a [RawFd],
 }
 
-/// The nbd family, loading the module if the kernel has it but has not
-/// loaded it.
+/// The nbd family; loads the kernel's module if need be.
 fn open() -> io::Result<(Socket, u16)> {
     let mut s = Socket::open()?;
     match s.family("nbd") {
-        Ok(f) => return Ok((s, f)),
-        Err(e) if e.kind() != io::ErrorKind::NotFound && e.raw_os_error() != Some(2) => return Err(e),
-        Err(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        r => return r.map(|f| (s, f)),
     }
-    let loaded = std::process::Command::new("modprobe")
-        .arg("nbd")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|st| st.success());
-    if loaded {
+    let mut modprobe = Command::new("modprobe");
+    modprobe.arg("nbd").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if modprobe.status().is_ok_and(|st| st.success()) {
         iscsi_target::info!("loaded the kernel's nbd module");
         if let Ok(f) = s.family("nbd") {
             return Ok((s, f));
@@ -258,66 +215,59 @@ fn open() -> io::Result<(Socket, u16)> {
 }
 
 fn put_sockets(m: &mut Msg, fds: &[RawFd]) {
-    let socks = m.begin_nest(ATTR_SOCKETS);
-    for &fd in fds {
-        let item = m.begin_nest(SOCK_ITEM);
-        m.put_u32(SOCK_FD, fd as u32);
-        m.end_nest(item);
-    }
-    m.end_nest(socks);
-}
-
-fn denied(e: io::Error, what: &str) -> io::Error {
-    if e.raw_os_error() == Some(1) {
-        io::Error::new(io::ErrorKind::PermissionDenied, format!("{what} needs root (CAP_SYS_ADMIN)"))
-    } else {
-        io::Error::new(e.kind(), format!("{what} failed: {e}"))
-    }
-}
-
-/// Binds a free device (the kernel picks or makes one) to the socket;
-/// returns its index.
-pub(crate) fn connect(c: &Connect) -> io::Result<u32> {
-    let (mut s, family) = open()?;
-    let mut m = Msg::new(family, CMD_CONNECT, VERSION);
-    m.put_u64(ATTR_SIZE_BYTES, c.size)
-        .put_u64(ATTR_BLOCK_SIZE_BYTES, c.block)
-        .put_u64(ATTR_TIMEOUT, c.timeout)
-        .put_u64(ATTR_DEAD_CONN_TIMEOUT, c.dead_timeout)
-        .put_u64(ATTR_SERVER_FLAGS, c.server_flags)
-        .put_u64(ATTR_CLIENT_FLAGS, 0)
-        .put_str(ATTR_BACKEND_IDENTIFIER, c.backend);
-    put_sockets(&mut m, c.fds);
-    for attrs in s.request(m).map_err(|e| denied(e, "attaching an NBD device"))? {
-        for (ty, data) in attrs {
-            if ty == ATTR_INDEX && data.len() >= 4 {
-                return Ok(u32::from_ne_bytes([data[0], data[1], data[2], data[3]]));
-            }
+    m.attr(ATTR_SOCKETS | NLA_F_NESTED, |m| {
+        for fd in fds {
+            m.attr(SOCK_ITEM | NLA_F_NESTED, |m| {
+                m.put(SOCK_FD, &fd.to_ne_bytes());
+            });
         }
-    }
-    Err(io::Error::new(io::ErrorKind::InvalidData, "the kernel did not say which NBD device it bound"))
+    });
 }
 
-/// Gives a device whose connections died new ones: each socket takes the
-/// place of the first dead connection. The kernel answers success also
-/// when it found no dead connection to replace (another process still
-/// serves the device); it then lets go of the socket, which the caller sees
-/// as the other end closing.
+/// Runs the command `cmd` with the attributes that `fill` adds. `what` starts an error's message.
+fn command(cmd: u8, what: &str, fill: impl FnOnce(&mut Msg)) -> io::Result<Attrs> {
+    let (mut s, family) = open()?;
+    let mut m = Msg::new(family, cmd, VERSION);
+    fill(&mut m);
+    s.request(m).map_err(|e| match e.raw_os_error() {
+        Some(1) => io::Error::new(io::ErrorKind::PermissionDenied, format!("{what} needs root (CAP_SYS_ADMIN)")),
+        _ => io::Error::new(e.kind(), format!("{what} failed: {e}")),
+    })
+}
+
+/// Attaches a free device, which the kernel picks or makes, and returns its index.
+pub(crate) fn connect(c: &Connect) -> io::Result<u32> {
+    let attrs = command(CMD_CONNECT, "attaching an NBD device", |m| {
+        m.put_u64(ATTR_SIZE_BYTES, c.size)
+            .put_u64(ATTR_BLOCK_SIZE_BYTES, c.block)
+            .put_u64(ATTR_TIMEOUT, c.timeout)
+            .put_u64(ATTR_DEAD_CONN_TIMEOUT, c.dead_timeout)
+            .put_u64(ATTR_SERVER_FLAGS, c.server_flags)
+            .put_u64(ATTR_CLIENT_FLAGS, 0)
+            .put_str(ATTR_BACKEND_IDENTIFIER, c.backend);
+        put_sockets(m, c.fds);
+    })?;
+    find(&attrs, ATTR_INDEX).map(u32::from_ne_bytes).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "the kernel did not say which NBD device it bound")
+    })
+}
+
+/// Replaces a device's dead connections. The kernel reports success also when it found none, as another process
+/// still serves the device: it then closes the sockets, which only their other ends show.
 pub(crate) fn reconfigure(index: u32, backend: &str, fds: &[RawFd]) -> io::Result<()> {
-    let (mut s, family) = open()?;
-    let mut m = Msg::new(family, CMD_RECONFIGURE, VERSION);
-    m.put_u32(ATTR_INDEX, index).put_str(ATTR_BACKEND_IDENTIFIER, backend);
-    put_sockets(&mut m, fds);
-    s.request(m).map(|_| ()).map_err(|e| denied(e, &format!("re-attaching /dev/nbd{index}")))
+    command(CMD_RECONFIGURE, &format!("re-attaching /dev/nbd{index}"), |m| {
+        m.put(ATTR_INDEX, &index.to_ne_bytes()).put_str(ATTR_BACKEND_IDENTIFIER, backend);
+        put_sockets(m, fds);
+    })
+    .map(drop)
 }
 
-/// Unbinds a device: the kernel fails what is still in flight and closes
-/// the connection.
+/// The kernel fails the requests still in flight, and closes the connections.
 pub(crate) fn disconnect(index: u32) -> io::Result<()> {
-    let (mut s, family) = open()?;
-    let mut m = Msg::new(family, CMD_DISCONNECT, VERSION);
-    m.put_u32(ATTR_INDEX, index);
-    s.request(m).map(|_| ()).map_err(|e| denied(e, &format!("detaching /dev/nbd{index}")))
+    command(CMD_DISCONNECT, &format!("detaching /dev/nbd{index}"), |m| {
+        m.put(ATTR_INDEX, &index.to_ne_bytes());
+    })
+    .map(drop)
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
-//! Operational parameter negotiation (RFC 7143, sections 6 and 13).
+//! Negotiation of the operational parameters (RFC 7143, sections 6 and 13).
 
-/// What this target would like, before negotiation.
+use std::ops::RangeInclusive;
+
+/// What this target would like. Lengths are in bytes, times in seconds.
 #[derive(Clone, Debug)]
 pub struct Prefs {
     pub initial_r2t: bool,
@@ -10,11 +12,9 @@ pub struct Prefs {
     pub max_outstanding_r2t: u32,
     pub default_time2wait: u32,
     pub default_time2retain: u32,
-    /// Largest data segment this target accepts (declared to the initiator).
+    /// The largest data segment this target accepts; declared, not negotiated.
     pub max_recv_data_segment_length: u32,
-    /// The most connections a session may have (MaxConnections). Above 1,
-    /// an initiator may add connections to a session, which share its
-    /// command window (several connections per session, MC/S).
+    /// Above 1, an initiator may add connections to a session (MC/S).
     pub max_connections: u32,
 }
 
@@ -23,18 +23,17 @@ impl Default for Prefs {
         Prefs {
             initial_r2t: false,
             immediate_data: true,
-            max_burst_length: 16 * 1024 * 1024 - 1024,
-            first_burst_length: 256 * 1024,
+            max_burst_length: (16 << 20) - 1024,
+            first_burst_length: 256 << 10,
             max_outstanding_r2t: 16,
             default_time2wait: 2,
             default_time2retain: 0,
-            max_recv_data_segment_length: 256 * 1024,
+            max_recv_data_segment_length: 256 << 10,
             max_connections: 1,
         }
     }
 }
 
-/// The values in force for a session and connection.
 #[derive(Clone, Debug)]
 pub struct Params {
     pub initial_r2t: bool,
@@ -48,21 +47,19 @@ pub struct Params {
     pub default_time2retain: u32,
     pub error_recovery_level: u32,
     pub max_connections: u32,
-    /// Largest data segment the initiator accepts: the size limit for our
-    /// Data-In and other PDUs.
+    /// The largest data segment the initiator accepts.
     pub initiator_mrdsl: u32,
-    /// Largest data segment we accept.
+    /// The largest data segment we accept.
     pub target_mrdsl: u32,
 }
 
 impl Params {
-    /// The defaults that apply to keys nobody mentions.
     pub fn rfc_defaults(target_mrdsl: u32) -> Self {
         Params {
             initial_r2t: true,
             immediate_data: true,
-            max_burst_length: 262_144,
-            first_burst_length: 65_536,
+            max_burst_length: 256 << 10,
+            first_burst_length: 64 << 10,
             max_outstanding_r2t: 1,
             data_pdu_in_order: true,
             data_sequence_in_order: true,
@@ -70,142 +67,73 @@ impl Params {
             default_time2retain: 20,
             error_recovery_level: 0,
             max_connections: 1,
-            initiator_mrdsl: 8_192,
+            initiator_mrdsl: 8192,
             target_mrdsl,
         }
     }
 
-    /// Restores invariants after negotiation.
+    /// Restores what must hold between the values, after negotiation.
     pub fn finalize(&mut self) {
-        if self.first_burst_length > self.max_burst_length {
-            self.first_burst_length = self.max_burst_length;
-        }
+        self.first_burst_length = self.first_burst_length.min(self.max_burst_length);
         self.max_outstanding_r2t = self.max_outstanding_r2t.max(1);
     }
 }
 
-fn yes_no(b: bool) -> String {
-    if b { "Yes" } else { "No" }.to_string()
-}
-
 fn parse_num(v: &str) -> Option<u64> {
     let v = v.trim();
-    if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        v.parse().ok()
+    match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => v.parse().ok(),
     }
 }
 
-fn parse_bool(v: &str) -> Option<bool> {
-    match v.trim() {
-        "Yes" => Some(true),
-        "No" => Some(false),
-        _ => None,
-    }
+/// Stores what `agree` makes of the initiator's offer; `None` if the offer is not valid.
+fn number(slot: &mut u32, val: &str, valid: RangeInclusive<u64>, agree: impl Fn(u32) -> u32) -> Option<String> {
+    let offer = parse_num(val).filter(|n| valid.contains(n))?;
+    *slot = agree(offer as u32);
+    Some(slot.to_string())
 }
 
-/// Negotiates one operational key offered by the initiator. Returns the value
-/// to send back, or `None` when the key needs no answer (a declaration).
+fn flag(slot: &mut bool, val: &str, agree: impl Fn(bool) -> bool) -> Option<String> {
+    *slot = agree(match val.trim() {
+        "Yes" => true,
+        "No" => false,
+        _ => return None,
+    });
+    Some(if *slot { "Yes" } else { "No" }.into())
+}
+
+/// Settles one key the initiator offers, and returns the value to answer. `None`: the key is a
+/// declaration, which takes no answer.
 pub fn negotiate(p: &mut Params, prefs: &Prefs, key: &str, val: &str) -> Option<String> {
-    let num = |lo: u64, hi: u64| parse_num(val).filter(|n| (lo..=hi).contains(n));
-    let reply = match key {
-        "HeaderDigest" | "DataDigest" => {
-            if val.split(',').any(|v| v.trim() == "None") {
-                "None".into()
-            } else {
-                "Reject".into()
-            }
-        }
-        "MaxConnections" => match num(1, 65535) {
-            Some(n) => {
-                p.max_connections = (n as u32).min(prefs.max_connections.max(1));
-                p.max_connections.to_string()
-            }
-            None => "Reject".into(),
-        },
-        "InitialR2T" => match parse_bool(val) {
-            Some(b) => {
-                p.initial_r2t = b || prefs.initial_r2t;
-                yes_no(p.initial_r2t)
-            }
-            None => "Reject".into(),
-        },
-        "ImmediateData" => match parse_bool(val) {
-            Some(b) => {
-                p.immediate_data = b && prefs.immediate_data;
-                yes_no(p.immediate_data)
-            }
-            None => "Reject".into(),
-        },
-        "MaxBurstLength" => match num(512, 16_777_215) {
-            Some(n) => {
-                p.max_burst_length = (n as u32).min(prefs.max_burst_length);
-                p.max_burst_length.to_string()
-            }
-            None => "Reject".into(),
-        },
-        "FirstBurstLength" => match num(512, 16_777_215) {
-            Some(n) => {
-                p.first_burst_length = (n as u32).min(prefs.first_burst_length);
-                p.first_burst_length.to_string()
-            }
-            None => "Reject".into(),
-        },
-        "MaxOutstandingR2T" => match num(1, 65535) {
-            Some(n) => {
-                p.max_outstanding_r2t = (n as u32).min(prefs.max_outstanding_r2t);
-                p.max_outstanding_r2t.to_string()
-            }
-            None => "Reject".into(),
-        },
-        "DataPDUInOrder" => match parse_bool(val) {
-            Some(b) => {
-                p.data_pdu_in_order = b;
-                yes_no(b)
-            }
-            None => "Reject".into(),
-        },
-        "DataSequenceInOrder" => match parse_bool(val) {
-            Some(b) => {
-                p.data_sequence_in_order = b;
-                yes_no(b)
-            }
-            None => "Reject".into(),
-        },
-        "DefaultTime2Wait" => match num(0, 3600) {
-            Some(n) => {
-                p.default_time2wait = (n as u32).max(prefs.default_time2wait);
-                p.default_time2wait.to_string()
-            }
-            None => "Reject".into(),
-        },
-        "DefaultTime2Retain" => match num(0, 3600) {
-            Some(n) => {
-                p.default_time2retain = (n as u32).min(prefs.default_time2retain);
-                p.default_time2retain.to_string()
-            }
-            None => "Reject".into(),
-        },
-        "ErrorRecoveryLevel" => match num(0, 2) {
-            Some(_) => {
-                p.error_recovery_level = 0;
-                "0".into()
-            }
-            None => "Reject".into(),
-        },
-        // Markers were removed in RFC 7143; answer as RFC 3720 targets did.
-        "IFMarker" | "OFMarker" => "No".into(),
-        "IFMarkInt" | "OFMarkInt" => "Irrelevant".into(),
+    const LENGTHS: RangeInclusive<u64> = 512..=0xff_ffff;
+    const COUNTS: RangeInclusive<u64> = 1..=65535;
+    const SECONDS: RangeInclusive<u64> = 0..=3600;
+    let answer = match key {
+        "HeaderDigest" | "DataDigest" => val.split(',').any(|v| v.trim() == "None").then(|| "None".into()),
+        "MaxConnections" => number(&mut p.max_connections, val, COUNTS, |n| n.min(prefs.max_connections.max(1))),
+        "InitialR2T" => flag(&mut p.initial_r2t, val, |b| b || prefs.initial_r2t),
+        "ImmediateData" => flag(&mut p.immediate_data, val, |b| b && prefs.immediate_data),
+        "MaxBurstLength" => number(&mut p.max_burst_length, val, LENGTHS, |n| n.min(prefs.max_burst_length)),
+        "FirstBurstLength" => number(&mut p.first_burst_length, val, LENGTHS, |n| n.min(prefs.first_burst_length)),
+        "MaxOutstandingR2T" => number(&mut p.max_outstanding_r2t, val, COUNTS, |n| n.min(prefs.max_outstanding_r2t)),
+        "DataPDUInOrder" => flag(&mut p.data_pdu_in_order, val, |b| b),
+        "DataSequenceInOrder" => flag(&mut p.data_sequence_in_order, val, |b| b),
+        "DefaultTime2Wait" => number(&mut p.default_time2wait, val, SECONDS, |n| n.max(prefs.default_time2wait)),
+        "DefaultTime2Retain" => number(&mut p.default_time2retain, val, SECONDS, |n| n.min(prefs.default_time2retain)),
+        "ErrorRecoveryLevel" => number(&mut p.error_recovery_level, val, 0..=2, |_| 0),
+        // RFC 7143 removed markers; answer as RFC 3720 targets did.
+        "IFMarker" | "OFMarker" => Some("No".into()),
+        "IFMarkInt" | "OFMarkInt" => Some("Irrelevant".into()),
         "MaxRecvDataSegmentLength" => {
             if let Some(n) = parse_num(val) {
-                p.initiator_mrdsl = n.clamp(512, 16_777_215) as u32;
+                p.initiator_mrdsl = n.clamp(*LENGTHS.start(), *LENGTHS.end()) as u32;
             }
             return None;
         }
-        _ => "NotUnderstood".into(),
+        _ => Some("NotUnderstood".into()),
     };
-    Some(reply)
+    Some(answer.unwrap_or_else(|| "Reject".into()))
 }
 
 #[cfg(test)]

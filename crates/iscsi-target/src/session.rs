@@ -1,81 +1,66 @@
-//! What the connections of a session share.
-//!
-//! Every session has a command window ([`Seq`]). A normal session that
-//! negotiated MaxConnections above 1 is also a [`Session`]: initiators may
-//! add connections to it (MC/S, RFC 7143 section 4.2.3), which then share
-//! the command window and the session's parameters, while each command, its
-//! data and its status stay on the connection that carried it. Task
-//! management on any connection reaches the tasks of all of them, and at
-//! ErrorRecoveryLevel 0 a connection that ends without a logout while it
-//! has tasks ends the whole session, so that the initiator logs in again
-//! (session reinstatement) rather than waiting for the tasks the connection
-//! took with it.
-//!
-//! Sessions of one connection, the default, keep no shared state beyond
-//! their [`Seq`].
+//! What the connections of a session share. Every session has a command window ([`Seq`]). One that
+//! negotiated MaxConnections above 1 is also a [`Session`], which initiators may add connections to
+//! (MC/S, RFC 7143, 4.2.3): commands stay on the connection that carried them, but task management
+//! reaches the tasks of all. At ErrorRecoveryLevel 0 a connection that ends without a logout ends the
+//! whole session, so that the initiator logs in again rather than wait for the tasks it lost.
 
 use crate::params::Params;
-use crate::{debug, info, warn, Target};
+use crate::{debug, info, lock, warn, Target};
 use std::collections::{HashMap, HashSet};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// How long a login that replaces a session waits for the old session's
-/// commands to finish.
 const REINSTATE_WAIT: Duration = Duration::from_secs(5);
 
-/// What to do with a request, by its CmdSN.
+/// Polls `done` for up to `limit`; returns whether it came true.
+fn wait_until(limit: Duration, done: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while !done() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sn {
-    /// Carry it out.
     Take,
-    /// Ignore it: a duplicate, or outside the window.
+    /// A duplicate, or outside the window.
     Ignore,
-    /// Task management aborted it before it arrived: a SCSI command is
-    /// dropped (other requests are not tasks, and are carried out).
+    /// Task management aborted it before it arrived: drop it if it is a SCSI command, else carry it out.
     Aborted,
 }
 
-/// Command sequence numbers, shared by the readers and writers of a
-/// session's connections.
 pub(crate) struct Seq {
     exp_cmd_sn: AtomicU32,
     window: u32,
-    /// Commands handed to the worker pools and not finished yet. They use up
-    /// the command window, which keeps the work queued per session bounded.
+    /// Commands the worker pools have not finished; they use up the window, which bounds the queue.
     pub running: AtomicU32,
-    /// For a session of several connections, where commands arrive out of
-    /// order. `None` with one connection: there a gap means the initiator
-    /// skipped numbers, and ExpCmdSN moves past it rather than stall.
+    /// With several connections, commands arrive out of order. With one (`None`), a gap means that the
+    /// initiator skipped numbers, and ExpCmdSN moves past it rather than stall.
     gaps: Option<Mutex<Gaps>>,
 }
 
 #[derive(Default)]
 struct Gaps {
-    /// The CmdSNs above ExpCmdSN that have arrived.
     arrived: HashSet<u32>,
-    /// Task management that aborts every task and waits for the commands
-    /// sent before it (RFC 7143 section 4.2.3.3): its CmdSN, and the fence
-    /// of its response. Commands below that CmdSN that arrive meanwhile are
-    /// aborted.
+    /// Task management that aborts the commands below its CmdSN, and whose fence waits for those that
+    /// have not arrived (RFC 7143, 4.2.3.3).
     aborts: Vec<(u32, Arc<Fence>)>,
 }
 
 impl Seq {
-    /// A window of `window` commands from `exp_cmd_sn`; `gaps` for a
-    /// session of several connections.
+    /// `gaps`: for a session of several connections.
     pub fn new(exp_cmd_sn: u32, window: u32, gaps: bool) -> Seq {
         Seq {
             exp_cmd_sn: AtomicU32::new(exp_cmd_sn),
             window,
             running: AtomicU32::new(0),
-            gaps: gaps.then(|| Mutex::new(Gaps::default())),
+            gaps: gaps.then(Mutex::default),
         }
     }
 
@@ -87,109 +72,83 @@ impl Seq {
         self.window
     }
 
-    /// Whether commands may arrive out of order (several connections).
     pub fn gaps(&self) -> bool {
         self.gaps.is_some()
     }
 
-    /// MaxCmdSN to advertise. ExpCmdSN - 1 closes the window. Initiators
-    /// ignore a MaxCmdSN lower than one they have seen, so a smaller value
-    /// only stops the window from growing.
+    /// The MaxCmdSN to advertise; ExpCmdSN - 1 closes the window. Initiators ignore a value below one
+    /// they have seen, so a smaller one only stops the window from growing.
     pub fn max(&self) -> u32 {
         let free = self.window.saturating_sub(self.running.load(Ordering::Acquire));
         self.exp().wrapping_add(free).wrapping_sub(1)
     }
 
-    /// Whether `cmd_sn` lies in [ExpCmdSN, ExpCmdSN + window).
     pub fn in_window(&self, cmd_sn: u32) -> bool {
         cmd_sn.wrapping_sub(self.exp()) < self.window
     }
 
-    /// Takes the CmdSN of a non-immediate request: [`Sn::Ignore`] when it
-    /// lies below ExpCmdSN (a duplicate) or beyond the window, or, with
-    /// several connections, has arrived already.
     pub fn accept(&self, cmd_sn: u32) -> Sn {
-        let Some(gaps) = &self.gaps else {
-            let exp = self.exp();
-            let ahead = cmd_sn.wrapping_sub(exp);
-            if ahead >= self.window {
-                return Sn::Ignore;
-            }
+        let mut gaps = self.gaps.as_ref().map(lock);
+        let exp = self.exp();
+        let ahead = cmd_sn.wrapping_sub(exp);
+        if ahead >= self.window {
+            return Sn::Ignore;
+        }
+        let mut next = cmd_sn.wrapping_add(1);
+        let Some(g) = gaps.as_deref_mut() else {
             if ahead != 0 {
                 debug!("CmdSN {} while expecting {}", cmd_sn, exp);
             }
-            self.exp_cmd_sn.store(cmd_sn.wrapping_add(1), Ordering::Release);
+            self.exp_cmd_sn.store(next, Ordering::Release);
             return Sn::Take;
         };
-        let mut g = lock(gaps);
-        let exp = self.exp();
-        let ahead = cmd_sn.wrapping_sub(exp);
-        if ahead >= self.window || (ahead != 0 && !g.arrived.insert(cmd_sn)) {
-            return Sn::Ignore;
+        let verdict = match g.aborts.iter().any(|(below, _)| below.wrapping_sub(exp) > ahead) {
+            true => Sn::Aborted,
+            false => Sn::Take,
+        };
+        if ahead != 0 {
+            return if g.arrived.insert(cmd_sn) { verdict } else { Sn::Ignore };
         }
-        let aborted = g.aborts.iter().any(|(below, _)| below.wrapping_sub(exp) > ahead);
-        let mut done = Vec::new();
-        if ahead == 0 {
-            let mut next = exp.wrapping_add(1);
-            while g.arrived.remove(&next) {
-                next = next.wrapping_add(1);
-            }
-            self.exp_cmd_sn.store(next, Ordering::Release);
-            // Task management whose commands have all arrived may answer.
-            let reached = next.wrapping_sub(exp);
-            g.aborts.retain(|(below, fence)| {
-                let all_in = below.wrapping_sub(exp) <= reached;
-                if all_in {
-                    done.push(fence.clone());
-                }
-                !all_in
-            });
+        while g.arrived.remove(&next) {
+            next = next.wrapping_add(1);
         }
-        drop(g);
-        for fence in done {
+        self.exp_cmd_sn.store(next, Ordering::Release);
+        let reached = next.wrapping_sub(exp);
+        let (complete, waiting): (Vec<_>, _) =
+            std::mem::take(&mut g.aborts).into_iter().partition(|(below, _)| below.wrapping_sub(exp) <= reached);
+        g.aborts = waiting;
+        // A release may send the response, which must not happen under the lock.
+        drop(gaps);
+        for (_, fence) in complete {
             fence.release();
         }
-        if aborted {
-            Sn::Aborted
-        } else {
-            Sn::Take
-        }
+        verdict
     }
 
-    /// With several connections, makes `fence` wait for the commands sent
-    /// before `cmd_sn` that have not arrived yet, and aborts them as they
-    /// come: task management that aborts every task does this for the
-    /// tasks sent before it.
+    /// With several connections, aborts the commands below `cmd_sn` that have not arrived yet as they
+    /// come, and makes `fence` wait for them.
     pub fn abort_below(&self, cmd_sn: u32, fence: &Arc<Fence>) {
         let Some(gaps) = &self.gaps else { return };
         let mut g = lock(gaps);
-        let ahead = cmd_sn.wrapping_sub(self.exp());
-        if ahead == 0 || ahead > self.window {
-            return; // nothing missing
+        if (1..=self.window).contains(&cmd_sn.wrapping_sub(self.exp())) {
+            fence.hold();
+            g.aborts.push((cmd_sn, fence.clone()));
         }
-        fence.hold();
-        g.aborts.push((cmd_sn, fence.clone()));
     }
 
-    /// Forgets the task management waiting for commands, when the session
-    /// ends: nothing will answer it.
+    /// Forgets the task management that waits for commands: nothing answers it once the session ended.
     pub fn cancel_aborts(&self) {
         if let Some(gaps) = &self.gaps {
-            let aborts = std::mem::take(&mut lock(gaps).aborts);
-            drop(aborts);
+            // Named, so that they are dropped after the lock.
+            let _aborts = std::mem::take(&mut lock(gaps).aborts);
         }
     }
 }
 
-/// The commands of one connection that run on the worker pools, and, in a
-/// session of several connections, its writes that wait for Data-Out, with
-/// what task management did to them.
 #[derive(Default)]
 pub(crate) struct Running {
     pub tasks: Mutex<Tasks>,
-    /// Set when task management on another connection aborted writes of
-    /// this one that wait for Data-Out ([`Tasks::doomed`]); the connection's
-    /// reader then drops them.
+    /// Tells the connection's reader to drop the writes in [`Tasks::doomed`].
     pub doomed: AtomicBool,
 }
 
@@ -198,84 +157,27 @@ impl Running {
         lock(&self.tasks)
     }
 
-    /// Waits, up to `limit`, until none of the commands run any more.
-    /// Returns false if some still do.
+    /// Waits up to `limit` for the commands on the pools; returns whether they all finished.
     pub fn wait_finished(&self, limit: Duration) -> bool {
-        let deadline = Instant::now() + limit;
-        loop {
-            if self.lock().running.is_empty() {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        wait_until(limit, || self.lock().running.is_empty())
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Tasks {
-    /// Commands on the pool by ITT. The flag is set when a task management
-    /// function aborts the command: its response is then dropped.
+    /// The commands on the worker pools by ITT, and whether task management aborted them, which drops
+    /// their response.
     pub running: HashMap<u32, bool>,
-    /// Task management responses that wait for some of the commands in
-    /// `running` to finish.
-    deferred: Vec<Deferred>,
-    /// Writes waiting for Data-Out, in a session of several connections,
-    /// where task management on another connection may abort them.
+    /// Fences, each with the aborted commands in `running` it still waits for.
+    deferred: Vec<(Arc<Fence>, Vec<u32>)>,
+    /// Writes waiting for Data-Out, in a session of several connections.
     pub waiting: HashSet<u32>,
-    /// Writes taken from `waiting` because another connection aborted
-    /// them; the connection's reader drops them.
+    /// Writes that another connection aborted while they were in `waiting`.
     pub doomed: HashSet<u32>,
 }
 
-/// A task management response that waits for the commands it aborted,
-/// which may run for several connections. It goes out once every
-/// connection's aborted commands have finished, and once the function has
-/// been applied (the hold taken by [`Fence::new`]).
-pub(crate) struct Fence {
-    holds: AtomicU32,
-    respond: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-impl Fence {
-    /// A fence with one hold, for the code applying the function, which
-    /// lets go of it with [`Fence::release`] when the response may wait.
-    pub fn new(respond: impl FnOnce() + Send + 'static) -> Arc<Fence> {
-        Arc::new(Fence { holds: AtomicU32::new(1), respond: Mutex::new(Some(Box::new(respond))) })
-    }
-
-    /// Whether some aborted commands still run, or have yet to arrive.
-    pub fn waits(&self) -> bool {
-        self.holds.load(Ordering::Acquire) > 1
-    }
-
-    fn hold(&self) {
-        self.holds.fetch_add(1, Ordering::AcqRel);
-    }
-
-    /// Lets go of a hold; the last one sends the response.
-    pub fn release(&self) {
-        if self.holds.fetch_sub(1, Ordering::AcqRel) == 1 {
-            if let Some(respond) = lock(&self.respond).take() {
-                respond();
-            }
-        }
-    }
-}
-
-/// A fence waiting for some of a connection's commands.
-struct Deferred {
-    fence: Arc<Fence>,
-    /// The aborted commands still running.
-    left: Vec<u32>,
-}
-
 impl Tasks {
-    /// Marks the running commands among `itts` aborted. If any of them is
-    /// still running, `fence` waits until they have all finished, and true
-    /// is returned.
+    /// Aborts those of `itts` that run, and makes `fence` wait for them. Returns whether there are any.
     pub fn abort(&mut self, itts: impl IntoIterator<Item = u32>, fence: &Arc<Fence>) -> bool {
         let mut left = Vec::new();
         for itt in itts {
@@ -288,47 +190,74 @@ impl Tasks {
             return false;
         }
         fence.hold();
-        self.deferred.push(Deferred { fence: fence.clone(), left });
+        self.deferred.push((fence.clone(), left));
         true
     }
 
-    /// Marks every running command aborted, and dooms every write waiting
-    /// for Data-Out; `fence` waits for the running ones. Returns whether
-    /// writes were doomed.
+    /// Aborts every running command, for which `fence` waits, and dooms the writes waiting for
+    /// Data-Out. Returns whether there were such writes.
     pub fn abort_all(&mut self, fence: &Arc<Fence>) -> bool {
         let running: Vec<u32> = self.running.keys().copied().collect();
         self.abort(running, fence);
-        let doomed = !self.waiting.is_empty();
-        let waiting = std::mem::take(&mut self.waiting);
-        self.doomed.extend(waiting);
-        doomed
+        let any = !self.waiting.is_empty();
+        self.doomed.extend(self.waiting.drain());
+        any
     }
 
-    /// Forgets a finished command; returns whether it was aborted, and the
-    /// fences that waited for it last, to release once the lock is let go.
+    /// Forgets a finished command. Returns whether it was aborted, and the fences to release once the
+    /// lock is let go.
     pub fn finished(&mut self, itt: u32) -> (bool, Vec<Arc<Fence>>) {
         let aborted = self.running.remove(&itt).unwrap_or(false);
         let mut ready = Vec::new();
         if aborted {
-            self.deferred.retain_mut(|d| {
-                d.left.retain(|&i| i != itt);
-                if d.left.is_empty() {
-                    ready.push(d.fence.clone());
+            self.deferred.retain_mut(|(fence, left)| {
+                left.retain(|&i| i != itt);
+                if left.is_empty() {
+                    ready.push(fence.clone());
                 }
-                !d.left.is_empty()
+                !left.is_empty()
             });
         }
         (aborted, ready)
     }
 }
 
-/// A normal session that may have several connections.
+/// A task management response, sent once nothing holds it: neither the code that applies the function
+/// (the hold of [`Fence::new`]) nor the aborted commands of any connection.
+pub(crate) struct Fence {
+    holds: AtomicU32,
+    respond: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Fence {
+    /// Has one hold, for the caller to [`Fence::release`].
+    pub fn new(respond: impl FnOnce() + Send + 'static) -> Arc<Fence> {
+        Arc::new(Fence { holds: AtomicU32::new(1), respond: Mutex::new(Some(Box::new(respond))) })
+    }
+
+    pub fn waits(&self) -> bool {
+        self.holds.load(Ordering::Acquire) > 1
+    }
+
+    fn hold(&self) {
+        self.holds.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The last release sends the response.
+    pub fn release(&self) {
+        if self.holds.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Some(respond) = lock(&self.respond).take() {
+                respond();
+            }
+        }
+    }
+}
+
 pub(crate) struct Session {
     pub tsih: u16,
     pub initiator: String,
     pub isid: [u8; 6],
-    /// The values the leading connection negotiated. An added connection
-    /// uses them with the MaxRecvDataSegmentLength it declared.
+    /// Negotiated by the leading connection. An added one replaces the MaxRecvDataSegmentLength.
     pub params: Params,
     pub seq: Arc<Seq>,
     state: Mutex<State>,
@@ -338,66 +267,56 @@ pub(crate) struct Session {
 struct State {
     members: Vec<Member>,
     next_id: u64,
-    /// No connection may join any more, and the ones in it are closing.
+    /// No connection may join any more, and those in it are closing.
     ended: bool,
 }
 
-/// A connection of the session, from the end of its login.
 struct Member {
     id: u64,
     cid: u16,
-    /// Set once the connection is in the full feature phase.
-    link: Option<Link>,
-    /// Set when the connection was logged out, so that its end does not
-    /// end the session.
+    /// Set in the full feature phase.
+    link: Option<(TcpStream, Arc<Running>)>,
+    /// Then the end of the connection does not end the session.
     logged_out: Arc<AtomicBool>,
 }
 
-struct Link {
-    stream: TcpStream,
-    running: Arc<Running>,
-}
-
 impl Member {
-    /// Closes the connection, as a logout does.
     fn close(&self) {
         self.logged_out.store(true, Ordering::Release);
-        if let Some(l) = &self.link {
-            let _ = l.stream.shutdown(Shutdown::Both);
+        if let Some((stream, _)) = &self.link {
+            let _ = stream.shutdown(Shutdown::Both);
         }
     }
 }
 
 impl Session {
-    /// Why a connection may not join the session, as a login status detail
-    /// and a reason for the log.
+    /// If a connection may not join: the login status detail, and the reason for the log.
     pub fn may_join(&self, isid: &[u8; 6], cid: u16) -> Result<(), (u8, &'static str)> {
-        let st = lock(&self.state);
-        if st.ended {
-            Err((0x0a, "the session has ended"))
-        } else if &self.isid != isid {
-            Err((0x0a, "the session has another ISID"))
-        } else if !st.members.iter().any(|m| m.cid == cid) && st.members.len() >= self.params.max_connections as usize {
-            Err((0x06, "the session has all its connections"))
-        } else {
-            Ok(())
-        }
+        self.admits(&lock(&self.state), isid, cid)
     }
 
-    /// Takes a place for connection `cid`, at the end of its login. A
-    /// connection with the same CID is logged out (connection
-    /// reinstatement). Returns the login status detail on failure.
+    fn admits(&self, st: &State, isid: &[u8; 6], cid: u16) -> Result<(), (u8, &'static str)> {
+        if st.ended {
+            return Err((0x0a, "the session has ended"));
+        }
+        if &self.isid != isid {
+            return Err((0x0a, "the session has another ISID"));
+        }
+        // A connection with the same CID gives up its place.
+        if st.members.iter().filter(|m| m.cid != cid).count() >= self.params.max_connections as usize {
+            return Err((0x06, "the session has all its connections"));
+        }
+        Ok(())
+    }
+
+    /// Takes a place at the end of a login, and logs out a connection with the same CID (connection
+    /// reinstatement). An error is the login status detail.
     pub fn join(self: &Arc<Self>, target: &Arc<Target>, cid: u16) -> Result<Membership, u8> {
         let mut st = lock(&self.state);
-        if st.ended {
-            return Err(0x0a);
-        }
+        self.admits(&st, &self.isid, cid).map_err(|(detail, _)| detail)?;
         if let Some(i) = st.members.iter().position(|m| m.cid == cid) {
             info!("connection {} of session TSIH {} logs in again: closing the old one", cid, self.tsih);
             st.members.remove(i).close();
-        }
-        if st.members.len() >= self.params.max_connections as usize {
-            return Err(0x06);
         }
         Ok(self.add(&mut st, target, cid))
     }
@@ -405,73 +324,58 @@ impl Session {
     fn add(self: &Arc<Self>, st: &mut State, target: &Arc<Target>, cid: u16) -> Membership {
         let id = st.next_id;
         st.next_id += 1;
-        let logged_out = Arc::new(AtomicBool::new(false));
+        let logged_out = Arc::<AtomicBool>::default();
         st.members.push(Member { id, cid, link: None, logged_out: logged_out.clone() });
         Membership { target: target.clone(), session: self.clone(), id, cid, logged_out }
     }
 
-    /// Ends the session: closes every connection but `keep`'s (the one
-    /// whose logout ends it, which closes after the response). Later calls
-    /// do nothing. The session leaves the target's sessions once its
-    /// connections' threads have ended, which may take a while: on Windows,
-    /// closing a socket does not wake a read waiting on it in another
-    /// thread, so those threads end when the initiator closes its side.
+    /// Closes every connection but `keep`, whose logout ends the session and which closes after the
+    /// response. The session stays among the target's until its connections' threads have ended: on
+    /// Windows, closing a socket does not wake a read in another thread, so that they end only when
+    /// the initiator closes its side.
     pub fn end(&self, keep: Option<u64>, why: &str) {
         let mut st = lock(&self.state);
-        if st.ended {
+        if std::mem::replace(&mut st.ended, true) {
             return;
         }
-        st.ended = true;
-        info!(
-            "session TSIH {} of {} ends ({}): closing its {} connection(s)",
-            self.tsih,
-            self.initiator,
-            why,
-            st.members.len()
-        );
-        for m in st.members.iter().filter(|m| Some(m.id) != keep) {
-            m.close();
-        }
+        let (tsih, initiator, count) = (self.tsih, &self.initiator, st.members.len());
+        info!("session TSIH {} of {} ends ({}): closing its {} connection(s)", tsih, initiator, why, count);
+        st.members.iter().filter(|m| Some(m.id) != keep).for_each(Member::close);
         self.seq.cancel_aborts();
     }
 
-    /// Closes connection `cid` for a logout sent on another connection.
-    /// Returns false if no such connection is in the full feature phase.
+    /// Closes connection `cid`, for a logout on another one. Returns whether it was in the full feature
+    /// phase.
     pub fn close_connection(&self, cid: u16) -> bool {
         let st = lock(&self.state);
-        match st.members.iter().find(|m| m.cid == cid && m.link.is_some()) {
-            Some(m) => {
-                info!("closing connection {} of session TSIH {} for a logout on another connection", cid, self.tsih);
-                m.close();
-                true
-            }
-            None => false,
-        }
+        let Some(m) = st.members.iter().find(|m| m.cid == cid && m.link.is_some()) else { return false };
+        info!("closing connection {} of session TSIH {} for a logout on another connection", cid, self.tsih);
+        m.close();
+        true
     }
 
-    /// Connections in the session, logins in progress included.
     pub fn connections(&self) -> usize {
         lock(&self.state).members.len()
     }
 
-    /// The tasks of the other connections in the full feature phase.
+    /// The tasks of the connections in the full feature phase other than `id`.
     pub fn others(&self, id: u64) -> Vec<Arc<Running>> {
-        let st = lock(&self.state);
-        st.members.iter().filter(|m| m.id != id).filter_map(|m| m.link.as_ref().map(|l| l.running.clone())).collect()
+        self.running(Some(id))
     }
 
-    /// Whether commands of the session's connections still run on the
-    /// worker pools.
+    fn running(&self, except: Option<u64>) -> Vec<Arc<Running>> {
+        let st = lock(&self.state);
+        let links = st.members.iter().filter(|m| Some(m.id) != except).filter_map(|m| m.link.as_ref());
+        links.map(|(_, running)| running.clone()).collect()
+    }
+
     pub fn commands_running(&self) -> bool {
-        let running: Vec<Arc<Running>> =
-            lock(&self.state).members.iter().filter_map(|m| m.link.as_ref().map(|l| l.running.clone())).collect();
-        running.iter().any(|r| !r.lock().running.is_empty())
+        self.running(None).iter().any(|r| !r.lock().running.is_empty())
     }
 }
 
-/// A connection's place in a [`Session`]. Dropping it takes the
-/// connection out; if the connection was not logged out (or found idle as
-/// it closed), that ends the session (ErrorRecoveryLevel 0).
+/// A connection's place in a [`Session`]. Dropping it gives the place up, and ends the session unless
+/// the connection was logged out.
 pub(crate) struct Membership {
     target: Arc<Target>,
     session: Arc<Session>,
@@ -489,28 +393,21 @@ impl Membership {
         self.id
     }
 
-    /// Set when the connection is logged out; see [`Member::logged_out`].
     pub fn logged_out(&self) -> &Arc<AtomicBool> {
         &self.logged_out
     }
 
-    /// The connection enters the full feature phase. Returns false if the
-    /// session ended meanwhile, or the connection was replaced.
+    /// Enters the full feature phase; false if the session ended or the connection was replaced.
     pub fn attach(&self, stream: TcpStream, running: Arc<Running>) -> bool {
         let mut st = lock(&self.session.state);
         if st.ended {
             return false;
         }
-        match st.members.iter_mut().find(|m| m.id == self.id) {
-            Some(m) => {
-                m.link = Some(Link { stream, running });
-                true
-            }
-            None => false,
-        }
+        let Some(m) = st.members.iter_mut().find(|m| m.id == self.id) else { return false };
+        m.link = Some((stream, running));
+        true
     }
 
-    /// Ends the session unless the connection was logged out.
     pub fn end_unless_logged_out(&self) {
         if !self.logged_out.load(Ordering::Acquire) {
             self.session.end(None, &format!("connection {} closed without a logout", self.cid));
@@ -521,27 +418,26 @@ impl Membership {
 impl Drop for Membership {
     fn drop(&mut self) {
         self.end_unless_logged_out();
+        let tsih = self.session.tsih;
         let mut sessions = lock(&self.target.sessions);
         let mut st = lock(&self.session.state);
         st.members.retain(|m| m.id != self.id);
         if st.members.is_empty() {
             st.ended = true;
-            if sessions.get(&self.session.tsih).is_some_and(|s| Arc::ptr_eq(s, &self.session)) {
-                sessions.remove(&self.session.tsih);
-                debug!("session TSIH {} has no connections left", self.session.tsih);
+            if sessions.get(&tsih).is_some_and(|s| Arc::ptr_eq(s, &self.session)) {
+                sessions.remove(&tsih);
+                debug!("session TSIH {} has no connections left", tsih);
             }
         }
     }
 }
 
 impl Target {
-    /// The session with `tsih` that connections may join.
     pub(crate) fn session(&self, tsih: u16) -> Option<Arc<Session>> {
         lock(&self.sessions).get(&tsih).cloned()
     }
 
-    /// Registers a new session of several connections, with its leading
-    /// connection `cid` in it.
+    /// Registers a session that may have several connections, with its leading connection `cid`.
     pub(crate) fn open_session(
         self: &Arc<Self>,
         tsih: u16,
@@ -551,36 +447,22 @@ impl Target {
         seq: Seq,
         cid: u16,
     ) -> Membership {
-        let session = Arc::new(Session {
-            tsih,
-            initiator,
-            isid,
-            params,
-            seq: Arc::new(seq),
-            state: Mutex::new(State::default()),
-        });
+        let session = Arc::new(Session { tsih, initiator, isid, params, seq: Arc::new(seq), state: Mutex::default() });
         let mut sessions = lock(&self.sessions);
         let membership = session.add(&mut lock(&session.state), self, cid);
         sessions.insert(tsih, session);
         membership
     }
 
-    /// A new session of `initiator` with `isid` replaces any open one with
-    /// the same names (session reinstatement, RFC 7143 section 6.3.5):
-    /// ends it, and waits a little for its commands to finish, so that
-    /// none of them changes the disk after the new session has started.
+    /// Ends the sessions that a new one of `initiator` with `isid` replaces (RFC 7143, 6.3.5), and waits
+    /// a little for their commands, so that none changes the disk after the new session has started.
     pub(crate) fn reinstate(&self, initiator: &str, isid: &[u8; 6]) {
-        let old: Vec<Arc<Session>> =
-            lock(&self.sessions).values().filter(|s| s.initiator == initiator && &s.isid == isid).cloned().collect();
+        let replaced = |s: &&Arc<Session>| s.initiator == initiator && &s.isid == isid;
+        let old: Vec<_> = lock(&self.sessions).values().filter(replaced).cloned().collect();
         for s in old {
             s.end(None, "a new login replaces it");
-            let deadline = Instant::now() + REINSTATE_WAIT;
-            while s.commands_running() {
-                if Instant::now() >= deadline {
-                    warn!("session TSIH {} still has commands running; the new session starts anyway", s.tsih);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
+            if !wait_until(REINSTATE_WAIT, || !s.commands_running()) {
+                warn!("session TSIH {} still has commands running; the new session starts anyway", s.tsih);
             }
         }
     }

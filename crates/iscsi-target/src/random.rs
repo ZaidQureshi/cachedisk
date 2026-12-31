@@ -1,25 +1,15 @@
-//! Random bytes from the operating system, for CHAP challenges and secrets.
-
 use std::io;
 
-/// Fills `buf` with cryptographically secure random bytes.
-pub fn fill(buf: &mut [u8]) -> io::Result<()> {
-    imp::fill(buf)
-}
-
+/// Fills `buf` with the operating system's cryptographically secure random bytes.
 #[cfg(unix)]
-mod imp {
-    use std::io::{self, Read};
-
-    pub fn fill(buf: &mut [u8]) -> io::Result<()> {
-        std::fs::File::open("/dev/urandom")?.read_exact(buf)
-    }
+pub fn fill(buf: &mut [u8]) -> io::Result<()> {
+    io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, buf)
 }
 
+/// Fills `buf` with the operating system's cryptographically secure random bytes.
 #[cfg(windows)]
-mod imp {
+pub fn fill(buf: &mut [u8]) -> io::Result<()> {
     use std::ffi::c_void;
-    use std::io;
 
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
 
@@ -28,23 +18,15 @@ mod imp {
         fn BCryptGenRandom(alg: *mut c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
     }
 
-    pub fn fill(buf: &mut [u8]) -> io::Result<()> {
-        for chunk in buf.chunks_mut(1 << 20) {
-            // SAFETY: the buffer is valid for its length.
-            let status = unsafe {
-                BCryptGenRandom(
-                    std::ptr::null_mut(),
-                    chunk.as_mut_ptr(),
-                    chunk.len() as u32,
-                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-                )
-            };
-            if status != 0 {
-                return Err(io::Error::other(format!("BCryptGenRandom failed with status {status:#x}")));
-            }
+    for chunk in buf.chunks_mut(1 << 20) {
+        let (ptr, len) = (chunk.as_mut_ptr(), chunk.len() as u32);
+        // SAFETY: `ptr` is valid for `len` bytes.
+        let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), ptr, len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+        if status != 0 {
+            return Err(io::Error::other(format!("BCryptGenRandom failed with status {status:#x}")));
         }
-        Ok(())
     }
+    Ok(())
 }
 
 #[cfg(test)]

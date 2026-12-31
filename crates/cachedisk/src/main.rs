@@ -1,14 +1,3 @@
-//! cachedisk: an SSD-cached network disk for Windows, backed by a TrueNAS zvol.
-//!
-//! `serve` attaches the NAS volume (an iSCSI disk from TrueNAS) and a cache
-//! file or partition on a local SSD, and serves the cached disk to the
-//! Windows inbox iSCSI initiator over the loopback address. The setup
-//! commands create the cache, format the volume and make the CHAP secret.
-//! `ram-target` and `probe-flush` measure the loopback path and a disk's
-//! flush behaviour,
-//! `bench-read` measures reads from the cache file alone, and `read-tree`
-//! times parallel reads of a folder's files.
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod accounts;
 mod admin;
@@ -55,13 +44,15 @@ mod status;
 #[cfg(target_os = "linux")]
 mod systemd;
 
-use iscsi_target::params::Prefs;
 use iscsi_target::{info, logging, warn, Target, TargetConfig};
 use ramdisk::RamDisk;
 use std::net::TcpListener;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 Usage: cachedisk <command> [options]
@@ -461,72 +452,73 @@ probe-flush options (all but --count and --offset are required):
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let result = match args.first().map(String::as_str) {
-        Some("serve") => serve::serve(&args[1..]),
-        Some("stop") => serve::stop(&args[1..]),
-        Some("status") => status::status(&args[1..]),
-        Some("drives") => drives::drives(&args[1..]),
-        Some("local-disks") => localdisks::local_disks(&args[1..]),
-        Some("nas-find") => backend::iscsi::nas_find(&args[1..]),
-        Some("backends") => backend::backends(&args[1..]),
-        Some("volumes") => backend::volumes(&args[1..]),
-        Some("backend-check") => backend::backend_check(&args[1..]),
-        Some("setup") => setup::setup(&args[1..]),
-        Some("setup-erase") => setup::setup_erase(&args[1..]),
-        Some("remove") => setup::remove(&args[1..]),
-        Some("mount") => setup::mount(&args[1..]),
-        Some("unmount") => setup::unmount(&args[1..]),
-        Some("allow-mount") => setup::allow_mount(&args[1..]),
-        Some("resize-cache") => setup::resize_cache(&args[1..]),
-        Some("grow") => setup::grow(&args[1..]),
-        Some("app-install") => install::app_install(&args[1..]),
-        Some("app-uninstall") => install::app_uninstall(&args[1..]),
-        Some("migrate") => migrate::migrate(&args[1..]),
+    let (command, args) = args.split_first().map_or(("--help", &[][..]), |(c, rest)| (c.as_str(), rest));
+    let result = match command {
+        "serve" => serve::serve(args),
+        "stop" => serve::stop(args),
+        "status" => status::status(args),
+        "drives" => drives::drives(args),
+        "local-disks" => localdisks::local_disks(args),
+        "nas-find" => backend::iscsi::nas_find(args),
+        "backends" => backend::backends(args),
+        "volumes" => backend::volumes(args),
+        "backend-check" => backend::backend_check(args),
+        "setup" => setup::setup(args),
+        "setup-erase" => setup::setup_erase(args),
+        "remove" => setup::remove(args),
+        "mount" => setup::mount(args),
+        "unmount" => setup::unmount(args),
+        "allow-mount" => setup::allow_mount(args),
+        "resize-cache" => setup::resize_cache(args),
+        "grow" => setup::grow(args),
+        "app-install" => install::app_install(args),
+        "app-uninstall" => install::app_uninstall(args),
+        "migrate" => migrate::migrate(args),
         #[cfg(windows)]
-        Some("service") => service::command(&args[1..]),
+        "service" => service::command(args),
         #[cfg(windows)]
-        Some("service-run") => service::run(&args[1..]),
+        "service-run" => service::run(args),
         #[cfg(windows)]
-        Some("detach") => service::detach(&args[1..]),
+        "detach" => service::detach(args),
         #[cfg(unix)]
-        Some("detach") => serve::detach(&args[1..]),
+        "detach" => serve::detach(args),
         #[cfg(target_os = "linux")]
-        Some("service") => systemd::command(&args[1..]),
+        "service" => systemd::command(args),
         #[cfg(target_os = "linux")]
-        Some("service-run") => systemd::run(&args[1..]),
+        "service-run" => systemd::run(args),
         #[cfg(target_os = "macos")]
-        Some("service") => launchd::command(&args[1..]),
+        "service" => launchd::command(args),
         #[cfg(target_os = "macos")]
-        Some("service-run") => launchd::run(&args[1..]),
+        "service-run" => launchd::run(args),
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-        Some("service" | "service-run") => Err("the service works on Windows, Linux and macOS only".into()),
-        Some("cache-create") => admin::cache_create(&args[1..]),
-        Some("cache-info") => admin::cache_info(&args[1..]),
-        Some("cache-discard") => admin::cache_discard(&args[1..]),
-        Some("image-release") => admin::image_release(&args[1..]),
-        Some("image-grow") => admin::image_grow(&args[1..]),
-        Some("image-format") => admin::image_format(&args[1..]),
-        Some("image-info") => admin::image_info(&args[1..]),
-        Some("chap-create") => admin::chap_create(&args[1..]),
-        Some("list-disks") => admin::list_disks(&args[1..]),
+        "service" | "service-run" => Err("the service works on Windows, Linux and macOS only".into()),
+        "cache-create" => admin::cache_create(args),
+        "cache-info" => admin::cache_info(args),
+        "cache-discard" => admin::cache_discard(args),
+        "image-release" => admin::image_release(args),
+        "image-grow" => admin::image_grow(args),
+        "image-format" => admin::image_format(args),
+        "image-info" => admin::image_info(args),
+        "chap-create" => admin::chap_create(args),
+        "list-disks" => admin::list_disks(args),
         // spike-target: its name in 0.1.0 and earlier.
-        Some("ram-target" | "spike-target") => ram_target(&args[1..]),
-        Some("probe-flush") => probe::probe_flush(&args[1..]),
-        Some("bench-read") => bench::bench_read(&args[1..]),
-        Some("bench-nas") => bench::bench_nas(&args[1..]),
-        Some("bench-write") => bench::bench_write(&args[1..]),
-        Some("read-tree") => readtree::read_tree(&args[1..]),
-        Some("prefetch") => prefetch::prefetch(&args[1..]),
-        Some("games") => games::games(&args[1..]),
-        Some("-V") | Some("--version") => {
+        "ram-target" | "spike-target" => ram_target(args),
+        "probe-flush" => probe::probe_flush(args),
+        "bench-read" => bench::bench_read(args),
+        "bench-nas" => bench::bench_nas(args),
+        "bench-write" => bench::bench_write(args),
+        "read-tree" => readtree::read_tree(args),
+        "prefetch" => prefetch::prefetch(args),
+        "games" => games::games(args),
+        "-V" | "--version" => {
             println!("cachedisk {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some("-h") | Some("--help") | None => {
+        "-h" | "--help" => {
             print!("{USAGE}");
             Ok(())
         }
-        Some(other) => Err(format!("unknown command {other:?}\n\n{USAGE}")),
+        other => Err(format!("unknown command {other:?}\n\n{USAGE}")),
     };
     let code = match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -539,23 +531,23 @@ fn main() -> ExitCode {
     code
 }
 
-/// Parses sizes such as `4096`, `256K`, `16M`, `8G` or `2TiB` (powers of 2).
+/// Parses sizes such as `4096`, `256K` or `2TiB` (powers of 2) into bytes.
 pub(crate) fn parse_size(s: &str) -> Result<u64, String> {
     let s = s.trim();
-    let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
-    let (num, unit) = s.split_at(split);
-    let mult: u64 = match unit.to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1 << 10,
-        "m" | "mb" | "mib" => 1 << 20,
-        "g" | "gb" | "gib" => 1 << 30,
-        "t" | "tb" | "tib" => 1 << 40,
+    let (num, unit) = s.split_at(s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len()));
+    let shift = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        "t" | "tb" | "tib" => 40,
         _ => return Err(format!("unknown size unit in {s:?}")),
     };
     let n: u64 = num.trim().parse().map_err(|_| format!("bad size {s:?}"))?;
-    n.checked_mul(mult).ok_or_else(|| format!("size {s:?} is too large"))
+    n.checked_mul(1 << shift).ok_or_else(|| format!("size {s:?} is too large"))
 }
 
+/// The next argument, as the value of the option `name`.
 pub(crate) fn value<'a>(it: &mut std::slice::Iter<'a, String>, name: &str) -> Result<&'a str, String> {
     it.next().map(String::as_str).ok_or_else(|| format!("{name} needs a value"))
 }
@@ -568,74 +560,65 @@ fn segment_size(s: &str, name: &str) -> Result<u32, String> {
     Ok(n as u32)
 }
 
+fn number<T>(s: &str, name: &str, range: RangeInclusive<T>) -> Result<T, String>
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display,
+{
+    let n = s.parse().map_err(|_| format!("{name} needs a number"))?;
+    if !range.contains(&n) {
+        return Err(format!("{name} must be between {} and {}", range.start(), range.end()));
+    }
+    Ok(n)
+}
+
 fn ram_target(args: &[String]) -> Result<(), String> {
-    let mut listen = "127.0.0.1:3260".to_string();
+    let mut cfg = TargetConfig::new("iqn.2026-12.local.cachedisk:ramdisk", "CACHEDISKRAM0001");
+    cfg.alias = Some("cachedisk ramdisk".into());
+    cfg.product = "cachedisk ramdisk".into();
+    let mut listen = "127.0.0.1:3260";
     let mut size: u64 = 8 << 30;
-    let mut iqn = "iqn.2026-12.local.cachedisk:ramdisk".to_string();
-    let mut prefs = Prefs::default();
-    let mut window: u32 = 128;
-    let mut workers: usize = 8;
     let mut prefault = false;
     let mut level = logging::INFO;
-    let mut block: u32 = 512;
-    let mut serial = "CACHEDISKRAM0001".to_string();
-    let mut vendor = None;
+    let mut block = 512;
     let mut chap_user = None;
     let mut chap_secret_file = None;
     let mut resize_file = None;
     let mut max_size = None;
-    let mut stats: u64 = 0;
+    let mut stats = 0;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
+        let mut next = || value(&mut it, a);
         match a.as_str() {
-            "--listen" => listen = value(&mut it, a)?.to_string(),
-            "--size" => size = parse_size(value(&mut it, a)?)?,
-            "--iqn" => iqn = value(&mut it, a)?.to_string(),
-            "--max-recv-data" => prefs.max_recv_data_segment_length = segment_size(value(&mut it, a)?, a)?,
-            "--first-burst" => prefs.first_burst_length = segment_size(value(&mut it, a)?, a)?,
-            "--max-burst" => prefs.max_burst_length = segment_size(value(&mut it, a)?, a)?,
-            "--queue-depth" => {
-                window = value(&mut it, a)?.parse().map_err(|_| "--queue-depth needs a number".to_string())?;
-                if !(1..=4096).contains(&window) {
-                    return Err("--queue-depth must be between 1 and 4096".into());
-                }
-            }
-            "--workers" => {
-                workers = value(&mut it, a)?.parse().map_err(|_| "--workers needs a number".to_string())?;
-                if workers > 256 {
-                    return Err("--workers must be between 0 and 256".into());
-                }
-            }
+            "--listen" => listen = next()?,
+            "--size" => size = parse_size(next()?)?,
+            "--iqn" => cfg.iqn = next()?.into(),
+            "--max-recv-data" => cfg.prefs.max_recv_data_segment_length = segment_size(next()?, a)?,
+            "--first-burst" => cfg.prefs.first_burst_length = segment_size(next()?, a)?,
+            "--max-burst" => cfg.prefs.max_burst_length = segment_size(next()?, a)?,
+            "--queue-depth" => cfg.cmd_window = number(next()?, a, 1..=4096)?,
+            "--workers" => cfg.workers = number(next()?, a, 0..=256)?,
             "--prefault" => prefault = true,
             "--block-size" => {
-                block = value(&mut it, a)?.parse().map_err(|_| "--block-size needs a number".to_string())?;
+                block = number(next()?, a, 0..=u32::MAX)?;
                 if block != 512 && block != 4096 {
                     return Err("--block-size must be 512 or 4096".into());
                 }
             }
-            "--serial" => serial = value(&mut it, a)?.to_string(),
+            "--serial" => cfg.serial = next()?.into(),
             "--vendor" => {
-                let v = value(&mut it, a)?;
+                let v = next()?;
                 if v.is_empty() || v.len() > 8 || !v.bytes().all(|b| b.is_ascii_graphic()) {
                     return Err("--vendor must be 1 to 8 printable characters without spaces".into());
                 }
-                vendor = Some(v.to_string());
+                cfg.vendor = v.into();
             }
-            "--stats" => {
-                stats = value(&mut it, a)?.parse().map_err(|_| "--stats needs a number of seconds".to_string())?;
-            }
-            "--max-connections" => {
-                prefs.max_connections =
-                    value(&mut it, a)?.parse().map_err(|_| "--max-connections needs a number".to_string())?;
-                if !(1..=16).contains(&prefs.max_connections) {
-                    return Err("--max-connections must be between 1 and 16".into());
-                }
-            }
-            "--chap-user" => chap_user = Some(value(&mut it, a)?.to_string()),
-            "--chap-secret-file" => chap_secret_file = Some(value(&mut it, a)?.to_string()),
-            "--resize-file" => resize_file = Some(PathBuf::from(value(&mut it, a)?)),
-            "--max-size" => max_size = Some(parse_size(value(&mut it, a)?)?),
+            "--stats" => stats = next()?.parse().map_err(|_| "--stats needs a number of seconds")?,
+            "--max-connections" => cfg.prefs.max_connections = number(next()?, a, 1..=16)?,
+            "--chap-user" => chap_user = Some(next()?.to_string()),
+            "--chap-secret-file" => chap_secret_file = Some(next()?),
+            "--resize-file" => resize_file = Some(PathBuf::from(next()?)),
+            "--max-size" => max_size = Some(parse_size(next()?)?),
             "-v" | "--verbose" => level = (level + 1).min(logging::TRACE),
             "-vv" => level = logging::TRACE,
             "-q" | "--quiet" => level = logging::WARN,
@@ -645,7 +628,7 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     if size < 1 << 20 {
         return Err("--size must be at least 1M".into());
     }
-    let chap = match (chap_user, chap_secret_file) {
+    cfg.chap = match (chap_user, chap_secret_file) {
         (Some(user), Some(f)) => {
             Some(iscsi_target::chap::ChapCredentials { user, secret: config::read_chap_secret(f.as_ref())? })
         }
@@ -654,78 +637,64 @@ fn ram_target(args: &[String]) -> Result<(), String> {
     };
     logging::set_level(level);
 
-    // 4 KiB physical blocks behind 512-byte ones, 64 KiB behind 4 KiB ones
-    // (as a TrueNAS zvol with its default block size).
     let room = max_size.unwrap_or(size);
     if room < size {
         return Err("--max-size cannot be smaller than --size".into());
     }
+    // Physical blocks of 4 KiB behind 512-byte ones, of 64 KiB behind 4 KiB ones, as a TrueNAS zvol has.
     let dev = Arc::new(RamDisk::with_room(size, room, block, if block == 512 { 3 } else { 4 }));
     if let Some(file) = resize_file {
         let dev = dev.clone();
-        std::thread::spawn(move || watch_resize_file(&file, &dev));
+        thread::spawn(move || watch_resize_file(&file, &dev));
     }
     if prefault {
-        let t = std::time::Instant::now();
+        let t = Instant::now();
         dev.prefault();
         info!("allocated {} MiB of RAM disk memory in {:.1} s", size >> 20, t.elapsed().as_secs_f64());
     }
-    let mut cfg = TargetConfig::new(iqn, serial);
-    if let Some(v) = vendor {
-        cfg.vendor = v;
-    }
-    cfg.chap = chap;
-    cfg.alias = Some("cachedisk ramdisk".into());
-    cfg.product = "cachedisk ramdisk".into();
-    cfg.prefs = prefs;
-    cfg.cmd_window = window;
-    cfg.workers = workers;
-    // The loopback settings the service uses on Windows.
+    // What serve uses on Windows.
     if cfg!(windows) {
         cfg.send_buffer = Some(config::DEFAULT_SEND_BUFFER);
-        cfg.send_gap = Some(std::time::Duration::from_micros(config::DEFAULT_SEND_GAP_US.into()));
+        cfg.send_gap = Some(Duration::from_micros(config::DEFAULT_SEND_GAP_US.into()));
     }
     let target = Target::new(cfg, dev);
 
-    let listener = TcpListener::bind(&listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    let listener = TcpListener::bind(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     info!(
-        "cachedisk {} RAM disk target {} serving a {} MiB RAM disk ({}-byte blocks, serial {}) on {}{}",
+        "cachedisk {} RAM disk target {} serving a {} MiB RAM disk ({block}-byte blocks, serial {}) on {listen}{}",
         env!("CARGO_PKG_VERSION"),
         target.config.iqn,
         size >> 20,
-        block,
         target.config.serial,
-        listen,
         if target.config.chap.is_some() { " with CHAP" } else { "" }
     );
     if stats > 0 {
-        let t = target.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(stats));
-            for line in t.tcp_report() {
-                info!("connection {}", line);
+        let target = target.clone();
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(stats));
+            for line in target.tcp_report() {
+                info!("connection {line}");
             }
         });
     }
     iscsi_target::serve(listener, target).map_err(|e| e.to_string())
 }
 
-/// Grows the RAM disk when `file` holds a bigger size, as a zvol made bigger
-/// on the NAS grows.
+/// Grows the RAM disk whenever `file` holds a bigger size.
 fn watch_resize_file(file: &Path, dev: &RamDisk) {
     let mut last = String::new();
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        thread::sleep(Duration::from_millis(500));
         let Ok(text) = std::fs::read_to_string(file) else { continue };
-        let text = text.trim().to_string();
+        let text = text.trim();
         if text == last {
             continue;
         }
-        match parse_size(&text).and_then(|bytes| dev.grow(bytes)) {
+        match parse_size(text).and_then(|bytes| dev.grow(bytes)) {
             Ok(()) => info!("the RAM disk is now {text}"),
             Err(e) => warn!("cannot make the RAM disk {text}: {e}"),
         }
-        last = text;
+        last = text.into();
     }
 }
 

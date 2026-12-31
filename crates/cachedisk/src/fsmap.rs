@@ -1,98 +1,88 @@
-//! Where files' data lies on the disk under them, so that prefetch can name
-//! disk ranges instead of reading the files.
+//! Where files' data lies on the disk under them, so that prefetch can name disk ranges instead of reading
+//! the files.
 //!
-//! On Windows, for NTFS volumes on one disk extent, the file system tells:
-//! `FSCTL_GET_RETRIEVAL_POINTERS` gives each file's (and folder index's)
-//! runs of clusters, which become byte ranges of the disk through the
-//! volume's cluster size and where the volume starts on the disk. It needs
-//! no special rights. Runs without clusters (sparse holes, the unused part
-//! of compression units) are skipped; NTFS-compressed and encrypted files
-//! map to the clusters NTFS reads them from. Files whose data the file
-//! system keeps elsewhere (files Windows compressed with `compact /exe`,
-//! deduplicated files, cloud files) map to nothing and are read through
-//! the file system instead.
-//!
-//! On Linux, for ext4 and XFS straight on a disk or one of its partitions,
-//! the kernel's FIEMAP call gives each file's (and ext4 folder's) extents
-//! as byte offsets on that device, which become offsets on the disk through
-//! where the partition starts. It needs no special rights either. Extents
-//! not on the disk yet (delayed allocation: the data is in memory and goes
-//! to the drive when the kernel writes it) and extents never written (they
-//! read as zeros) are skipped. A file with an extent the disk's blocks
-//! cannot name (data inside the inode, compressed) is read through the file
-//! system instead, as is everything on other file systems (on btrfs, FIEMAP
-//! gives btrfs's own addresses, not offsets on the disk), on device mapper
-//! (LVM, LUKS) or RAID, and on other systems. Which drive a volume is on
-//! comes from the backend name serve gives its NBD device.
+//! Windows tells for NTFS volumes on one disk extent (`FSCTL_GET_RETRIEVAL_POINTERS`), Linux for ext4 and XFS
+//! straight on a disk or partition (FIEMAP); neither needs special rights. Elsewhere, and for data that
+//! ranges of the disk cannot name (inline, compressed, deduplicated, in the cloud), files are to be read
+//! through the file system instead. btrfs is among those: its FIEMAP gives addresses of its own.
 
 use std::io;
 use std::path::Path;
 
-/// The disk a volume is on, as far as it can be told.
+/// The disk a volume is on.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) enum Disk {
-    /// The disk with this serial number (a drive's channel says its own).
+    /// Its serial number, as a drive's channel says its own.
     Serial(String),
-    /// A disk that no cachedisk drive is: what the volume is on, for messages.
+    /// Not a cachedisk drive: what to call it in messages.
     Other(String),
-    /// Cannot tell.
     Unknown,
 }
 
-/// What mapping a file found.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Mapped {
-    /// Its data lies in the ranges appended: this many bytes of them.
+    /// How many bytes the ranges have.
     Ranges(u64),
-    /// The file system keeps its data where ranges of the disk cannot name
-    /// it: read the file through the file system instead.
+    /// Ranges of the disk cannot name the data.
     ReadThrough,
 }
 
-/// The volume a path is on, as far as mapping goes.
+/// The volume a path is on.
 pub(crate) struct Volume {
-    /// The disk the volume is on.
     pub disk: Disk,
-    /// That disk's number (`\\.\PhysicalDriveN`).
+    /// N in `\\.\PhysicalDriveN`.
     #[cfg(windows)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub disk_number: Option<u32>,
-    /// The whole disk (`/dev/nbd0`), when files on the volume can be mapped.
+    /// The whole disk (`/dev/nbd0`), if files can be mapped.
     #[cfg(target_os = "linux")]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub disk_device: Option<String>,
     /// Why files on it cannot be mapped, if they cannot.
     pub unmappable: Option<String>,
-    /// What to call the volume in messages.
     pub name: String,
-    /// The file system's device number: a folder with another one is a
-    /// different file system mounted there.
+    /// The file system's device number.
     #[cfg(unix)]
     pub dev: u64,
+    /// Where it starts on the disk, in bytes.
     #[cfg(any(windows, target_os = "linux"))]
     start: u64,
+    /// Bytes.
     #[cfg(windows)]
     cluster: u64,
-    /// The size of the device the file system is on (a partition, say).
+    /// Of the disk or partition under the file system, in bytes.
     #[cfg(target_os = "linux")]
     size: u64,
 }
 
 impl Volume {
-    /// Where the data of the file (`size` bytes) or folder (`size` 0) at
-    /// `path` lies on the disk, as (byte offset, length) appended to `out`.
-    /// A path that cannot be opened is an error.
+    /// Appends to `out` where the data of a file of `size` bytes, or of a folder (`size` 0), lies on the
+    /// disk, as byte offsets and lengths.
     pub(crate) fn map(&self, path: &Path, size: u64, out: &mut Vec<(u64, u64)>) -> io::Result<Mapped> {
-        if self.unmappable.is_some() {
-            return Ok(if size > 0 { Mapped::ReadThrough } else { Mapped::Ranges(0) });
+        let old = out.len();
+        let mapped = if self.unmappable.is_some() { Mapped::ReadThrough } else { imp::map(self, path, out)? };
+        if mapped == Mapped::ReadThrough {
+            out.truncate(old);
+            if size == 0 {
+                return Ok(Mapped::Ranges(0));
+            }
         }
-        imp::map(self, path, size, out)
+        Ok(mapped)
+    }
+
+    /// The serial number to find the drive by, if it can be told. The error ends a sentence that starts
+    /// with what is on the volume.
+    pub(crate) fn serial(&self) -> Result<Option<&str>, String> {
+        match &self.disk {
+            Disk::Serial(s) => Ok(Some(s)),
+            Disk::Other(what) => Err(format!("on {what}, not on a drive cachedisk serves")),
+            Disk::Unknown => Ok(None),
+        }
     }
 }
 
-/// The volume `path` is on.
-pub(crate) fn volume_of(path: &Path) -> Result<Volume, String> {
-    imp::volume_of(path)
-}
+pub(crate) use imp::volume_of;
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
@@ -100,14 +90,14 @@ mod imp {
     use std::io;
     use std::path::Path;
 
-    pub(super) fn volume_of(path: &Path) -> Result<Volume, String> {
+    pub(crate) fn volume_of(path: &Path) -> Result<Volume, String> {
         let m = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         #[cfg(unix)]
         let dev = std::os::unix::fs::MetadataExt::dev(&m);
         #[cfg(not(unix))]
         let dev = {
             let _ = m;
-            0u64
+            0
         };
         Ok(Volume {
             disk: Disk::Unknown,
@@ -118,14 +108,15 @@ mod imp {
         })
     }
 
-    pub(super) fn map(_v: &Volume, _path: &Path, _size: u64, _out: &mut Vec<(u64, u64)>) -> io::Result<Mapped> {
-        Ok(Mapped::Ranges(0))
+    pub(super) fn map(_v: &Volume, _path: &Path, _out: &mut Vec<(u64, u64)>) -> io::Result<Mapped> {
+        Ok(Mapped::ReadThrough)
     }
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{Disk, Mapped, Volume};
+    use crate::localdisks::unescape;
     use crate::names::Names;
     use std::ffi::c_ulong;
     use std::fs;
@@ -134,156 +125,117 @@ mod imp {
     use std::os::unix::io::AsRawFd;
     use std::path::{Path, PathBuf};
 
-    /// File systems whose FIEMAP extents are byte offsets on their device.
-    const MAPPED: [&str; 2] = ["ext4", "xfs"];
     /// How deep device mapper and RAID devices may be stacked.
     const MAX_DEPTH: u32 = 8;
-
-    /// `_IOWR('f', 11, struct fiemap)`.
-    const FS_IOC_FIEMAP: c_ulong = 0xC020_660B;
-    const EXTENT_LAST: u32 = 0x1;
-    const EXTENT_UNKNOWN: u32 = 0x2;
-    const EXTENT_DELALLOC: u32 = 0x4;
-    const EXTENT_ENCODED: u32 = 0x8;
-    const EXTENT_NOT_ALIGNED: u32 = 0x100;
-    const EXTENT_DATA_INLINE: u32 = 0x200;
-    const EXTENT_DATA_TAIL: u32 = 0x400;
-    const EXTENT_UNWRITTEN: u32 = 0x800;
-    /// struct fiemap without its extents, and one struct fiemap_extent.
-    const HEADER: usize = 32;
-    const EXTENT: usize = 56;
-    /// Extents asked for in one call.
-    const EXTENTS: usize = 256;
-    /// The same on every Linux architecture cachedisk is built for.
-    const O_NONBLOCK: i32 = 0o4000;
-    const ENOTTY: i32 = 25;
-    const EFBIG: i32 = 27;
-    const EOPNOTSUPP: i32 = 95;
 
     extern "C" {
         fn ioctl(fd: i32, request: c_ulong, ...) -> i32;
     }
 
     pub(super) fn major(dev: u64) -> u32 {
-        (((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff)) as u32
+        ((dev >> 32) as u32 & 0xffff_f000) | ((dev >> 8) as u32 & 0xfff)
     }
 
     pub(super) fn minor(dev: u64) -> u32 {
-        (((dev >> 12) & 0xffff_ff00) | (dev & 0xff)) as u32
+        ((dev >> 12) as u32 & 0xffff_ff00) | (dev as u32 & 0xff)
     }
 
-    pub(super) fn volume_of(path: &Path) -> Result<Volume, String> {
+    pub(crate) fn volume_of(path: &Path) -> Result<Volume, String> {
         let m = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         let rdev = |dev: &str| fs::metadata(dev).ok().filter(|m| m.file_type().is_block_device()).map(|m| m.rdev());
         Ok(volume(path, m.dev(), &mountinfo, Path::new("/sys"), &rdev))
     }
 
-    /// What `/proc/self/mountinfo` says of a file system.
+    /// A file system in `/proc/self/mountinfo`.
     pub(super) struct Mount {
         pub fstype: String,
         pub source: String,
+        /// The file system's own.
         pub options: String,
     }
 
-    /// The file system of `path`, whose device number is `dev`, in
-    /// mountinfo's text: the one with that number, or else (btrfs gives its
-    /// files numbers other than the one mountinfo shows) the one mounted
-    /// nearest above the path.
+    /// The mount with the device number `dev`. Or else, as btrfs gives its files numbers that mountinfo does
+    /// not show, the one nearest above `path`.
     pub(super) fn find_mount(mountinfo: &str, dev: (u32, u32), path: &Path) -> Option<Mount> {
-        let want = format!("{}:{}", dev.0, dev.1);
-        let mut best: Option<(usize, Mount)> = None;
-        for l in mountinfo.lines() {
-            // Mount id, parent id, major:minor, root, mount point, options,
-            // optional fields, then "-", type, source, super options.
-            let Some((left, right)) = l.split_once(" - ") else { continue };
-            let left: Vec<&str> = left.split(' ').collect();
-            let mut r = right.splitn(3, ' ');
-            let (Some(num), Some(at), Some(fstype), Some(source)) = (left.get(2), left.get(4), r.next(), r.next())
-            else {
-                continue;
-            };
-            let m = Mount {
-                fstype: crate::localdisks::unescape(fstype),
-                source: crate::localdisks::unescape(source),
-                options: r.next().unwrap_or("").to_string(),
-            };
-            if *num == want {
+        let dev = format!("{}:{}", dev.0, dev.1);
+        let mut nearest = None;
+        let mut depth = 0;
+        for line in mountinfo.lines() {
+            // ID, parent, major:minor, root, mount point, ... - type, source, options
+            let Some((mount, fs)) = line.split_once(" - ") else { continue };
+            let mount: Vec<&str> = mount.split(' ').collect();
+            let mut fs = fs.splitn(3, ' ');
+            let (Some(number), Some(at)) = (mount.get(2), mount.get(4)) else { continue };
+            let (Some(fstype), Some(source)) = (fs.next(), fs.next()) else { continue };
+            let options = fs.next().unwrap_or("").into();
+            let m = Mount { fstype: unescape(fstype), source: unescape(source), options };
+            if *number == dev {
                 return Some(m);
             }
-            let at = PathBuf::from(crate::localdisks::unescape(at));
-            let depth = at.components().count();
-            // A later mount on the same place hides the earlier one.
-            if path.starts_with(&at) && best.as_ref().map_or(true, |b| depth >= b.0) {
-                best = Some((depth, m));
+            let at = PathBuf::from(unescape(at));
+            let d = at.components().count();
+            // The later of two mounts on the same place hides the other.
+            if path.starts_with(&at) && d >= depth {
+                (nearest, depth) = (Some(m), d);
             }
         }
-        best.map(|b| b.1)
+        nearest
     }
 
-    /// A block device as sysfs shows it.
-    #[derive(Clone, Debug)]
-    pub(super) struct Block {
-        /// Its name in /dev (`nbd0p1`).
-        pub name: String,
-        /// The whole disk's name (`nbd0`) and sysfs folder.
-        pub disk: String,
-        pub disk_dir: PathBuf,
-        /// Where it starts on the whole disk, and its size, in bytes.
-        pub start: u64,
-        pub size: u64,
+    /// A block device: a disk or a partition.
+    struct Block {
+        /// In /dev.
+        name: String,
+        /// The whole disk's name and its folder in sysfs.
+        disk: String,
+        disk_dir: PathBuf,
+        /// On the whole disk, in bytes, as is `size`.
+        start: u64,
+        size: u64,
     }
 
-    fn sectors(p: &Path) -> Option<u64> {
-        fs::read_to_string(p).ok()?.trim().parse::<u64>().ok()?.checked_mul(512)
-    }
-
-    /// The block device whose sysfs folder is `dir`.
-    fn block_at(dir: &Path) -> Option<Block> {
-        let name = dir.file_name()?.to_str()?.to_string();
-        let size = sectors(&dir.join("size"))?;
-        if dir.join("partition").exists() {
-            let disk_dir = dir.parent()?.to_path_buf();
-            let disk = disk_dir.file_name()?.to_str()?.to_string();
-            Some(Block { name, disk, disk_dir, start: sectors(&dir.join("start"))?, size })
-        } else {
-            Some(Block { disk: name.clone(), name, disk_dir: dir.to_path_buf(), start: 0, size })
+    impl Block {
+        /// From its folder in sysfs, which counts in sectors of 512 bytes.
+        fn at(dir: &Path) -> Option<Block> {
+            let bytes = |file: &str| -> Option<u64> {
+                fs::read_to_string(dir.join(file)).ok()?.trim().parse::<u64>().ok()?.checked_mul(512)
+            };
+            let name = |dir: &Path| Some(dir.file_name()?.to_str()?.to_string());
+            let (disk_dir, start) =
+                if dir.join("partition").exists() { (dir.parent()?, bytes("start")?) } else { (dir, 0) };
+            let size = bytes("size")?;
+            Some(Block { name: name(dir)?, disk: name(disk_dir)?, disk_dir: disk_dir.into(), start, size })
         }
-    }
 
-    fn block(sys: &Path, dev: (u32, u32)) -> Option<Block> {
-        block_at(&fs::canonicalize(sys.join(format!("dev/block/{}:{}", dev.0, dev.1))).ok()?)
-    }
-
-    /// The devices a block device is on: itself, or what device mapper or
-    /// RAID builds it from.
-    fn disks_under(b: &Block, depth: u32, out: &mut Vec<Block>) {
-        let parts: Vec<PathBuf> = fs::read_dir(b.disk_dir.join("slaves"))
-            .map(|d| d.flatten().filter_map(|e| fs::canonicalize(e.path()).ok()).collect())
-            .unwrap_or_default();
-        if parts.is_empty() || depth == 0 {
-            out.push(b.clone());
-            return;
+        fn numbered(sys: &Path, dev: u64) -> Option<Block> {
+            let link = sys.join(format!("dev/block/{}:{}", major(dev), minor(dev)));
+            Block::at(&fs::canonicalize(link).ok()?)
         }
-        for p in parts {
-            if let Some(pb) = block_at(&p) {
-                disks_under(&pb, depth - 1, out);
+
+        /// Adds the devices it is on: itself, or what device mapper or RAID builds it from.
+        fn add_disks(self, depth: u32, out: &mut Vec<Block>) {
+            let slaves = fs::read_dir(self.disk_dir.join("slaves")).into_iter().flatten().flatten();
+            let slaves: Vec<_> = slaves.filter_map(|e| fs::canonicalize(e.path()).ok()).collect();
+            if slaves.is_empty() || depth == 0 {
+                out.push(self);
+                return;
+            }
+            for b in slaves.iter().filter_map(|dir| Block::at(dir)) {
+                b.add_disks(depth - 1, out);
             }
         }
     }
 
-    /// The serial number of a cachedisk drive's disk, from the backend name
-    /// serve gives its NBD device (`cachedisk:NAME:VOLUME`, or `nasdisk:` for
-    /// a drive with the names it had before the rename).
+    /// The serial number of a drive's disk, from the backend name that serve gives its NBD device.
     pub(super) fn drive_serial(disk_dir: &Path) -> Option<String> {
-        let b = fs::read_to_string(disk_dir.join("backend")).ok()?;
-        let (names, volume) = Names::of_backend(&b)?;
+        let backend = fs::read_to_string(disk_dir.join("backend")).ok()?;
+        let (names, volume) = Names::of_backend(&backend)?;
         names.serial(volume)
     }
 
-    /// The volume of `path`, whose device number is `dev`, from mountinfo's
-    /// text and the sysfs tree at `sys`; `rdev` gives a device file's
-    /// device number.
+    /// The volume of `path`, on the device number `dev`. `sys` is where sysfs is, and `rdev` gives the number
+    /// of a block device in /dev.
     pub(super) fn volume(
         path: &Path,
         dev: u64,
@@ -291,167 +243,193 @@ mod imp {
         sys: &Path,
         rdev: &dyn Fn(&str) -> Option<u64>,
     ) -> Volume {
-        let num = (major(dev), minor(dev));
-        let mount = find_mount(mountinfo, num, path);
-        let fstype = mount.as_ref().map_or_else(|| "an unknown file system".to_string(), |m| m.fstype.clone());
+        let number = (major(dev), minor(dev));
         let mut v = Volume {
             disk: Disk::Unknown,
             disk_device: None,
             unmappable: None,
-            name: format!("device {}:{}", num.0, num.1),
+            name: format!("device {}:{}", number.0, number.1),
             dev,
             start: 0,
             size: 0,
         };
-        // The device under the file system: its own number, or (btrfs gives
-        // its files numbers of its own) the device it was mounted from.
-        let b = if num.0 != 0 {
-            block(sys, num)
-        } else {
-            mount
-                .as_ref()
-                .filter(|m| m.source.starts_with("/dev/"))
-                .and_then(|m| rdev(&m.source))
-                .and_then(|r| block(sys, (major(r), minor(r))))
-        };
-        let Some(b) = b else {
-            let from = mount.as_ref().map_or(String::new(), |m| format!(" ({})", m.source));
-            v.unmappable = Some(format!("{} is on {fstype}{from}, not on a disk", path.display()));
-            return v;
-        };
-        v.name = format!("/dev/{}", b.name);
-        let mut disks = Vec::new();
-        disks_under(&b, MAX_DEPTH, &mut disks);
-        let mut serials: Vec<String> = disks.iter().filter_map(|d| drive_serial(&d.disk_dir)).collect();
-        serials.sort();
-        serials.dedup();
-        match serials.as_slice() {
-            [] => v.disk = Disk::Other(v.name.clone()),
-            [s] => v.disk = Disk::Serial(s.clone()),
-            _ => {
-                v.unmappable = Some(format!("{} spans {} drives", v.name, serials.len()));
-                return v;
-            }
-        }
-        if disks.len() != 1 || disks[0].disk != b.disk {
-            let on: Vec<String> = disks.iter().map(|d| format!("/dev/{}", d.name)).collect();
-            v.unmappable = Some(format!("{} is built on {} (device mapper, LVM, LUKS or RAID)", v.name, on.join(", ")));
-            return v;
-        }
-        if !MAPPED.contains(&fstype.as_str()) {
-            v.unmappable = Some(format!("{} holds {fstype}, whose files' blocks prefetch cannot find", v.name));
-            return v;
-        }
-        if fstype == "xfs" && mount.as_ref().is_some_and(|m| m.options.split(',').any(|o| o.starts_with("rtdev="))) {
-            v.unmappable = Some(format!("{} is XFS with a realtime device", v.name));
-            return v;
-        }
-        v.start = b.start;
-        v.size = b.size;
-        v.disk_device = Some(format!("/dev/{}", b.disk));
+        v.unmappable = look(&mut v, path, find_mount(mountinfo, number, path), sys, rdev).err();
         v
     }
 
-    /// What to do with an extent, by its flags.
+    /// Fills in the volume; the error says why files on it cannot be mapped.
+    fn look(
+        v: &mut Volume,
+        path: &Path,
+        mount: Option<Mount>,
+        sys: &Path,
+        rdev: &dyn Fn(&str) -> Option<u64>,
+    ) -> Result<(), String> {
+        let source = mount.as_ref().map(|m| m.source.as_str());
+        let fstype = mount.as_ref().map_or("an unknown file system", |m| &m.fstype);
+        // Major 0 is no device's: btrfs's is the one it was mounted from.
+        let dev = match major(v.dev) {
+            0 => source.filter(|s| s.starts_with("/dev/")).and_then(rdev),
+            _ => Some(v.dev),
+        };
+        let Some(b) = dev.and_then(|dev| Block::numbered(sys, dev)) else {
+            let from = source.map(|s| format!(" ({s})")).unwrap_or_default();
+            return Err(format!("{} is on {fstype}{from}, not on a disk", path.display()));
+        };
+        let (name, disk, start, size) = (format!("/dev/{}", b.name), b.disk.clone(), b.start, b.size);
+        v.name.clone_from(&name);
+        let mut disks = Vec::new();
+        b.add_disks(MAX_DEPTH, &mut disks);
+        let mut serials: Vec<String> = disks.iter().filter_map(|d| drive_serial(&d.disk_dir)).collect();
+        serials.sort();
+        serials.dedup();
+        if serials.len() > 1 {
+            return Err(format!("{name} spans {} drives", serials.len()));
+        }
+        v.disk = serials.pop().map_or_else(|| Disk::Other(name.clone()), Disk::Serial);
+        if disks.len() != 1 || disks[0].disk != disk {
+            let on: Vec<String> = disks.iter().map(|d| format!("/dev/{}", d.name)).collect();
+            return Err(format!("{name} is built on {} (device mapper, LVM, LUKS or RAID)", on.join(", ")));
+        }
+        // The file systems whose FIEMAP gives byte offsets on their device.
+        if !["ext4", "xfs"].contains(&fstype) {
+            return Err(format!("{name} holds {fstype}, whose files' blocks prefetch cannot find"));
+        }
+        let options = mount.as_ref().map_or("", |m| &m.options);
+        if fstype == "xfs" && options.split(',').any(|o| o.starts_with("rtdev=")) {
+            return Err(format!("{name} is XFS with a realtime device"));
+        }
+        (v.start, v.size, v.disk_device) = (start, size, Some(format!("/dev/{disk}")));
+        Ok(())
+    }
+
+    /// What to do with an extent.
     #[derive(Debug, PartialEq)]
     pub(super) enum Take {
         Map,
-        /// Not on the disk yet, or never written.
+        /// It is not on the disk yet, or was never written and reads as zeros.
         Skip,
-        /// Stored where the disk's blocks cannot name it.
+        /// Blocks of the disk cannot name it.
         ReadFile,
     }
 
     pub(super) fn take(flags: u32) -> Take {
-        if flags & (EXTENT_ENCODED | EXTENT_NOT_ALIGNED | EXTENT_DATA_INLINE | EXTENT_DATA_TAIL) != 0 {
+        const UNKNOWN: u32 = 0x2;
+        const DELAYED: u32 = 0x4;
+        const ENCODED: u32 = 0x8;
+        const NOT_ALIGNED: u32 = 0x100;
+        const INLINE: u32 = 0x200;
+        const TAIL: u32 = 0x400;
+        const UNWRITTEN: u32 = 0x800;
+        let has = |some: u32| flags & some != 0;
+        if has(ENCODED | NOT_ALIGNED | INLINE | TAIL) {
             Take::ReadFile
-        } else if flags & (EXTENT_DELALLOC | EXTENT_UNWRITTEN) != 0 {
+        } else if has(DELAYED | UNWRITTEN) {
+            // A delayed one's place is unknown too.
             Take::Skip
-        } else if flags & EXTENT_UNKNOWN != 0 {
+        } else if has(UNKNOWN) {
             Take::ReadFile
         } else {
             Take::Map
         }
     }
 
-    fn get64(b: &[u8], at: usize) -> u64 {
-        u64::from_ne_bytes(b[at..at + 8].try_into().unwrap())
+    /// `struct fiemap` with its extents.
+    #[repr(C)]
+    struct Fiemap {
+        start: u64,
+        length: u64,
+        flags: u32,
+        mapped_extents: u32,
+        extent_count: u32,
+        reserved: u32,
+        extents: [Extent; EXTENTS],
     }
 
-    fn get32(b: &[u8], at: usize) -> u32 {
-        u32::from_ne_bytes(b[at..at + 4].try_into().unwrap())
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Extent {
+        logical: u64,
+        physical: u64,
+        length: u64,
+        reserved64: [u64; 2],
+        flags: u32,
+        reserved: [u32; 3],
     }
 
-    pub(super) fn map(v: &Volume, path: &Path, size: u64, out: &mut Vec<(u64, u64)>) -> io::Result<Mapped> {
-        // Not held up by whatever may have taken the file's place since the
-        // walk saw it (a FIFO, say), and not mapped if it is not a file or
-        // folder of this file system.
+    /// Asked for in one call.
+    const EXTENTS: usize = 256;
+
+    pub(super) fn map(v: &Volume, path: &Path, out: &mut Vec<(u64, u64)>) -> io::Result<Mapped> {
+        // The same on every Linux architecture cachedisk is built for, as are the numbers below.
+        const O_NONBLOCK: i32 = 0o4000;
+        /// `_IOWR('f', 11, struct fiemap)`
+        const FS_IOC_FIEMAP: c_ulong = 0xC020_660B;
+        const EXTENT_LAST: u32 = 0x1;
+        const ENOTTY: i32 = 25;
+        const EFBIG: i32 = 27;
+        const EOPNOTSUPP: i32 = 95;
+
+        // Something else may have taken the file's place since the walk saw it: a FIFO would hold up an open
+        // that blocks.
         let f = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(path)?;
         let m = f.metadata()?;
         if m.dev() != v.dev || !(m.is_file() || m.is_dir()) {
             return Ok(Mapped::Ranges(0));
         }
-        let first = out.len();
-        let instead = |out: &mut Vec<(u64, u64)>| -> io::Result<Mapped> {
-            out.truncate(first);
-            Ok(if size > 0 { Mapped::ReadThrough } else { Mapped::Ranges(0) })
-        };
-        let mut buf = vec![0u8; HEADER + EXTENT * EXTENTS];
-        let (mut from, mut mapped) = (0u64, 0u64);
+        let blank = Extent { logical: 0, physical: 0, length: 0, reserved64: [0; 2], flags: 0, reserved: [0; 3] };
+        let (mut from, mut mapped) = (0, 0);
         loop {
-            buf.fill(0);
-            buf[0..8].copy_from_slice(&from.to_ne_bytes());
-            buf[8..16].copy_from_slice(&u64::MAX.to_ne_bytes());
-            buf[24..28].copy_from_slice(&(EXTENTS as u32).to_ne_bytes());
-            // SAFETY: the buffer holds a struct fiemap with room for the
-            // EXTENTS extents its fm_extent_count says.
-            if unsafe { ioctl(f.as_raw_fd(), FS_IOC_FIEMAP, buf.as_mut_ptr()) } != 0 {
+            let mut fm = Fiemap {
+                start: from,
+                length: u64::MAX,
+                flags: 0,
+                mapped_extents: 0,
+                extent_count: EXTENTS as u32,
+                reserved: 0,
+                extents: [blank; EXTENTS],
+            };
+            // SAFETY: an open descriptor, and a struct fiemap with room for the extents it says.
+            if unsafe { ioctl(f.as_raw_fd(), FS_IOC_FIEMAP, &mut fm as *mut Fiemap) } != 0 {
                 let e = io::Error::last_os_error();
-                match e.raw_os_error() {
+                return match e.raw_os_error() {
                     // Past the largest offset the file system allows.
-                    Some(EFBIG) if from > 0 => break,
-                    // Not for this kind of file (folders on XFS, say).
-                    Some(EOPNOTSUPP | ENOTTY) => return instead(out),
-                    _ => return Err(e),
-                }
+                    Some(EFBIG) if from > 0 => Ok(Mapped::Ranges(mapped)),
+                    // Not for this kind of file, such as folders on XFS.
+                    Some(EOPNOTSUPP | ENOTTY) => Ok(Mapped::ReadThrough),
+                    _ => Err(e),
+                };
             }
-            let n = (get32(&buf, 20) as usize).min(EXTENTS);
-            let mut last = n == 0;
+            let extents = &fm.extents[..EXTENTS.min(fm.mapped_extents as usize)];
             let mut next = from;
-            for i in 0..n {
-                let at = HEADER + EXTENT * i;
-                let (logical, physical, len, flags) =
-                    (get64(&buf, at), get64(&buf, at + 8), get64(&buf, at + 16), get32(&buf, at + 40));
-                last |= flags & EXTENT_LAST != 0;
-                next = next.max(logical.saturating_add(len));
-                match take(flags) {
-                    Take::ReadFile => return instead(out),
-                    Take::Skip => {}
-                    Take::Map if len == 0 => {}
-                    Take::Map => {
-                        // An extent outside the device: the file system is
-                        // not what it seems, so its offsets are not trusted.
-                        if physical.checked_add(len).map_or(true, |end| end > v.size) {
-                            return instead(out);
+            for e in extents {
+                next = next.max(e.logical.saturating_add(e.length));
+                match take(e.flags) {
+                    Take::ReadFile => return Ok(Mapped::ReadThrough),
+                    Take::Map if e.length > 0 => {
+                        // Outside the device, the file system is not what it seems.
+                        if e.physical.checked_add(e.length).map_or(true, |end| end > v.size) {
+                            return Ok(Mapped::ReadThrough);
                         }
-                        out.push((v.start + physical, len));
-                        mapped += len;
+                        out.push((v.start + e.physical, e.length));
+                        mapped += e.length;
                     }
+                    Take::Map | Take::Skip => {}
                 }
             }
-            if last || n < EXTENTS || next <= from {
-                break;
+            let last = extents.iter().any(|e| e.flags & EXTENT_LAST != 0);
+            if last || extents.len() < EXTENTS || next <= from {
+                return Ok(Mapped::Ranges(mapped));
             }
             from = next;
         }
-        Ok(Mapped::Ranges(mapped))
     }
 }
 
 #[cfg(windows)]
 mod imp {
     use super::{Disk, Mapped, Volume};
-    use std::ffi::c_void;
+    use std::ffi::{c_void, OsStr};
     use std::fs::{File, OpenOptions};
     use std::io;
     use std::os::windows::ffi::OsStrExt;
@@ -460,15 +438,7 @@ mod imp {
     use std::path::Path;
     use std::ptr::null_mut;
 
-    const FSCTL_GET_RETRIEVAL_POINTERS: u32 = 0x0009_0073;
-    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
     const FILE_SHARE_ALL: u32 = 7;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const ERROR_HANDLE_EOF: i32 = 38;
-    const ERROR_MORE_DATA: i32 = 234;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -503,28 +473,28 @@ mod imp {
         ) -> i32;
     }
 
-    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
-        s.encode_wide().chain(Some(0)).collect()
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain([0]).collect()
     }
 
-    fn until_nul(b: &[u16]) -> String {
-        String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())])
+    /// The text that `call` writes to a buffer of the size it is given, if it returns success.
+    fn text(call: impl FnOnce(*mut u16, u32) -> i32) -> io::Result<String> {
+        let mut buf = [0u16; 1024];
+        if call(buf.as_mut_ptr(), buf.len() as u32) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Ok(String::from_utf16_lossy(&buf[..len]))
     }
 
+    /// Returns how much of `out` was filled.
     fn ioctl(f: &File, code: u32, input: &[u8], out: &mut [u8]) -> io::Result<usize> {
-        let mut n = 0u32;
-        // SAFETY: the buffers are valid for their lengths; synchronous call.
+        let mut n = 0;
+        let (h, to) = (f.as_raw_handle(), out.as_mut_ptr().cast());
+        // SAFETY: an open handle without overlapped I/O, and buffers valid for their lengths.
         let ok = unsafe {
-            DeviceIoControl(
-                f.as_raw_handle(),
-                code,
-                input.as_ptr().cast(),
-                input.len() as u32,
-                out.as_mut_ptr().cast(),
-                out.len() as u32,
-                &mut n,
-                null_mut(),
-            )
+            let (from, len) = (input.as_ptr().cast(), input.len() as u32);
+            DeviceIoControl(h, code, from, len, to, out.len() as u32, &mut n, null_mut())
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -532,163 +502,136 @@ mod imp {
         Ok(n as usize)
     }
 
-    fn le32(b: &[u8], at: usize) -> u32 {
+    fn u32_at(b: &[u8], at: usize) -> u32 {
         u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
     }
 
-    fn le64(b: &[u8], at: usize) -> i64 {
+    fn i64_at(b: &[u8], at: usize) -> i64 {
         i64::from_le_bytes(b[at..at + 8].try_into().unwrap())
     }
 
-    pub(super) fn volume_of(path: &Path) -> Result<Volume, String> {
+    pub(crate) fn volume_of(path: &Path) -> Result<Volume, String> {
         let p = wide(path.as_os_str());
-        let mut root = vec![0u16; 1024];
-        // SAFETY: the buffer's length is passed.
-        if unsafe { GetVolumePathNameW(p.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
-            return Err(format!("cannot find the volume of {}: {}", path.display(), io::Error::last_os_error()));
-        }
-        let root_s = until_nul(&root);
-        let root_w = wide(std::ffi::OsStr::new(&root_s));
-        let mut fs = [0u16; 64];
-        // SAFETY: as above.
-        let ok = unsafe {
-            GetVolumeInformationW(
-                root_w.as_ptr(),
-                null_mut(),
-                0,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                fs.as_mut_ptr(),
-                fs.len() as u32,
-            )
-        };
-        let fs = if ok != 0 { until_nul(&fs) } else { String::new() };
-        let mut guid = [0u16; 64];
-        // SAFETY: as above.
-        let has_guid =
-            unsafe { GetVolumeNameForVolumeMountPointW(root_w.as_ptr(), guid.as_mut_ptr(), guid.len() as u32) } != 0;
+        // SAFETY: the path ends in a NUL, and the buffer has the length given.
+        let root = text(|buf, len| unsafe { GetVolumePathNameW(p.as_ptr(), buf, len) })
+            .map_err(|e| format!("cannot find the volume of {}: {e}", path.display()))?;
         let mut v = Volume {
             disk: Disk::Unknown,
             disk_number: None,
             unmappable: None,
-            name: root_s.clone(),
+            name: root.clone(),
             start: 0,
             cluster: 0,
         };
-        if !has_guid {
-            v.unmappable = Some(format!("{root_s} is not a local volume"));
-            return Ok(v);
+        v.unmappable = look(&mut v, &root).err();
+        Ok(v)
+    }
+
+    /// Fills in the volume mounted at `root`; the error says why files on it cannot be mapped.
+    fn look(v: &mut Volume, root: &str) -> Result<(), String> {
+        const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+        let root_w = wide(OsStr::new(root));
+        let root_p = root_w.as_ptr();
+        // SAFETY: the root ends in a NUL, and the buffer has the length given; so below.
+        let device = text(|buf, len| unsafe { GetVolumeNameForVolumeMountPointW(root_p, buf, len) })
+            .map_err(|_| format!("{root} is not a local volume"))?;
+        let device = device.trim_end_matches('\\');
+        // VOLUME_DISK_EXTENTS: a count, then from 8 on (disk number, start at 8, length at 16) of 24 bytes.
+        let mut out = [0u8; 8 + 24 * 16];
+        let n = OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_ALL)
+            .open(device)
+            .and_then(|f| ioctl(&f, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out))
+            .map_err(|e| format!("cannot tell where {root} lies on its disk: {e}"))?;
+        let count = (u32_at(&out, 0) as usize).min(n.saturating_sub(8) / 24);
+        if count != 1 {
+            return Err(format!("{root} spans {count} disk extents"));
         }
-        let device = until_nul(&guid).trim_end_matches('\\').to_string();
-        // Where the volume lies: it must be one extent of one disk.
-        let extents = OpenOptions::new().access_mode(0).share_mode(FILE_SHARE_ALL).open(&device).and_then(|f| {
-            let mut out = vec![0u8; 8 + 24 * 16];
-            let n = ioctl(&f, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], &mut out)?;
-            let count = if n >= 4 { le32(&out, 0) as usize } else { 0 };
-            Ok((0..count)
-                .map(|i| 8 + i * 24)
-                .filter(|at| at + 24 <= n)
-                .map(|at| (le32(&out, at), le64(&out, at + 8) as u64))
-                .collect::<Vec<_>>())
-        });
-        let extents = match extents {
-            Ok(e) => e,
-            Err(e) => {
-                v.unmappable = Some(format!("cannot tell where {root_s} lies on its disk: {e}"));
-                return Ok(v);
-            }
-        };
-        let [(disk, start)] = extents[..] else {
-            v.unmappable = Some(format!("{root_s} spans {} disk extents", extents.len()));
-            return Ok(v);
-        };
+        let disk = u32_at(&out, 8);
+        v.start = i64_at(&out, 16) as u64;
         v.disk_number = Some(disk);
         if let Ok(d) = cachedisk_engine::win::query_disk(disk) {
             v.disk = Disk::Serial(d.serial);
         }
+        let null = null_mut();
+        // SAFETY: as above; the null pointers are for what is not asked.
+        let fs = text(|buf, len| unsafe { GetVolumeInformationW(root_p, null_mut(), 0, null, null, null, buf, len) });
+        let fs = fs.unwrap_or_default();
         if !fs.eq_ignore_ascii_case("NTFS") {
-            v.unmappable = Some(format!(
-                "{root_s} is {}, not NTFS",
-                if fs.is_empty() { "of an unknown file system" } else { &fs }
-            ));
-            return Ok(v);
+            let what = if fs.is_empty() { "of an unknown file system" } else { &fs };
+            return Err(format!("{root} is {what}, not NTFS"));
         }
-        let (mut spc, mut bps, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
-        // SAFETY: plain out parameters.
-        if unsafe { GetDiskFreeSpaceW(root_w.as_ptr(), &mut spc, &mut bps, &mut free, &mut total) } == 0 {
-            v.unmappable = Some(format!("cannot read the cluster size of {root_s}: {}", io::Error::last_os_error()));
-            return Ok(v);
+        let (mut sectors, mut sector, mut free, mut total) = (0, 0, 0, 0);
+        // SAFETY: as above, and pointers to four integers.
+        if unsafe { GetDiskFreeSpaceW(root_p, &mut sectors, &mut sector, &mut free, &mut total) } == 0 {
+            return Err(format!("cannot read the cluster size of {root}: {}", io::Error::last_os_error()));
         }
-        v.start = start;
-        v.cluster = spc as u64 * bps as u64;
-        if v.cluster == 0 || !v.cluster.is_power_of_two() {
-            v.unmappable = Some(format!("{root_s} has an odd cluster size ({} bytes)", v.cluster));
+        v.cluster = u64::from(sectors) * u64::from(sector);
+        if !v.cluster.is_power_of_two() {
+            return Err(format!("{root} has an odd cluster size ({} bytes)", v.cluster));
         }
-        Ok(v)
+        Ok(())
     }
 
-    pub(super) fn map(v: &Volume, path: &Path, size: u64, out: &mut Vec<(u64, u64)>) -> io::Result<Mapped> {
-        // A file with data but no clusters keeps its data elsewhere (compact
-        // /exe, deduplication, cloud files) or inside its file record.
-        match clusters(v, path, out)? {
-            0 if size > 0 => Ok(Mapped::ReadThrough),
-            n => Ok(Mapped::Ranges(n)),
-        }
+    pub(super) fn map(v: &Volume, path: &Path, out: &mut Vec<(u64, u64)>) -> io::Result<Mapped> {
+        // Data without clusters is inside the file's record, or kept elsewhere: by compact /exe,
+        // deduplication or a cloud.
+        Ok(match clusters(v, path, out)? {
+            0 => Mapped::ReadThrough,
+            n => Mapped::Ranges(n),
+        })
     }
 
+    /// Appends the file's runs of clusters, and returns their size in bytes.
     fn clusters(v: &Volume, path: &Path, out: &mut Vec<(u64, u64)>) -> io::Result<u64> {
-        // Reading attributes is all FSCTL_GET_RETRIEVAL_POINTERS needs; a
-        // reparse point (a link, or a file whose data a filter keeps
-        // elsewhere) is opened as itself.
+        const FSCTL_GET_RETRIEVAL_POINTERS: u32 = 0x0009_0073;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const ERROR_HANDLE_EOF: i32 = 38;
+        const ERROR_MORE_DATA: i32 = 234;
+        // A reparse point is opened as itself: a filter keeps its data elsewhere.
         let f = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES | SYNCHRONIZE)
             .share_mode(FILE_SHARE_ALL)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        let mut buf = vec![0u8; 64 << 10];
-        let mut vcn: i64 = 0;
-        let mut mapped = 0u64;
+        let mut buf = vec![0; 64 << 10];
+        let (mut vcn, mut mapped) = (0i64, 0);
         loop {
-            let r = ioctl(&f, FSCTL_GET_RETRIEVAL_POINTERS, &vcn.to_le_bytes(), &mut buf);
-            let (n, more) = match r {
+            let (n, more) = match ioctl(&f, FSCTL_GET_RETRIEVAL_POINTERS, &vcn.to_le_bytes(), &mut buf) {
                 Ok(n) => (n, false),
-                Err(e) if e.raw_os_error() == Some(ERROR_MORE_DATA) => (buf.len(), true),
-                // Nothing outside the file record: empty or resident.
-                Err(e) if e.raw_os_error() == Some(ERROR_HANDLE_EOF) => return Ok(mapped),
-                Err(e) => return Err(e),
+                Err(e) => match e.raw_os_error() {
+                    Some(ERROR_MORE_DATA) => (buf.len(), true),
+                    // Nothing outside the file's record.
+                    Some(ERROR_HANDLE_EOF) => return Ok(mapped),
+                    _ => return Err(e),
+                },
             };
             if n < 16 {
                 return Ok(mapped);
             }
-            // RETRIEVAL_POINTERS_BUFFER: ExtentCount, StartingVcn at 8,
-            // then (NextVcn, Lcn) pairs from 16.
-            let count = le32(&buf, 0) as usize;
-            let mut cur = le64(&buf, 8);
-            let mut last = None;
-            for i in 0..count {
-                let at = 16 + 16 * i;
-                if at + 16 > n {
+            // RETRIEVAL_POINTERS_BUFFER: a count, the first VCN at 8, then from 16 on (next VCN, LCN).
+            let mut at = i64_at(&buf, 8);
+            for run in buf[16..n].chunks_exact(16).take(u32_at(&buf, 0) as usize) {
+                let (next, lcn) = (i64_at(run, 0), i64_at(run, 8));
+                if next <= at {
                     break;
                 }
-                let (next, lcn) = (le64(&buf, at), le64(&buf, at + 8));
-                if next <= cur {
-                    break;
-                }
-                // LCN -1: a sparse hole, or the unused tail of a
-                // compression unit.
+                // LCN -1: a sparse hole, or the unused tail of a compression unit.
                 if lcn >= 0 {
-                    let len = (next - cur) as u64 * v.cluster;
+                    let len = (next - at) as u64 * v.cluster;
                     out.push((v.start + lcn as u64 * v.cluster, len));
                     mapped += len;
                 }
-                cur = next;
-                last = Some(next);
+                at = next;
             }
-            match (more, last) {
-                (true, Some(next)) if next > vcn => vcn = next,
-                _ => return Ok(mapped),
+            if !more || at <= vcn {
+                return Ok(mapped);
             }
+            vcn = at;
         }
     }
 }

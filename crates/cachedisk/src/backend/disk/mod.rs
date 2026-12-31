@@ -1,23 +1,8 @@
-//! The `disk` backend: a drive's data in a partition on a disk of this
-//! computer. A big, slow disk and a small, fast SSD become one big, fast
-//! drive; nothing goes over a network.
+//! The `disk` backend: a drive's data in a GPT partition of cachedisk's own type, which operating
+//! systems leave alone, on a disk of this computer.
 //!
-//! ```text
-//! backend = disk
-//! disk_partition = 3F2504E0-4F89-41D3-9A0C-0305E82C3301   # its unique GUID
-//! ```
-//!
-//! The partition is a GPT partition of cachedisk's own type
-//! ([`PARTITION_TYPE`]), named "cachedisk NAME", and holds the same image as
-//! a NAS volume. Operating systems leave a partition of a type they do not
-//! know alone: Windows gives it no drive letter and no volume, Linux and
-//! macOS mount nothing from it.
-//!
-//! At every open the partition is looked for by its unique GUID (never by
-//! a disk's number or name, which change), refused unless its type is
-//! cachedisk's, and opened for direct I/O with every request kept inside
-//! it. A disk that goes away is an outage, as a NAS that goes down is: the
-//! engine opens the device again, and the partition is looked for afresh.
+//! Every open looks for the partition by its unique GUID, as a disk's number and name change. A disk that
+//! goes away is an outage, as with a NAS: the engine opens the device again.
 
 // Windows reads partition tables through its own calls.
 #[cfg_attr(windows, allow(dead_code))]
@@ -46,27 +31,33 @@ use iscsi_target::info;
 use std::any::Any;
 use std::io;
 #[cfg(unix)]
+use std::path::Path;
+#[cfg(unix)]
 use std::sync::Weak;
 use std::sync::{Arc, Mutex};
 
-/// cachedisk's GPT partition type: 1CBECC3D-430E-450E-B7CC-65076847DD58.
-/// Fixed for good: every partition a drive was set up on carries it.
+/// 1CBECC3D-430E-450E-B7CC-65076847DD58, on every partition a drive was ever set up on: never to change.
 pub(crate) const PARTITION_TYPE: Guid =
     Guid([0x1C, 0xBE, 0xCC, 0x3D, 0x43, 0x0E, 0x45, 0x0E, 0xB7, 0xCC, 0x65, 0x07, 0x68, 0x47, 0xDD, 0x58]);
 
-/// A partition's name: "cachedisk" and the drive's name, so that partition
-/// tools show whose it is.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) fn partition_name(drive: &str) -> String {
     format!("cachedisk {drive}")
 }
 
-/// The backend's name in settings (`backend = disk`) and volume IDs.
 const KIND_NAME: &str = "disk";
 
-/// Bytes fetched for a read the cache misses on a hard disk: a seek costs
-/// milliseconds, and reading more per seek is nearly free.
-const HARD_DISK_FETCH: u32 = 256 << 10;
+/// Bytes: a seek costs milliseconds, and reading more per seek is nearly free.
+pub(super) const HARD_DISK_FETCH: u32 = 256 << 10;
+
+/// The defaults of a volume that says whether it is on a hard disk.
+pub(super) fn defaults_on(rotational: Option<bool>) -> Defaults {
+    let d = Defaults::default();
+    if rotational == Some(true) {
+        return Defaults { fetch_unit: HARD_DISK_FETCH, ..d };
+    }
+    d
+}
 
 pub(crate) struct Kind;
 
@@ -77,7 +68,7 @@ static SETTINGS: [Setting; 1] = [Setting {
     about: "the partition's unique GUID, as partition tools show it",
     needed: true,
     path: false,
-    check: |v| guid(v).map(|_| ()),
+    check: |v| guid(v).map(drop),
 }];
 
 fn guid(v: &str) -> Result<Guid, String> {
@@ -107,7 +98,7 @@ impl BackendKind for Kind {
         Ok(Arc::new(Disk::new(partition, s.io)))
     }
 
-    /// On Windows and Linux; on macOS the partition is made by hand.
+    /// On macOS the partition is made by hand.
     fn setup(&self) -> Option<&'static dyn BackendSetup> {
         #[cfg(any(windows, target_os = "linux"))]
         return Some(&setup::SETUP);
@@ -116,11 +107,9 @@ impl BackendKind for Kind {
     }
 }
 
-/// A drive's volume in a disk partition.
 #[derive(Debug)]
 pub(crate) struct Disk {
     pub partition: Guid,
-    #[cfg_attr(not(windows), allow(dead_code))]
     io: IoMode,
     /// Whether the partition is on a hard disk, as last opened.
     rotational: Mutex<Option<bool>>,
@@ -131,17 +120,13 @@ pub(crate) struct Opened {
     pub storage: Arc<dyn Storage>,
     /// For the log: where it is and what disk it is on.
     pub desc: String,
-    /// Whether the disk is a hard disk, if it says.
     pub rotational: Option<bool>,
-    /// The handle, which holds the partition for this process alone while
-    /// it lives.
     #[cfg(unix)]
     pub held: Option<Held>,
 }
 
-/// A handle that holds its partition for this process alone (Linux opens it
-/// exclusively, macOS locks it): another open of the partition fails while
-/// the handle lives.
+/// An open file that keeps its partition for this process alone (Linux opens it exclusively, macOS locks
+/// it): while it lives, any other open of the partition fails.
 #[cfg(unix)]
 #[derive(Clone)]
 pub(crate) struct Held {
@@ -151,7 +136,7 @@ pub(crate) struct Held {
     /// Linux: whether it does direct I/O.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub direct: bool,
-    /// macOS: where the partition starts, as its driver said.
+    /// macOS: where the partition starts, in bytes, as its driver said.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub base: Option<u64>,
 }
@@ -159,27 +144,22 @@ pub(crate) struct Held {
 #[cfg(unix)]
 impl Held {
     /// `file`, opened on `node`.
-    pub fn new(file: &Arc<FileStorage>, node: &std::path::Path, direct: bool, base: Option<u64>) -> Option<Held> {
+    pub fn new(file: &Arc<FileStorage>, node: &Path, direct: bool, base: Option<u64>) -> Option<Held> {
         Some(Held { file: Arc::downgrade(file), rdev: rdev(node).ok()?, direct, base })
     }
 
-    /// Another handle on the same open file, if the handle still lives, is
-    /// on `node`'s device and answers a read. The engine keeps its last
-    /// handle while it opens the device again (after an I/O error on a disk
-    /// that stayed), and a second open of the partition would fail.
-    pub fn again(&self, node: &std::path::Path) -> Option<FileStorage> {
-        let file = self.file.upgrade()?;
-        if rdev(node).ok()? != self.rdev {
-            return None;
-        }
-        let mut first = vec![0u8; file.sector_size() as usize];
-        file.read_at(0, &mut first).ok()?;
+    /// Another handle on the same open file, if that still lives, is on `node`'s device and answers a read.
+    /// After an I/O error on a disk that stayed, the engine opens the device again while it still has the
+    /// last handle, and a second open of the partition would fail.
+    pub fn again(&self, node: &Path) -> Option<FileStorage> {
+        let file = self.file.upgrade().filter(|_| rdev(node).is_ok_and(|r| r == self.rdev))?;
+        file.read_at(0, &mut vec![0; file.sector_size() as usize]).ok()?;
         file.try_clone().ok()
     }
 }
 
 #[cfg(unix)]
-fn rdev(node: &std::path::Path) -> io::Result<u64> {
+fn rdev(node: &Path) -> io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(node).map(|m| m.rdev())
 }
@@ -213,15 +193,12 @@ impl Backend for Disk {
         "disk"
     }
 
-    /// A disk of this computer: its service starts without waiting for the
-    /// network.
     fn needs_network(&self) -> bool {
         false
     }
 
     fn open(&self, _: OpenOptions) -> Result<(Arc<dyn Storage>, String), String> {
-        let o = self.open_now()?;
-        Ok((o.storage, o.desc))
+        self.open_now().map(|o| (o.storage, o.desc))
     }
 
     fn device(&self, _cache_id: Option<&[u8]>) -> Result<(Arc<dyn NasDevice>, String), String> {
@@ -237,10 +214,7 @@ impl Backend for Disk {
     }
 
     fn defaults(&self) -> Defaults {
-        match *self.rotational.lock().unwrap() {
-            Some(true) => Defaults { fetch_unit: HARD_DISK_FETCH, ..Defaults::default() },
-            _ => Defaults::default(),
-        }
+        defaults_on(*self.rotational.lock().unwrap())
     }
 
     fn resized(&self) -> Result<(), String> {
@@ -256,17 +230,14 @@ impl Backend for Disk {
     }
 }
 
-/// The partition for serve: opened again after an outage, which a disk
-/// that was unplugged and plugged in again needs (it comes back as another
-/// device). A new handle is a new incarnation to the engine, which then
-/// writes back again what was not yet flushed: a disk that lost power may
-/// have lost it.
+/// The partition for serve. The engine takes each new handle for a new incarnation of the volume and
+/// writes back again what was not flushed: a disk that lost power may have lost it.
 struct PartitionDevice {
     partition: Guid,
     io: IoMode,
-    /// The first open's handle, handed to the engine's first open.
+    /// For the engine's first open.
     first: Mutex<Option<Arc<dyn Storage>>>,
-    /// The last handle handed to the engine.
+    /// The last handle the engine was given.
     #[cfg(unix)]
     held: Mutex<Option<Held>>,
 }
@@ -290,12 +261,12 @@ impl NasDevice for PartitionDevice {
     }
 }
 
-/// A partition of a whole disk that was opened: every request is kept
-/// inside the partition's range (Windows opens the physical disk, as no
-/// device of the partition's own exists for a type Windows does not know).
+/// A partition's range of a whole disk. Windows opens the physical disk: it has no device for a partition
+/// of a type it does not know.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Confined<S> {
     disk: S,
+    /// In bytes, as is `len`.
     start: u64,
     len: u64,
     /// Whether trims are passed on (to an SSD) or dropped (a hard disk).
@@ -306,24 +277,23 @@ pub(crate) struct Confined<S> {
 impl<S: Storage> Confined<S> {
     /// `start` and `len` must be whole sectors inside the disk.
     pub fn new(disk: S, start: u64, len: u64, trim: bool) -> io::Result<Confined<S>> {
-        let s = disk.sector_size() as u64;
-        if start % s != 0 || len % s != 0 || len == 0 || start.checked_add(len).map_or(true, |end| end > disk.size()) {
+        let (s, size) = (u64::from(disk.sector_size()), disk.size());
+        let fits = start.checked_add(len).is_some_and(|end| end <= size);
+        if !fits || len == 0 || start % s != 0 || len % s != 0 {
             return Err(io::Error::other(format!(
-                "the partition at {start} of {len} bytes does not fit the disk ({} bytes, {s}-byte sectors)",
-                disk.size()
+                "the partition at {start} of {len} bytes does not fit the disk ({size} bytes, {s}-byte sectors)"
             )));
         }
         Ok(Confined { disk, start, len, trim })
     }
 
+    /// Where on the disk the partition's offset `off` is.
     fn inside(&self, off: u64, len: u64) -> io::Result<u64> {
-        match off.checked_add(len) {
-            Some(end) if end <= self.len => Ok(self.start + off),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("I/O at {off} of {len} bytes is beyond the partition's end ({} bytes)", self.len),
-            )),
+        if off.checked_add(len).is_some_and(|end| end <= self.len) {
+            return Ok(self.start + off);
         }
+        let msg = format!("I/O at {off} of {len} bytes is beyond the partition's end ({} bytes)", self.len);
+        Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
     }
 }
 
@@ -337,13 +307,11 @@ impl<S: Storage> Storage for Confined<S> {
     }
 
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
-        let at = self.inside(off, buf.len() as u64)?;
-        self.disk.read_at(at, buf)
+        self.disk.read_at(self.inside(off, buf.len() as u64)?, buf)
     }
 
     fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
-        let at = self.inside(off, buf.len() as u64)?;
-        self.disk.write_at(at, buf)
+        self.disk.write_at(self.inside(off, buf.len() as u64)?, buf)
     }
 
     fn flush(&self) -> io::Result<()> {
@@ -353,10 +321,9 @@ impl<S: Storage> Storage for Confined<S> {
     fn trim(&self, off: u64, len: u64) -> io::Result<()> {
         let at = self.inside(off, len)?;
         if self.trim {
-            self.disk.trim(at, len)
-        } else {
-            Ok(())
+            return self.disk.trim(at, len);
         }
+        Ok(())
     }
 }
 

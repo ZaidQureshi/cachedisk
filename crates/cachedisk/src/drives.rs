@@ -1,36 +1,28 @@
-//! `cachedisk drives`: the drives installed on this computer as services, each
-//! with its service's state, its settings, its status file and where its
-//! file systems are mounted, for people and (with `--json`) for the cachedisk
-//! app. Needs no administrator rights: where the configuration is for
-//! administrators only (Windows), the status file, which everyone may read,
-//! still says what the drive is doing and where its cache is.
+//! `cachedisk drives`: the drives set up here as services. Needs no admin rights: on Windows only administrators
+//! can read a drive's settings, but its status file still says what it does.
 
 use crate::admin::fmt_size;
+use crate::backend::{self, VolumeId};
 use crate::config::Config;
 use crate::json::{self, obj, Json};
 use crate::status::{age, read_status};
 use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
-use std::path::Path;
 use std::path::PathBuf;
 
-/// A drive installed as a service, as the service manager reports it.
+/// A drive's service, as the service manager reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installed {
-    /// The drive's name (the configuration's `name`).
     pub name: String,
-    /// The service: a Windows service, a systemd unit or a launchd label.
+    /// The Windows service, systemd unit or launchd label.
     pub service: String,
     /// running, stopped, starting, stopping, failed or unknown.
     pub state: &'static str,
     pub pid: Option<u32>,
-    /// Whether the drive starts with the computer.
     pub at_boot: Option<bool>,
-    /// The configuration file, from the service's command line.
+    /// The settings file that the service's command line names.
     pub config: Option<PathBuf>,
 }
 
-/// The drives the service manager knows.
 fn installed() -> Result<Vec<Installed>, String> {
     #[cfg(windows)]
     return crate::service::installed();
@@ -42,92 +34,58 @@ fn installed() -> Result<Vec<Installed>, String> {
     Ok(Vec::new())
 }
 
-/// The drive a service named `prefix` + NAME serves, in lower case, if
-/// the service's name starts that way: Windows compares service names
-/// without regard to case.
+/// NAME in lower case, of a service called `prefix` + NAME in any case, as Windows compares them.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn drive_of(service: &str, prefix: &str) -> Option<String> {
-    let rest = service.get(prefix.len()..)?;
-    (service[..prefix.len()].eq_ignore_ascii_case(prefix) && !rest.is_empty()).then(|| rest.to_ascii_lowercase())
+    let (start, name) = (service.get(..prefix.len())?, &service[prefix.len()..]);
+    (start.eq_ignore_ascii_case(prefix) && !name.is_empty()).then(|| name.to_ascii_lowercase())
 }
 
-/// The configuration file a command line names with `-c` or `--config`.
+/// The settings file that a command line names.
 pub(crate) fn config_arg(args: &[String]) -> Option<PathBuf> {
-    args.windows(2).find(|w| w[0] == "-c" || w[0] == "--config").map(|w| PathBuf::from(&w[1]))
+    let at = args.iter().position(|a| a == "-c" || a == "--config")?;
+    args.get(at + 1).map(PathBuf::from)
 }
 
-/// A Windows service's command line as arguments: double quotes group, and
-/// are dropped (the paths `service install` writes never end in a
-/// backslash).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn split_command_line(cmd: &str) -> Vec<String> {
+/// Splits at whitespace outside double quotes, which are dropped. With `escapes`, a backslash takes the next
+/// character as it is.
+fn split(cmd: &str, escapes: bool) -> Vec<String> {
     let mut out = Vec::new();
-    let (mut cur, mut quoted, mut any) = (String::new(), false, false);
-    for c in cmd.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                any = true;
-            }
-            c if c.is_whitespace() && !quoted => {
-                if any {
-                    out.push(std::mem::take(&mut cur));
-                    any = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                any = true;
-            }
-        }
-    }
-    if any {
-        out.push(cur);
-    }
-    out
-}
-
-/// A systemd `ExecStart=` line as arguments: double quotes group, a
-/// backslash takes the next character as it is, and `%%` is a `%`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn split_systemd(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let (mut cur, mut quoted, mut any) = (String::new(), false, false);
+    let mut word: Option<String> = None;
+    let mut quoted = false;
     let mut chars = cmd.chars();
     while let Some(c) = chars.next() {
+        if c.is_whitespace() && !quoted {
+            out.extend(word.take());
+            continue;
+        }
+        let w = word.get_or_insert_with(String::new);
         match c {
-            '\\' => {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
-                any = true;
-            }
-            '"' => {
-                quoted = !quoted;
-                any = true;
-            }
-            c if c.is_whitespace() && !quoted => {
-                if any {
-                    out.push(std::mem::take(&mut cur).replace("%%", "%"));
-                    any = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                any = true;
-            }
+            '"' => quoted = !quoted,
+            '\\' if escapes => w.extend(chars.next()),
+            _ => w.push(c),
         }
     }
-    if any {
-        out.push(cur.replace("%%", "%"));
-    }
+    out.extend(word);
     out
+}
+
+/// A Windows service's command line. The paths that `service install` writes never end in a backslash.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn split_command_line(cmd: &str) -> Vec<String> {
+    split(cmd, false)
+}
+
+/// The value of a systemd `ExecStart=` line, where `%%` stands for `%`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn split_systemd(cmd: &str) -> Vec<String> {
+    split(cmd, true).iter().map(|w| w.replace("%%", "%")).collect()
 }
 
 /// A mounted file system of a drive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Volume {
-    /// Where: `G:\`, `/mnt/data`.
+    /// `G:\`, `/mnt/data`.
     pub at: String,
     pub label: Option<String>,
     pub file_system: Option<String>,
@@ -135,43 +93,32 @@ pub struct Volume {
     pub free: Option<u64>,
 }
 
-/// One installed drive, with everything that can be found out about it.
 struct Drive {
     installed: Installed,
     config: Result<Config, String>,
     status_path: Option<PathBuf>,
     status: Result<BTreeMap<String, String>, String>,
     volumes: Vec<Volume>,
-    /// Whether this account can mount and unmount it (`cachedisk mount` and
-    /// `unmount`) without administrator rights.
     mount_without_admin: bool,
 }
 
-/// Whether `cachedisk mount` and `unmount` work for this account without
-/// administrator rights: it can read the settings, start the service and
-/// send it cachedisk's stop request.
+/// Whether `cachedisk mount` and `unmount` work for this account without admin rights.
 #[cfg(windows)]
 fn mount_without_admin(inst: &Installed, config: &Result<Config, String>) -> bool {
     config.is_ok() && crate::service::may_start_and_stop(&inst.service)
 }
 
-/// Linux: a hint, not a promise. Root may; another account may when the
-/// drive's `mount_users` names it and its stop request is installed (the
-/// permission rule may not be readable to check, and polkit decides).
+/// Only a hint: polkit decides, by a rule this account may not be able to read.
 #[cfg(target_os = "linux")]
 fn mount_without_admin(_: &Installed, config: &Result<Config, String>) -> bool {
     extern "C" {
         fn geteuid() -> u32;
     }
-    // SAFETY: no arguments, no failure.
-    let uid = unsafe { geteuid() };
     let Ok(cfg) = config else { return false };
-    if uid == 0 {
-        return true;
-    }
-    let me = crate::accounts::by_uid(uid).ok().flatten();
-    me.is_some_and(|a| cfg.mount_users.contains(&a.name))
-        && Path::new("/etc/systemd/system").join(crate::systemd::stop_unit_name(cfg)).exists()
+    // SAFETY: takes nothing and cannot fail.
+    let uid = unsafe { geteuid() };
+    let named = || crate::accounts::by_uid(uid).ok().flatten().is_some_and(|a| cfg.mount_users.contains(&a.name));
+    uid == 0 || named() && crate::systemd::unit_path(&crate::systemd::stop_unit_name(cfg)).exists()
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -179,174 +126,140 @@ fn mount_without_admin(_: &Installed, _: &Result<Config, String>) -> bool {
     false
 }
 
-/// The status file's path: from the configuration, or where it is by
-/// default (beside the configuration) when that cannot be read.
-fn status_path(inst: &Installed, cfg: &Result<Config, String>) -> Option<PathBuf> {
-    match cfg {
+fn config_of(inst: &Installed) -> Result<Config, String> {
+    let file = inst.config.as_ref().ok_or("the service's command line names no configuration file")?;
+    Config::load(file)
+}
+
+/// Where the settings put the status file, or if they cannot be read, its default place beside them.
+fn status_path(inst: &Installed, config: &Result<Config, String>) -> Option<PathBuf> {
+    match config {
         Ok(c) => Some(c.status_path.clone()),
-        Err(_) => inst.config.as_ref().map(|f| f.with_file_name(format!("{}.status", inst.name))),
+        Err(_) => Some(inst.config.as_ref()?.with_file_name(format!("{}.status", inst.name))),
     }
 }
 
-fn look(inst: Installed) -> Drive {
-    let config = match &inst.config {
-        Some(f) => Config::load(f),
-        None => Err("the service's command line names no configuration file".to_string()),
-    };
-    let status_path = status_path(&inst, &config);
-    let status = match &status_path {
-        Some(p) => read_status(p),
-        None => Err("no status file".to_string()),
-    };
-    // Only a drive being served has file systems to ask about; a stale
-    // status file would point at a disk that is gone.
-    let volumes = match &status {
-        Ok(st)
-            if inst.state == "running"
-                && st.get("state").is_some_and(|s| s == "serving")
-                && age(st).is_some_and(|a| a <= 5) =>
-        {
-            st.get("drive").map(|d| volumes(d)).unwrap_or_default()
-        }
-        _ => Vec::new(),
-    };
-    let mount_without_admin = mount_without_admin(&inst, &config);
-    Drive { installed: inst, config, status_path, status, volumes, mount_without_admin }
+/// The file systems of a drive that is being served; `None` if it is not. An old status file may name a disk
+/// that is gone.
+fn served_volumes(st: &BTreeMap<String, String>) -> Option<Vec<Volume>> {
+    let serving = st.get("state").is_some_and(|s| s == "serving") && age(st).is_some_and(|a| a <= 5);
+    serving.then(|| st.get("drive").map(|d| volumes(d)).unwrap_or_default())
 }
 
-/// The volume each drive set up here uses: its name and volume ID, from its
-/// settings, or where those are for administrators only (Windows) from its
-/// status file, which every account may read.
-pub(crate) fn volumes_in_use() -> Vec<(String, crate::backend::VolumeId)> {
-    let Ok(all) = installed() else { return Vec::new() };
-    all.into_iter()
-        .filter_map(|inst| {
-            let config = match &inst.config {
-                Some(f) => Config::load(f),
-                None => Err(String::new()),
-            };
-            let id = match &config {
-                Ok(c) => c.backend.id(),
-                Err(_) => volume_in_status(&read_status(&status_path(&inst, &config)?).ok()?)?,
-            };
-            Some((inst.name, id))
-        })
-        .collect()
-}
-
-/// The volume a status file names. One written before backends (up to 0.4)
-/// names none, but its iSCSI volume's serial number or its file.
-fn volume_in_status(st: &BTreeMap<String, String>) -> Option<crate::backend::VolumeId> {
-    use crate::backend::{kind, VolumeId};
-    match (st.get("backend"), st.get("volume"), st.get("nas_serial"), st.get("nas_path")) {
-        (Some(b), Some(v), _, _) => Some(VolumeId { backend: kind(b)?.name(), value: v.clone() }),
-        (None, _, Some(serial), _) => Some(VolumeId { backend: "iscsi", value: serial.clone() }),
-        (None, _, None, Some(path)) => Some(VolumeId { backend: "file", value: path.clone() }),
-        _ => None,
+fn look(installed: Installed) -> Drive {
+    let config = config_of(&installed);
+    let status_path = status_path(&installed, &config);
+    let status = status_path.as_deref().ok_or("no status file".to_string()).and_then(read_status);
+    let running = status.as_ref().ok().filter(|_| installed.state == "running");
+    Drive {
+        volumes: running.and_then(served_volumes).unwrap_or_default(),
+        mount_without_admin: mount_without_admin(&installed, &config),
+        installed,
+        config,
+        status_path,
+        status,
     }
 }
 
-/// A drive being served, and where its file systems are mounted (for
-/// `cachedisk games` and `cachedisk prefetch --game`).
+/// The name and volume of each drive set up here.
+pub(crate) fn volumes_in_use() -> Vec<(String, VolumeId)> {
+    let volume = |inst: Installed| {
+        let config = config_of(&inst);
+        let id = match &config {
+            Ok(c) => c.backend.id(),
+            Err(_) => volume_in_status(&read_status(&status_path(&inst, &config)?).ok()?)?,
+        };
+        Some((inst.name, id))
+    };
+    installed().unwrap_or_default().into_iter().filter_map(volume).collect()
+}
+
+/// The volume that a status file names; up to 0.4 it had only an iSCSI volume's serial number or a file's path.
+fn volume_in_status(st: &BTreeMap<String, String>) -> Option<VolumeId> {
+    let (backend, value) = match (st.get("backend"), st.get("nas_serial")) {
+        (Some(b), _) => (backend::kind(b)?.name(), st.get("volume")?),
+        (None, Some(serial)) => ("iscsi", serial),
+        (None, None) => ("file", st.get("nas_path")?),
+    };
+    Some(VolumeId { backend, value: value.clone() })
+}
+
+/// A drive being served.
 pub(crate) struct Served {
     pub name: String,
     pub volumes: Vec<Volume>,
 }
 
-/// The drives installed as services that are being served.
+/// The drives that their services serve and that are mounted.
 pub(crate) fn served() -> Result<Vec<Served>, String> {
-    Ok(installed()?
-        .into_iter()
-        .map(look)
-        .filter(|d| !d.volumes.is_empty())
-        .map(|d| Served { name: d.installed.name, volumes: d.volumes })
-        .collect())
+    let drives = installed()?.into_iter().map(look).filter(|d| !d.volumes.is_empty());
+    Ok(drives.map(|d| Served { name: d.installed.name, volumes: d.volumes }).collect())
 }
 
-/// The drive of this configuration, served by its service or from a
-/// console, with where its file systems are mounted (from its status
-/// file).
+/// The drive of this configuration, whether its service or a console serves it.
 pub(crate) fn served_with(cfg: &Config) -> Result<Served, String> {
-    let st = read_status(&cfg.status_path)?;
-    let serving = st.get("state").is_some_and(|s| s == "serving") && age(&st).is_some_and(|a| a <= 5);
-    if !serving {
-        return Err(format!("the drive {} is not being served", cfg.name));
-    }
-    Ok(Served { name: cfg.name.clone(), volumes: st.get("drive").map(|d| volumes(d)).unwrap_or_default() })
+    let volumes = served_volumes(&read_status(&cfg.status_path)?)
+        .ok_or_else(|| format!("the drive {} is not being served", cfg.name))?;
+    Ok(Served { name: cfg.name.clone(), volumes })
 }
 
-/// The disk number in a Windows status file's drive line: the 5 of
-/// `logged in, disk 5`, and of `logged in, disk 5, 4 of 4 connections`
-/// (a drive with `iscsi_connections` above 1).
+/// From a Windows status file's drive line: `logged in, disk 5, 4 of 4 connections`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn disk_number(drive: &str) -> Option<u32> {
     let rest = drive.strip_prefix("logged in, disk ")?;
-    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-    rest[..digits].parse().ok()
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
-/// Where the mount points are in a Linux or macOS status file's drive line
-/// (`/dev/nbd0 mounted at /mnt/a, /mnt/b`).
+/// From a Linux or macOS status file's drive line: `/dev/nbd0 mounted at /mnt/a, /mnt/b`.
 #[cfg_attr(windows, allow(dead_code))]
 fn mount_points(drive: &str) -> Vec<String> {
-    match drive.split_once(" mounted at ") {
-        Some((_, at)) => at.split(", ").map(str::to_string).collect(),
-        None => Vec::new(),
-    }
+    let at = drive.split_once(" mounted at ").map(|(_, at)| at.split(", ").map(str::to_string));
+    at.into_iter().flatten().collect()
 }
 
 #[cfg(windows)]
 fn volumes(drive: &str) -> Vec<Volume> {
     use cachedisk_engine::win;
-    let Some(disk) = disk_number(drive) else { return Vec::new() };
+    let devices = disk_number(drive).and_then(|disk| win::volumes_on_disk(disk).ok()).unwrap_or_default();
     let mut out = Vec::new();
-    for device in win::volumes_on_disk(disk).unwrap_or_default() {
-        for at in win::volume_mount_points(&device).unwrap_or_default() {
-            let space = win::volume_space(&at).ok();
-            out.push(Volume {
-                label: space.as_ref().map(|s| s.label.clone()),
-                file_system: space.as_ref().map(|s| s.file_system.clone()),
-                size: space.as_ref().map(|s| s.size),
-                free: space.as_ref().map(|s| s.free),
-                at,
-            });
-        }
+    for at in devices.iter().flat_map(|d| win::volume_mount_points(d).unwrap_or_default()) {
+        let space = win::volume_space(&at).ok();
+        out.push(Volume {
+            label: space.as_ref().map(|s| s.label.clone()),
+            file_system: space.as_ref().map(|s| s.file_system.clone()),
+            size: space.as_ref().map(|s| s.size),
+            free: space.as_ref().map(|s| s.free),
+            at,
+        });
     }
     out
 }
 
 #[cfg(not(windows))]
 fn volumes(drive: &str) -> Vec<Volume> {
-    mount_points(drive)
-        .into_iter()
-        .map(|at| {
-            let space = crate::localdisks::fs_space(&at);
-            Volume {
-                label: None,
-                file_system: space.as_ref().map(|s| s.2.clone()),
-                size: space.as_ref().map(|s| s.0),
-                free: space.as_ref().map(|s| s.1),
-                at,
-            }
-        })
-        .collect()
+    let volume = |at: String| {
+        let (size, free, file_system) = crate::localdisks::fs_space(&at).map_or((None, None, None), |(size, free, fs)| {
+            (Some(size), Some(free), Some(fs))
+        });
+        Volume { at, label: None, file_system, size, free }
+    };
+    mount_points(drive).into_iter().map(volume).collect()
 }
 
-/// The settings the app shows (no secrets: those are in files of their
-/// own).
+/// The settings the app shows; secrets are in files of their own.
 fn settings(c: &Config) -> Json {
     let b = &c.backend;
-    let mut o = obj()
+    let o = obj()
         .add("name", c.name.as_str())
         .add("backend", b.kind().name())
         .add("volume", b.id().value)
         .add("volume_about", b.describe())
         .add("noun", b.noun())
         .add("place", b.place());
-    for (k, v) in b.facts() {
-        o = o.add(k, v);
-    }
-    o.add("cache_path", c.cache_path.as_path())
+    b.facts()
+        .into_iter()
+        .fold(o, |o, (k, v)| o.add(k, v))
+        .add("cache_path", c.cache_path.as_path())
         .add("cache_size_bytes", c.cache_size)
         .add("log_size_bytes", c.log_size)
         .add("status_path", c.status_path.as_path())
@@ -356,9 +269,14 @@ fn settings(c: &Config) -> Json {
 impl Drive {
     fn json(&self) -> Json {
         let i = &self.installed;
-        let (st, st_err) = match &self.status {
-            Ok(st) => (Some(st), None),
-            Err(e) => (None, Some(e.as_str())),
+        let status = self.status.as_ref();
+        let volume = |v: &Volume| {
+            obj()
+                .add("at", v.at.as_str())
+                .add("label", v.label.as_deref())
+                .add("file_system", v.file_system.as_deref())
+                .add("size_bytes", v.size)
+                .add("free_bytes", v.free)
         };
         obj()
             .add("name", i.name.as_str())
@@ -368,49 +286,32 @@ impl Drive {
             .add("start_at_boot", i.at_boot)
             .add("mount_without_admin", self.mount_without_admin)
             .add("config", i.config.as_deref())
-            .add("config_error", self.config.as_ref().err().map(String::as_str))
+            .add("config_error", self.config.as_ref().err().cloned())
             .add("settings", self.config.as_ref().ok().map(settings))
             .add("status_path", self.status_path.as_deref())
-            .add("status", st.map(json::status_object))
-            .add("status_error", st_err)
-            .add("status_age_seconds", st.and_then(age))
-            .add(
-                "volumes",
-                self.volumes
-                    .iter()
-                    .map(|v| {
-                        obj()
-                            .add("at", v.at.as_str())
-                            .add("label", v.label.as_deref())
-                            .add("file_system", v.file_system.as_deref())
-                            .add("size_bytes", v.size)
-                            .add("free_bytes", v.free)
-                    })
-                    .collect::<Vec<_>>(),
-            )
+            .add("status", status.ok().map(json::status_object))
+            .add("status_error", status.err().cloned())
+            .add("status_age_seconds", status.ok().and_then(age))
+            .add("volumes", self.volumes.iter().map(volume).collect::<Vec<_>>())
     }
 
     fn print(&self) {
         let i = &self.installed;
-        let mut head = format!("{}: service {} is {}", i.name, i.service, i.state);
-        if let Some(p) = i.pid {
-            head += &format!(" (process {p})");
-        }
-        match i.at_boot {
-            Some(true) => head += ", starts with the computer",
-            Some(false) => head += ", does not start with the computer",
-            None => {}
-        }
-        println!("{head}");
+        let pid = i.pid.map(|p| format!(" (process {p})")).unwrap_or_default();
+        let boot = match i.at_boot {
+            Some(true) => ", starts with the computer",
+            Some(false) => ", does not start with the computer",
+            None => "",
+        };
+        println!("{}: service {} is {}{pid}{boot}", i.name, i.service, i.state);
         if let Some(c) = &i.config {
             println!("  config  {}", c.display());
         }
         match &self.status {
             Ok(st) => {
                 let state = st.get("state").map_or("?", String::as_str);
-                let stale = match (state, age(st)) {
-                    ("stopped", _) => String::new(),
-                    (_, Some(a)) if a > 5 => format!(" (written {a} s ago and not since)"),
+                let stale = match age(st) {
+                    Some(a) if a > 5 && state != "stopped" => format!(" (written {a} s ago and not since)"),
                     _ => String::new(),
                 };
                 println!("  state   {state}{stale}");
@@ -438,22 +339,21 @@ impl Drive {
     }
 }
 
-/// `cachedisk drives [--json]`.
-pub fn drives(args: &[String]) -> Result<(), String> {
-    let mut as_json = false;
-    for a in args {
-        match a.as_str() {
-            "--json" => as_json = true,
-            _ => return Err(format!("unknown option {a:?}")),
-        }
+/// Whether `--json`, the one option of a command, was given.
+pub(crate) fn json_flag(args: &[String]) -> Result<bool, String> {
+    match args.iter().find(|a| *a != "--json") {
+        Some(a) => Err(format!("unknown option {a:?}")),
+        None => Ok(!args.is_empty()),
     }
+}
+
+pub fn drives(args: &[String]) -> Result<(), String> {
+    let as_json = json_flag(args)?;
     let list: Vec<Drive> = installed()?.into_iter().map(look).collect();
-    // Drives set up while cachedisk was called nasdisk: `cachedisk migrate`
-    // moves them, and they are listed once it has.
     let old = crate::migrate::old_drive_names();
     if as_json {
-        let o = obj().add("drives", list.iter().map(Drive::json).collect::<Vec<_>>()).add("nasdisk_drives", old);
-        print!("{}", o.pretty());
+        let drives: Vec<Json> = list.iter().map(Drive::json).collect();
+        print!("{}", obj().add("drives", drives).add("nasdisk_drives", old).pretty());
         return Ok(());
     }
     if list.is_empty() && old.is_empty() {

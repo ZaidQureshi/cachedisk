@@ -1,41 +1,37 @@
-//! GUIDs, and reading a disk's GPT partition table: to check that the
-//! partition a drive names is of cachedisk's type (Linux, macOS), and to
-//! list a disk's partitions where the system has no list (Linux, when udev
-//! is not running).
+//! GUIDs, and a disk's GPT partition table.
 
 use std::fmt;
+use std::io;
 
-/// A GUID, held in the order people write it:
-/// `1CBECC3D-430E-450E-B7CC-65076847DD58`.
+/// In the order people write it, not the order a GPT stores.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Guid(pub [u8; 16]);
 
 impl Guid {
-    /// Reads `1CBECC3D-430E-450E-B7CC-65076847DD58`, in any case, with or
-    /// without braces.
+    /// In any case, with or without braces.
     pub fn parse(s: &str) -> Option<Guid> {
         let s = s.trim();
         let s = s.strip_prefix('{').and_then(|t| t.strip_suffix('}')).unwrap_or(s);
-        let groups: Vec<&str> = s.split('-').collect();
-        if groups.iter().map(|g| g.len()).collect::<Vec<_>>() != [8, 4, 4, 4, 12] {
+        if !s.split('-').map(str::len).eq([8, 4, 4, 4, 12]) {
             return None;
         }
-        let hex: String = groups.concat();
-        let mut out = [0u8; 16];
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+        let hex = s.replace('-', "");
+        let mut out = [0; 16];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
         }
         Some(Guid(out))
     }
 
-    /// As a GPT (and Windows) stores it: the first three fields
-    /// little-endian.
+    /// As a GPT and Windows store it: the first three fields are little-endian.
     pub fn to_gpt(self) -> [u8; 16] {
-        let b = self.0;
-        [b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]
+        let mut b = self.0;
+        b[..4].reverse();
+        b[4..6].reverse();
+        b[6..8].reverse();
+        b
     }
 
-    /// From the bytes a GPT (or Windows) stores.
     pub fn from_gpt(b: [u8; 16]) -> Guid {
         // The swap is its own inverse.
         Guid(Guid(b).to_gpt())
@@ -49,10 +45,8 @@ impl Guid {
 impl fmt::Display for Guid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, x) in self.0.iter().enumerate() {
-            if matches!(i, 4 | 6 | 8 | 10) {
-                f.write_str("-")?;
-            }
-            write!(f, "{x:02X}")?;
+            let dash = if matches!(i, 4 | 6 | 8 | 10) { "-" } else { "" };
+            write!(f, "{dash}{x:02X}")?;
         }
         Ok(())
     }
@@ -64,22 +58,19 @@ impl fmt::Debug for Guid {
     }
 }
 
-/// A GPT partition table.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Gpt {
     pub disk: Guid,
     /// The first and last sectors partitions may use.
     pub first_usable: u64,
     pub last_usable: u64,
-    /// The used entries.
+    /// The used ones only.
     pub entries: Vec<Entry>,
 }
 
-/// A partition in a [`Gpt`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
-    /// Its place in the table, from 0. Linux numbers partitions from 1 in
-    /// this order.
+    /// Its place in the table, from 0; Linux numbers partitions from 1 in this order.
     pub index: u32,
     pub type_guid: Guid,
     pub id: Guid,
@@ -91,121 +82,113 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    /// Where it starts and how long it is, in bytes.
+    /// Start and length in bytes.
     pub fn range(&self, sector: u64) -> (u64, u64) {
         (self.first * sector, (self.last + 1 - self.first) * sector)
     }
 }
 
-/// At most this many bytes of entries are read: 128 entries of 128 bytes is
-/// the usual table, and no tool makes one beyond a few thousand.
+/// The usual table takes 16 KiB.
 const MAX_ENTRY_BYTES: u64 = 4 << 20;
 
-/// Reads the GPT of a disk of `size` bytes with `sector`-byte logical
-/// sectors through `read`, which fills a buffer from a byte offset (whole
-/// sectors only). The primary header is used if its checksums hold, else
-/// the backup at the disk's end.
-pub(crate) fn read(
-    sector: u64,
-    size: u64,
-    read: &mut dyn FnMut(u64, &mut [u8]) -> std::io::Result<()>,
-) -> Result<Gpt, String> {
+type ReadAt<'a> = &'a mut dyn FnMut(u64, &mut [u8]) -> io::Result<()>;
+
+/// Reads the GPT of a disk of `size` bytes. `read` fills a buffer of whole sectors from a byte offset.
+/// Where the primary header is damaged, the backup at the disk's end is used.
+pub(crate) fn read(sector: u64, size: u64, read: ReadAt<'_>) -> Result<Gpt, String> {
     if !(512..=4096).contains(&sector) || !sector.is_power_of_two() || size < 3 * sector {
         return Err(format!("a disk of {size} bytes with {sector}-byte sectors holds no GPT"));
     }
     let last = size / sector - 1;
-    let primary = read_at(sector, 1, last, read);
-    match primary {
-        Ok(g) => Ok(g),
-        Err(first) => match read_at(sector, last, last, read) {
-            Ok(g) => Ok(g),
-            Err(_) => Err(first),
-        },
-    }
+    read_at(sector, 1, last, read).or_else(|fault| read_at(sector, last, last, read).map_err(|_| fault))
 }
 
-fn read_at(
-    sector: u64,
-    lba: u64,
-    last: u64,
-    read: &mut dyn FnMut(u64, &mut [u8]) -> std::io::Result<()>,
-) -> Result<Gpt, String> {
-    let mut h = vec![0u8; sector as usize];
-    read(lba * sector, &mut h).map_err(|e| format!("cannot read the partition table: {e}"))?;
-    if &h[..8] != b"EFI PART" {
+/// The table whose header is in sector `lba` of a disk that ends with sector `last`.
+fn read_at(sector: u64, lba: u64, last: u64, read: ReadAt<'_>) -> Result<Gpt, String> {
+    let mut sectors = |lba: u64, len: u64| {
+        let mut b = vec![0; len as usize];
+        if len > 0 {
+            read(lba * sector, &mut b).map_err(|e| format!("cannot read the partition table: {e}"))?;
+        }
+        Ok::<_, String>(b)
+    };
+    let damaged = |what: &str| Err(format!("the GPT header is damaged (its {what})"));
+    let mut h = sectors(lba, sector)?;
+    if !h.starts_with(b"EFI PART") {
         return Err("the disk has no GPT partition table".into());
     }
     let header_size = le32(&h, 12) as usize;
-    if !(92..=sector as usize).contains(&header_size) {
-        return Err("the GPT header is damaged (its size)".into());
+    if !(92..=h.len()).contains(&header_size) {
+        return damaged("size");
     }
-    let mut check = h[..header_size].to_vec();
-    check[16..20].fill(0);
-    if crc32(&check) != le32(&h, 16) {
-        return Err("the GPT header is damaged (its checksum)".into());
+    let checksum = le32(&h, 16);
+    // The checksum counts itself as zeros.
+    h[16..20].fill(0);
+    if crc32(&h[..header_size]) != checksum {
+        return damaged("checksum");
     }
     if le64(&h, 24) != lba {
         return Err("the GPT header is not where it says it is".into());
     }
-    let first_usable = le64(&h, 40);
-    let last_usable = le64(&h, 48);
-    let entries_lba = le64(&h, 72);
-    let count = le32(&h, 80) as u64;
-    let entry_size = le32(&h, 84) as u64;
-    if entry_size < 128 || entry_size % 8 != 0 || count * entry_size > MAX_ENTRY_BYTES {
-        return Err("the GPT header is damaged (its entries)".into());
+    let (first_usable, last_usable, entries_lba) = (le64(&h, 40), le64(&h, 48), le64(&h, 72));
+    let (count, entry_size) = (u64::from(le32(&h, 80)), u64::from(le32(&h, 84)));
+    let len = count * entry_size;
+    if entry_size < 128 || entry_size % 8 != 0 || len > MAX_ENTRY_BYTES {
+        return damaged("entries");
     }
     if first_usable > last_usable || last_usable > last || entries_lba > last {
-        return Err("the GPT header is damaged (its ranges)".into());
+        return damaged("ranges");
     }
-    let bytes = (count * entry_size).div_ceil(sector) * sector;
-    let mut e = vec![0u8; bytes as usize];
-    if bytes > 0 {
-        read(entries_lba * sector, &mut e).map_err(|e| format!("cannot read the partition table: {e}"))?;
-    }
-    let table = &e[..(count * entry_size) as usize];
-    if crc32(table) != le32(&h, 88) {
+    let mut table = sectors(entries_lba, len.next_multiple_of(sector))?;
+    table.truncate(len as usize);
+    if crc32(&table) != le32(&h, 88) {
         return Err("the GPT partition entries are damaged (their checksum)".into());
     }
     let mut entries = Vec::new();
-    for i in 0..count {
-        let x = &table[(i * entry_size) as usize..((i + 1) * entry_size) as usize];
-        let type_guid = Guid::from_gpt(x[0..16].try_into().unwrap());
+    for (i, x) in table.chunks_exact(entry_size as usize).enumerate() {
+        let type_guid = guid(x, 0);
         if type_guid.is_nil() {
             continue;
         }
-        let name: Vec<u16> =
-            x[56..128].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
         let (first, last) = (le64(x, 32), le64(x, 40));
         if first > last {
             return Err(format!("GPT entry {i} is damaged (it ends before it starts)"));
         }
+        let name = x[56..128].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0);
         entries.push(Entry {
             index: i as u32,
             type_guid,
-            id: Guid::from_gpt(x[16..32].try_into().unwrap()),
+            id: guid(x, 16),
             first,
             last,
             attributes: le64(x, 48),
-            name: String::from_utf16_lossy(&name),
+            name: char::decode_utf16(name).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)).collect(),
         });
     }
-    Ok(Gpt { disk: Guid::from_gpt(h[56..72].try_into().unwrap()), first_usable, last_usable, entries })
+    Ok(Gpt { disk: guid(&h, 56), first_usable, last_usable, entries })
+}
+
+fn array<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    b[at..at + N].try_into().unwrap()
 }
 
 fn le32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    u32::from_le_bytes(array(b, at))
 }
 
 fn le64(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+    u64::from_le_bytes(array(b, at))
 }
 
-/// CRC-32 (IEEE 802.3), the GPT's checksum.
+fn guid(b: &[u8], at: usize) -> Guid {
+    Guid::from_gpt(array(b, at))
+}
+
+/// CRC-32 (IEEE 802.3).
 pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in data {
-        crc ^= b as u32;
+        crc ^= u32::from(b);
         for _ in 0..8 {
             crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
         }

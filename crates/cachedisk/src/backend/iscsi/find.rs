@@ -1,24 +1,19 @@
-//! `nas-find`: what a NAS offers over iSCSI, for setting a drive up. It asks
-//! the portal which targets it has (a discovery session), logs in to each
-//! and says what its LUN 0 is: its size and serial number, and whether it
-//! is blank, already a cachedisk volume (with its label), or holds other
-//! data.
-//!
-//! It only reads, and needs no administrator rights: on every system it
-//! uses cachedisk's own initiator, under the iSCSI name this computer logs in
-//! with (on Windows the Windows initiator's name, which a NAS target may be
-//! set to admit; on Linux and macOS cachedisk's own), with a random ISID, so
-//! that it never ends a session of a running drive. The CHAP secret comes
-//! on standard input, never on the command line.
+//! `nas-find`: the volumes a NAS offers over iSCSI. It only reads, and needs no admin rights: on every
+//! system it uses cachedisk's own initiator, with a random ISID so that it ends no session of a running
+//! drive.
 
 use crate::admin::fmt_size;
 use crate::backend::{contents_of, Contents};
-use crate::json::{obj, Json};
-
+use crate::json::obj;
+use crate::value;
+pub(crate) use iscsi_initiator::with_port as iscsi_initiator_portal;
 use iscsi_initiator::{discover, Disk, DiskInfo, LoginError, LoginOptions, Session};
-use std::io::BufRead;
+use std::io::{self, BufRead};
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
+
+const MIB: u64 = 1 << 20;
 
 /// A target and its LUN 0.
 pub(crate) struct Found {
@@ -27,27 +22,29 @@ pub(crate) struct Found {
     pub volume: Result<(DiskInfo, Contents), String>,
 }
 
-/// The iSCSI name to log in with: on Windows the Windows initiator's (or
-/// its usual form, if the initiator cannot say), else the one a new drive
-/// logs in with.
+/// On Windows the name of the Windows initiator, which a NAS target may be set to admit.
 pub(crate) fn initiator_name() -> String {
     #[cfg(windows)]
     {
-        match cachedisk_engine::win::initiator_node_name() {
-            Ok(n) if !n.is_empty() => n,
-            _ => format!(
-                "iqn.1991-05.com.microsoft:{}",
-                std::env::var("COMPUTERNAME").unwrap_or_default().to_ascii_lowercase()
-            ),
-        }
+        let known = cachedisk_engine::win::initiator_node_name().ok().filter(|n| !n.is_empty());
+        known.unwrap_or_else(|| {
+            let host = std::env::var("COMPUTERNAME").unwrap_or_default();
+            format!("iqn.1991-05.com.microsoft:{}", host.to_ascii_lowercase())
+        })
     }
     #[cfg(not(windows))]
-    {
-        super::initiator::default_initiator_name(crate::names::Names::Cachedisk)
-    }
+    super::initiator::default_initiator_name(crate::names::Names::Cachedisk)
 }
 
-/// Why a login failed, in the words of someone setting a drive up.
+/// How to ask `portal` for its targets.
+pub(crate) fn search(portal: &str, initiator: String, chap: Option<(String, Vec<u8>)>) -> LoginOptions {
+    let mut o = LoginOptions::new(portal.trim(), "", initiator);
+    o.login_timeout = Duration::from_secs(10);
+    o.command_timeout = Duration::from_secs(30);
+    o.chap = chap;
+    o
+}
+
 fn login_problem(o: &LoginOptions, e: &LoginError) -> String {
     match e {
         LoginError::Refused { class: 2, detail: 1 } if o.chap.is_none() => {
@@ -61,55 +58,48 @@ fn login_problem(o: &LoginOptions, e: &LoginError) -> String {
              target's initiator group)",
             o.initiator
         ),
-        LoginError::Refused { .. } => e.to_string(),
-        LoginError::Io(x) if x.kind() == std::io::ErrorKind::WouldBlock || x.kind() == std::io::ErrorKind::TimedOut => {
+        LoginError::Io(x) if matches!(x.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
             format!("no answer within {} s", o.login_timeout.as_secs())
         }
         _ => e.to_string(),
     }
 }
 
-/// Looks at every target `o.portal` offers.
+/// Looks at LUN 0 of every target that `o.portal` offers.
 pub(crate) fn find(o: &LoginOptions) -> Result<Vec<Found>, String> {
-    let targets =
+    let mut targets =
         discover(o).map_err(|e| format!("cannot ask {} for its volumes: {}", o.portal, login_problem(o, &e)))?;
-    let probes: Vec<_> = targets
-        .into_iter()
-        .map(|t| {
-            let mut to = o.clone();
-            to.target = t.name.clone();
-            to.isid = iscsi_initiator::random_isid();
-            std::thread::spawn(move || Found { volume: probe(&to), target: t.name, addresses: t.addresses })
-        })
-        .collect();
-    let mut found: Vec<Found> =
-        probes.into_iter().map(|h| h.join().unwrap_or_else(|_| panic!("a probe panicked"))).collect();
-    found.sort_by(|a, b| a.target.cmp(&b.target));
-    Ok(found)
+    targets.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(thread::scope(|s| {
+        let look = |t: &iscsi_initiator::DiscoveredTarget| {
+            let to = LoginOptions { target: t.name.clone(), isid: iscsi_initiator::random_isid(), ..o.clone() };
+            s.spawn(move || probe(&to))
+        };
+        let probes: Vec<_> = targets.iter().map(look).collect();
+        let volumes = probes.into_iter().map(|p| p.join().expect("a probe panicked"));
+        let found = targets.iter().cloned().zip(volumes);
+        found.map(|(t, volume)| Found { target: t.name, addresses: t.addresses, volume }).collect()
+    }))
 }
 
-/// Logs in to one target and reads what its LUN 0 is (only reads).
 fn probe(o: &LoginOptions) -> Result<(DiskInfo, Contents), String> {
     let s = Arc::new(Session::login(o).map_err(|e| format!("cannot log in: {}", login_problem(o, &e)))?);
     s.logout_on_drop(Duration::from_secs(2));
     let info = DiskInfo::probe(&s).map_err(|e| format!("cannot read what LUN 0 is: {e}"))?;
-    if !info.block_size.is_power_of_two() || !(512..=4096).contains(&info.block_size) {
-        let c = Contents::Other(format!("{}-byte blocks, which cachedisk cannot use", info.block_size));
-        return Ok((info, c));
+    let (block, size) = (info.block_size, info.size());
+    if !super::usable_blocks(block) {
+        return Ok((info, Contents::Other(format!("{block}-byte blocks, which cachedisk cannot use"))));
     }
-    let disk = Disk::with_info(s, info.clone());
-    let read = |off: u64, len: usize| -> Result<Vec<u8>, String> {
-        let mut b = vec![0u8; len];
-        disk.read(off, &mut b).map_err(|e| format!("cannot read the volume at {off}: {e}"))?;
-        Ok(b)
-    };
-    let size = info.size();
-    if size < 2 << 20 {
+    if size < 2 * MIB {
         return Ok((info, Contents::Other(format!("too small ({})", fmt_size(size)))));
     }
-    let first = read(0, 1 << 20)?;
-    let last = read((size - (1 << 20)) / info.block_size as u64 * info.block_size as u64, 1 << 20)?;
-    let contents = contents_of(&first, &last, info.block_size as usize);
+    let disk = Disk::with_info(s, info.clone());
+    let read = |off: u64| {
+        let mut b = vec![0; MIB as usize];
+        disk.read(off, &mut b).map_err(|e| format!("cannot read the volume at {off}: {e}"))?;
+        Ok::<_, String>(b)
+    };
+    let contents = contents_of(&read(0)?, &read(size - MIB)?, block as usize);
     Ok((info, contents))
 }
 
@@ -118,45 +108,36 @@ pub fn nas_find(args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--portal" => portal = Some(crate::value(&mut it, a)?.to_string()),
-            "--chap-user" => chap_user = Some(crate::value(&mut it, a)?.to_string()),
-            "--initiator" => initiator = Some(crate::value(&mut it, a)?.to_string()),
+            "--portal" => portal = Some(value(&mut it, a)?),
+            "--chap-user" => chap_user = Some(value(&mut it, a)?.to_string()),
+            "--initiator" => initiator = Some(value(&mut it, a)?.to_string()),
             "--json" => as_json = true,
             _ => return Err(format!("unknown option {a:?}")),
         }
     }
     let portal = portal.ok_or("--portal ADDRESS[:PORT] is required")?;
     let initiator = initiator.unwrap_or_else(initiator_name);
-    let mut o = LoginOptions::new(portal.trim(), "", initiator);
-    o.login_timeout = Duration::from_secs(10);
-    o.command_timeout = Duration::from_secs(30);
-    if let Some(user) = chap_user {
-        o.chap = Some((user, read_secret()?));
-    }
+    let chap = chap_user.map(|user| Ok::<_, String>((user, read_secret()?))).transpose()?;
+    let o = search(portal, initiator, chap);
     let found = find(&o)?;
     if as_json {
-        let volumes: Vec<Json> = found
-            .iter()
-            .map(|f| {
-                let v = obj().add("target", f.target.as_str()).add("addresses", f.addresses.clone());
-                match &f.volume {
-                    Ok((info, c)) => v
-                        .add("size_bytes", info.size())
-                        .add("block_size", info.block_size)
-                        .add("serial", info.serial.clone())
-                        .add("vendor", info.vendor.as_str())
-                        .add("product", info.product.as_str())
-                        .add("thin", info.unmap)
-                        .add("contents", c.json()),
-                    Err(e) => v.add("error", e.as_str()),
-                }
-            })
-            .collect();
-        let out = obj()
-            .add("portal", iscsi_initiator_portal(&o.portal))
-            .add("initiator", o.initiator.as_str())
-            .add("volumes", volumes);
-        print!("{}", out.pretty());
+        let volume = |f: Found| {
+            let v = obj().add("target", f.target).add("addresses", f.addresses);
+            match f.volume {
+                Ok((info, c)) => v
+                    .add("size_bytes", info.size())
+                    .add("block_size", info.block_size)
+                    .add("serial", info.serial)
+                    .add("vendor", info.vendor)
+                    .add("product", info.product)
+                    .add("thin", info.unmap)
+                    .add("contents", c.json()),
+                Err(e) => v.add("error", e),
+            }
+        };
+        let volumes: Vec<_> = found.into_iter().map(volume).collect();
+        let out = obj().add("portal", iscsi_initiator_portal(&o.portal)).add("initiator", o.initiator);
+        print!("{}", out.add("volumes", volumes).pretty());
         return Ok(());
     }
     println!("{} offers {} target(s); this computer logs in as {}.", o.portal, found.len(), o.initiator);
@@ -176,33 +157,14 @@ pub fn nas_find(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `host:port`, as the login uses it.
-pub(crate) fn iscsi_initiator_portal(p: &str) -> String {
-    let p = p.trim();
-    if p.starts_with('[') {
-        if p.contains("]:") {
-            p.into()
-        } else {
-            format!("{p}:3260")
-        }
-    } else if p.matches(':').count() == 1 {
-        p.into()
-    } else if p.contains(':') {
-        format!("[{p}]:3260")
-    } else {
-        format!("{p}:3260")
-    }
-}
-
-/// The CHAP secret: the first line of standard input.
+/// The CHAP secret never comes on the command line, where others could see it.
 fn read_secret() -> Result<Vec<u8>, String> {
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line).map_err(|e| format!("cannot read the CHAP secret: {e}"))?;
-    let secret = line.trim_end_matches(['\r', '\n']);
-    if secret.is_empty() {
-        return Err("with --chap-user, the CHAP secret comes on standard input (one line)".into());
+    io::stdin().lock().read_line(&mut line).map_err(|e| format!("cannot read the CHAP secret: {e}"))?;
+    match line.trim_end_matches(['\r', '\n']) {
+        "" => Err("with --chap-user, the CHAP secret comes on standard input (one line)".into()),
+        secret => Ok(secret.into()),
     }
-    Ok(secret.as_bytes().to_vec())
 }
 
 #[cfg(test)]

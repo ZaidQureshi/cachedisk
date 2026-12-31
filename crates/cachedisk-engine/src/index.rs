@@ -1,103 +1,71 @@
-//! The in-memory index of the read cache: which virtual-disk line each SSD
-//! slot holds, which 4 KiB blocks of it are valid, the S3-FIFO replacement
-//! queues, and the writes and fills in flight on each line.
+//! The read cache's index. Lines are replaced by S3-FIFO (Yang et al., SOSP 2023): new lines enter a
+//! small queue and leave quickly unless they are read again, which moves them to the main queue, so a
+//! one-time scan can't flush out data that is used often. A line that comes back soon after it left the
+//! small queue (a ghost) goes straight to the main queue.
 //!
-//! S3-FIFO (Yang et al., SOSP 2023) keeps a small FIFO queue for new lines
-//! (10% of the slots), a main FIFO queue, and a ghost queue of lines recently
-//! evicted from the small queue. A line read again while in the small queue
-//! moves to the main queue; others leave quickly, so a one-time scan (a game
-//! install, a virus scan, a backup) can't flush out the data that is used
-//! often.
-//!
-//! A read counts as "again" only when it touches blocks that were already
-//! read since they were cached. Several requests reading through one 256 KiB
-//! line in sequence therefore count once, not four times.
+//! Block sets are masks: bit `n` is the line's block `n`.
 
 use crate::format::{MapEntry, QUEUE_MAIN, QUEUE_SMALL};
 use std::collections::{HashMap, VecDeque};
 
-/// The frequency a kept (prefetched) line starts with. Someone asked for
-/// this data to be on the SSD, so it must outrank data that was merely read
-/// again (frequency 1) when the main queue has to give up lines: the clock
-/// passes it twice before it can be evicted unless it is read. Lines read
-/// often (up to frequency 3) still outrank it.
+/// The frequency a prefetched line starts with: above data merely read again (1), so that the clock
+/// passes it twice before it is evicted, but below data read often (3).
 pub(crate) const KEEP_FREQ: u8 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Queue {
+    #[default]
     Free,
     Small,
     Main,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Slot {
     pub line: u64,
     /// Blocks whose data on the SSD matches the NAS.
     pub valid: u64,
     /// Valid blocks that have been read since they were cached.
     pub referenced: u64,
-    /// Increases each time the slot is allocated, so stale queue entries can
-    /// be recognized.
+    /// Changes with each allocation, so that stale queue entries can be told.
     pub epoch: u32,
-    /// Requests using the slot's SSD data right now; a pinned slot is never
-    /// evicted.
+    /// Requests using the slot's data right now, which keep it from being evicted.
     pub pins: u32,
-    /// S3-FIFO access frequency, 0 to 3.
     pub freq: u8,
     pub queue: Queue,
-    /// Blocks writeback copied here from the batch ending at `pending_tag`:
-    /// not valid until a verify covers that batch (see the writeback
-    /// module).
+    /// Blocks that writeback copied here from the batch ending at `pending_tag`, not valid until a
+    /// verify covers that batch.
     pub pending: u64,
     pub pending_tag: u64,
 }
 
 impl Slot {
-    const FREE: Slot = Slot {
-        line: 0,
-        valid: 0,
-        referenced: 0,
-        epoch: 0,
-        pins: 0,
-        freq: 0,
-        queue: Queue::Free,
-        pending: 0,
-        pending_tag: 0,
-    };
-
-    /// Neither valid nor pending blocks: a slot that may be given up.
-    fn empty(&self) -> bool {
-        self.valid == 0 && self.pending == 0
+    /// Whether an entry of queue `q` made at `epoch` still stands for this slot.
+    fn current(&self, epoch: u32, q: Queue) -> bool {
+        self.epoch == epoch && self.queue == q
     }
 }
 
-/// What [`Index::add_pending`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AddPending {
-    /// The slot had no pending blocks: these are the first of their batch.
     New,
-    /// The slot already held pending blocks of this batch.
     Added,
-    /// The slot held pending blocks of an older batch: they were dropped.
+    /// These pending blocks of an older batch were dropped.
     Replaced(u64),
-    /// The slot holds pending blocks of a newer batch: these were dropped.
+    /// The slot has pending blocks of a newer batch: nothing was added.
     Refused,
 }
 
-/// Writes and fills in flight on one line.
 #[derive(Default, Debug)]
 pub(crate) struct Busy {
     pub writes: u32,
     pub fills: u32,
-    /// Changes whenever a write to the line starts or ends; a fill whose
-    /// NAS read may have raced a write sees it change and is discarded.
+    /// Changes when a write to the line starts or ends: a fill that sees it change may have raced the
+    /// write and is discarded.
     pub gen: u64,
-    /// Blocks that fills are writing to the SSD.
     pub filling: u64,
 }
 
-/// Counters of the index, for statistics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IndexStats {
     pub slots: u64,
@@ -111,8 +79,9 @@ pub struct IndexStats {
     pub alloc_failures: u64,
 }
 
-/// Lines recently evicted from the small queue (keys only).
+#[derive(Default)]
 struct Ghost {
+    /// (line, tag); stale unless `map` has the same tag.
     fifo: VecDeque<(u64, u64)>,
     map: HashMap<u64, u64>,
     next: u64,
@@ -120,49 +89,34 @@ struct Ghost {
 }
 
 impl Ghost {
-    fn new(cap: usize) -> Self {
-        Ghost { fifo: VecDeque::new(), map: HashMap::new(), next: 0, cap }
-    }
-
     fn insert(&mut self, line: u64) {
-        if self.cap == 0 {
-            return;
-        }
-        let tag = self.next;
+        self.map.insert(line, self.next);
+        self.fifo.push_back((line, self.next));
         self.next += 1;
-        self.map.insert(line, tag);
-        self.fifo.push_back((line, tag));
         while self.map.len() > self.cap || self.fifo.len() > 2 * self.cap + 16 {
-            let Some((l, t)) = self.fifo.pop_front() else { break };
-            if self.map.get(&l) == Some(&t) {
-                self.map.remove(&l);
+            let Some((line, tag)) = self.fifo.pop_front() else { break };
+            if self.map.get(&line) == Some(&tag) {
+                self.map.remove(&line);
             }
         }
     }
-
-    fn take(&mut self, line: u64) -> bool {
-        self.map.remove(&line).is_some()
-    }
 }
 
+#[derive(Default)]
 pub(crate) struct Index {
     slots: Vec<Slot>,
     map: HashMap<u64, u32>,
     free: Vec<u32>,
-    /// Oldest at the front, newest at the back.
+    /// (slot, epoch), oldest first; [`Slot::current`] tells the stale entries.
     small: VecDeque<(u32, u32)>,
     main: VecDeque<(u32, u32)>,
-    small_live: usize,
-    main_live: usize,
-    small_target: usize,
-    main_cap: usize,
+    small_target: u64,
+    main_cap: u64,
     ghost: Ghost,
     busy: HashMap<u64, Busy>,
     promote_min_freq: u8,
-    evictions: u64,
-    promotions: u64,
-    ghost_hits: u64,
-    alloc_failures: u64,
+    /// Without `used` and `ghost`; `small` and `main` count the current entries of the queues.
+    stats: IndexStats,
 }
 
 impl Index {
@@ -171,22 +125,15 @@ impl Index {
         let small_target = (n * small_percent as usize / 100).max(1);
         let main_cap = n.saturating_sub(small_target).max(1);
         Index {
-            slots: vec![Slot::FREE; n],
+            slots: vec![Slot::default(); n],
             map: HashMap::with_capacity(n),
             free: (0..slots).rev().collect(),
-            small: VecDeque::new(),
-            main: VecDeque::new(),
-            small_live: 0,
-            main_live: 0,
-            small_target,
-            main_cap,
-            ghost: Ghost::new(main_cap),
-            busy: HashMap::new(),
+            small_target: small_target as u64,
+            main_cap: main_cap as u64,
+            ghost: Ghost { cap: main_cap, ..Default::default() },
             promote_min_freq: promote_min_freq.clamp(1, 3),
-            evictions: 0,
-            promotions: 0,
-            ghost_hits: 0,
-            alloc_failures: 0,
+            stats: IndexStats { slots: slots as u64, ..Default::default() },
+            ..Default::default()
         }
     }
 
@@ -198,286 +145,244 @@ impl Index {
         &self.slots[s as usize]
     }
 
-    fn current(&self, s: u32, epoch: u32, q: Queue) -> bool {
-        let slot = &self.slots[s as usize];
-        slot.epoch == epoch && slot.queue == q
+    fn slot_mut(&mut self, s: u32) -> &mut Slot {
+        &mut self.slots[s as usize]
     }
 
-    /// Gives `line` a slot with no valid blocks, evicting another line if
-    /// needed. `None` if every slot is pinned.
+    /// Gives `line`, which has none, a slot without valid blocks, evicting another line if needed.
+    /// `None` if every slot is pinned.
     pub fn allocate(&mut self, line: u64) -> Option<u32> {
         self.allocate_in(line, false)
     }
 
-    /// Like [`Index::allocate`]; with `keep` the line goes straight to the
-    /// main queue with frequency [`KEEP_FREQ`]: data fetched ahead of use
-    /// (prefetch) must not leave with the next scan.
+    /// With `keep` (prefetch) the line goes straight to the main queue, at [`KEEP_FREQ`].
     pub fn allocate_in(&mut self, line: u64, keep: bool) -> Option<u32> {
         debug_assert!(!self.map.contains_key(&line));
         let s = match self.free.pop() {
             Some(s) => s,
             None => self.evict()?,
         };
-        let to_main = self.ghost.take(line);
-        if to_main {
-            self.ghost_hits += 1;
-        }
-        let slot = &mut self.slots[s as usize];
+        let ghost = self.ghost.map.remove(&line).is_some();
+        self.stats.ghost_hits += ghost as u64;
+        let slot = self.slot_mut(s);
         debug_assert_eq!(slot.pins, 0);
-        slot.line = line;
-        slot.valid = 0;
-        slot.referenced = 0;
-        slot.freq = if keep { KEEP_FREQ } else { 0 };
-        slot.pending = 0;
-        slot.pending_tag = 0;
-        slot.epoch = slot.epoch.wrapping_add(1);
-        let e = (s, slot.epoch);
-        if to_main || keep {
-            slot.queue = Queue::Main;
-            self.main.push_back(e);
-            self.main_live += 1;
-        } else {
-            slot.queue = Queue::Small;
-            self.small.push_back(e);
-            self.small_live += 1;
-        }
+        let freq = if keep { KEEP_FREQ } else { 0 };
+        *slot = Slot { line, epoch: slot.epoch.wrapping_add(1), freq, ..Slot::default() };
+        self.enqueue(s, if ghost || keep { Queue::Main } else { Queue::Small });
         self.map.insert(line, s);
         Some(s)
     }
 
+    /// Puts a slot that is in no queue at the end of `q`.
+    fn enqueue(&mut self, s: u32, q: Queue) {
+        let slot = self.slot_mut(s);
+        slot.queue = q;
+        let entry = (s, slot.epoch);
+        if q == Queue::Main {
+            self.main.push_back(entry);
+            self.stats.main += 1;
+        } else {
+            self.small.push_back(entry);
+            self.stats.small += 1;
+        }
+    }
+
+    /// Moves a slot from the small queue, where its entry becomes stale, to the main queue.
+    fn promote(&mut self, s: u32) {
+        self.stats.small -= 1;
+        self.stats.promotions += 1;
+        self.enqueue(s, Queue::Main);
+    }
+
     fn evict(&mut self) -> Option<u32> {
-        let small_first = self.small_live >= self.small_target || self.main_live == 0;
+        let small_first = self.stats.small >= self.small_target || self.stats.main == 0;
         let found = if small_first {
             self.evict_small().or_else(|| self.evict_main())
         } else {
             self.evict_main().or_else(|| self.evict_small())
         };
-        if found.is_none() {
-            self.alloc_failures += 1;
-        }
+        self.stats.alloc_failures += found.is_none() as u64;
         found
     }
 
-    /// Takes a line out of the small queue: lines read again move to the
-    /// main queue, the first other one is evicted and remembered as a ghost.
+    /// Takes the oldest unpinned slot off queue `q`, moving pinned ones to its end. Each entry looked
+    /// at costs one of `budget`; `None` once that or the queue is used up.
+    fn pop_oldest(&mut self, q: Queue, budget: &mut usize) -> Option<u32> {
+        let queue = if q == Queue::Main { &mut self.main } else { &mut self.small };
+        while *budget > 0 {
+            *budget -= 1;
+            let (s, epoch) = queue.pop_front()?;
+            let slot = &self.slots[s as usize];
+            if !slot.current(epoch, q) {
+                continue;
+            }
+            if slot.pins == 0 {
+                return Some(s);
+            }
+            queue.push_back((s, epoch));
+        }
+        None
+    }
+
+    /// Lines read again move to the main queue; the first other one is evicted and becomes a ghost.
     fn evict_small(&mut self) -> Option<u32> {
         let mut budget = self.small.len();
-        while budget > 0 {
-            budget -= 1;
-            let (s, ep) = self.small.pop_front()?;
-            if !self.current(s, ep, Queue::Small) {
-                continue;
+        while let Some(s) = self.pop_oldest(Queue::Small, &mut budget) {
+            if self.slot(s).freq < self.promote_min_freq {
+                self.ghost.insert(self.slots[s as usize].line);
+                return Some(self.evicted(s));
             }
-            let slot = &mut self.slots[s as usize];
-            if slot.pins > 0 {
-                self.small.push_back((s, ep));
-                continue;
-            }
-            if slot.freq >= self.promote_min_freq {
-                slot.queue = Queue::Main;
-                self.small_live -= 1;
-                self.main_live += 1;
-                self.main.push_back((s, ep));
-                self.promotions += 1;
-                if self.main_live > self.main_cap {
-                    if let Some(f) = self.evict_main() {
-                        return Some(f);
-                    }
+            self.promote(s);
+            if self.stats.main > self.main_cap {
+                if let Some(s) = self.evict_main() {
+                    return Some(s);
                 }
-                continue;
             }
-            let line = slot.line;
-            self.ghost.insert(line);
-            self.drop_slot(s);
-            self.evictions += 1;
-            return Some(s);
         }
         None
     }
 
-    /// Evicts the oldest line of the main queue that was not read since its
-    /// last pass; lines that were go round again with a lower frequency.
+    /// Lines read since their last pass go round again, with a lower frequency.
     fn evict_main(&mut self) -> Option<u32> {
         let mut budget = 4 * self.main.len() + 1;
-        while budget > 0 {
-            budget -= 1;
-            let (s, ep) = self.main.pop_front()?;
-            if !self.current(s, ep, Queue::Main) {
-                continue;
+        while let Some(s) = self.pop_oldest(Queue::Main, &mut budget) {
+            let slot = self.slot_mut(s);
+            if slot.freq == 0 {
+                return Some(self.evicted(s));
             }
-            let slot = &mut self.slots[s as usize];
-            if slot.pins > 0 {
-                self.main.push_back((s, ep));
-                continue;
-            }
-            if slot.freq > 0 {
-                slot.freq -= 1;
-                self.main.push_back((s, ep));
-                continue;
-            }
-            self.drop_slot(s);
-            self.evictions += 1;
-            return Some(s);
+            slot.freq -= 1;
+            let epoch = slot.epoch;
+            self.main.push_back((s, epoch));
         }
         None
     }
 
-    /// Unmaps a slot without putting it on the free list.
-    fn drop_slot(&mut self, s: u32) {
-        let slot = &mut self.slots[s as usize];
-        match slot.queue {
-            Queue::Small => self.small_live -= 1,
-            Queue::Main => self.main_live -= 1,
-            Queue::Free => return,
-        }
-        slot.queue = Queue::Free;
-        slot.valid = 0;
-        slot.referenced = 0;
-        slot.freq = 0;
-        slot.pending = 0;
-        let line = slot.line;
-        self.map.remove(&line);
+    fn evicted(&mut self, s: u32) -> u32 {
+        self.unmap(s);
+        self.stats.evictions += 1;
+        s
     }
 
-    /// Unmaps a slot and makes it free.
-    fn release(&mut self, s: u32) {
-        if self.slots[s as usize].queue == Queue::Free {
+    /// Takes a slot from its line; the caller puts it on the free list or uses it.
+    fn unmap(&mut self, s: u32) {
+        let slot = &mut self.slots[s as usize];
+        match slot.queue {
+            Queue::Main => self.stats.main -= 1,
+            _ => self.stats.small -= 1,
+        }
+        self.map.remove(&slot.line);
+        *slot = Slot { line: slot.line, epoch: slot.epoch, pending_tag: slot.pending_tag, ..Slot::default() };
+    }
+
+    /// Frees a slot that is not pinned and has neither valid nor pending blocks.
+    fn free_if_empty(&mut self, s: u32) {
+        let slot = self.slot(s);
+        if slot.pins > 0 || slot.valid | slot.pending != 0 || slot.queue == Queue::Free {
             return;
         }
-        self.drop_slot(s);
+        self.unmap(s);
         self.free.push(s);
         self.compact();
     }
 
-    /// Released and moved slots leave stale queue entries; drops them
-    /// before the queues grow much beyond the live lines.
+    /// Drops stale queue entries before the queues grow much beyond the live lines.
     fn compact(&mut self) {
-        if self.small.len() > 2 * self.small_live + 1024 {
-            let slots = &self.slots;
-            self.small.retain(|&(s, ep)| slots[s as usize].epoch == ep && slots[s as usize].queue == Queue::Small);
-        }
-        if self.main.len() > 2 * self.main_live + 1024 {
-            let slots = &self.slots;
-            self.main.retain(|&(s, ep)| slots[s as usize].epoch == ep && slots[s as usize].queue == Queue::Main);
+        let small = (&mut self.small, Queue::Small, self.stats.small);
+        let main = (&mut self.main, Queue::Main, self.stats.main);
+        for (queue, q, live) in [small, main] {
+            if queue.len() as u64 > 2 * live + 1024 {
+                queue.retain(|&(s, epoch)| self.slots[s as usize].current(epoch, q));
+            }
         }
     }
 
     pub fn pin(&mut self, s: u32) {
-        self.slots[s as usize].pins += 1;
+        self.slot_mut(s).pins += 1;
     }
 
-    /// Drops a pin; a slot left with no valid or pending blocks becomes
-    /// free.
+    /// Frees the slot if that was the last pin and no valid or pending block is left.
     pub fn unpin(&mut self, s: u32) {
-        let slot = &mut self.slots[s as usize];
-        slot.pins -= 1;
-        if slot.pins == 0 && slot.empty() {
-            self.release(s);
-        }
+        self.slot_mut(s).pins -= 1;
+        self.free_if_empty(s);
     }
 
-    /// Marks a cached line as one to keep (prefetch): a line still in the
-    /// small queue moves to the main queue, and its frequency becomes at
-    /// least [`KEEP_FREQ`].
+    /// Moves a cached line to the main queue, with a frequency of at least [`KEEP_FREQ`].
     pub fn keep(&mut self, s: u32) {
-        let slot = &mut self.slots[s as usize];
+        let slot = self.slot_mut(s);
         debug_assert_ne!(slot.queue, Queue::Free);
         slot.freq = slot.freq.max(KEEP_FREQ);
         if slot.queue == Queue::Small {
-            slot.queue = Queue::Main;
-            self.main.push_back((s, slot.epoch));
-            self.small_live -= 1;
-            self.main_live += 1;
-            self.promotions += 1;
+            self.promote(s);
             self.compact();
         }
     }
 
-    /// Records a read that found `hits` valid: reading blocks again raises
-    /// the line's frequency.
+    /// Records a read that found `hits` valid. Only blocks read before raise the frequency, so reading
+    /// through a line in several requests counts once.
     pub fn touch(&mut self, s: u32, hits: u64) {
-        let slot = &mut self.slots[s as usize];
+        let slot = self.slot_mut(s);
         if hits & slot.referenced != 0 {
             slot.freq = (slot.freq + 1).min(3);
         }
         slot.referenced |= hits;
     }
 
-    /// Marks blocks of a pinned slot valid after a fill wrote them.
     pub fn add_valid(&mut self, s: u32, blocks: u64, referenced: u64) {
-        let slot = &mut self.slots[s as usize];
+        let slot = self.slot_mut(s);
         debug_assert!(slot.pins > 0);
         slot.valid |= blocks;
         slot.referenced |= blocks & referenced;
     }
 
-    /// Forgets blocks of a pinned slot (after an SSD read error).
     pub fn drop_blocks(&mut self, s: u32, blocks: u64) {
-        let slot = &mut self.slots[s as usize];
+        let slot = self.slot_mut(s);
         slot.valid &= !blocks;
         slot.referenced &= !blocks;
     }
 
-    /// Forgets blocks of a line (valid or pending), if it is cached; an
-    /// unpinned slot left with neither becomes free.
     pub fn invalidate(&mut self, line: u64, blocks: u64) {
         if let Some(s) = self.lookup(line) {
-            let slot = &mut self.slots[s as usize];
-            slot.valid &= !blocks;
-            slot.referenced &= !blocks;
-            slot.pending &= !blocks;
-            if slot.empty() && slot.pins == 0 {
-                self.release(s);
-            }
+            self.drop_blocks(s, blocks);
+            self.slot_mut(s).pending &= !blocks;
+            self.free_if_empty(s);
         }
     }
 
-    /// Adds pending blocks of the batch ending at `tag` to a pinned slot.
-    /// A slot holds the pending blocks of one batch only: the older batch's
-    /// blocks give way.
+    /// Adds pending blocks of the batch ending at `tag` to a pinned slot, which holds those of the
+    /// newest batch only.
     pub fn add_pending(&mut self, s: u32, blocks: u64, tag: u64) -> AddPending {
-        let slot = &mut self.slots[s as usize];
+        let slot = self.slot_mut(s);
         debug_assert!(slot.pins > 0);
-        if slot.pending == 0 {
-            slot.pending = blocks;
-            slot.pending_tag = tag;
-            return AddPending::New;
-        }
-        match slot.pending_tag.cmp(&tag) {
-            std::cmp::Ordering::Equal => {
+        let done = match slot.pending {
+            0 => AddPending::New,
+            _ if slot.pending_tag > tag => return AddPending::Refused,
+            _ if slot.pending_tag == tag => {
                 slot.pending |= blocks;
-                AddPending::Added
+                return AddPending::Added;
             }
-            std::cmp::Ordering::Less => {
-                let dropped = slot.pending;
-                slot.pending = blocks;
-                slot.pending_tag = tag;
-                AddPending::Replaced(dropped)
-            }
-            std::cmp::Ordering::Greater => AddPending::Refused,
-        }
+            older => AddPending::Replaced(older),
+        };
+        slot.pending = blocks;
+        slot.pending_tag = tag;
+        done
     }
 
-    /// The pending blocks of the batch ending at `tag` in slot `s`, if the
-    /// slot still holds `line` as allocated at `epoch`.
+    /// The pending blocks of the batch ending at `tag`, if the slot still holds `line` as allocated at
+    /// `epoch`.
     pub fn pending_of(&self, s: u32, epoch: u32, line: u64, tag: u64) -> u64 {
-        let slot = &self.slots[s as usize];
-        if slot.epoch == epoch && slot.line == line && slot.queue != Queue::Free && slot.pending_tag == tag {
-            slot.pending
+        let slot = self.slot(s);
+        if slot.epoch == epoch && slot.line == line && slot.pending_tag == tag {
+            slot.pending // none in a free slot
         } else {
             0
         }
     }
 
-    /// Makes `blocks` of a slot's pending blocks valid and drops the rest;
-    /// an unpinned slot left empty becomes free.
     pub fn settle_pending(&mut self, s: u32, blocks: u64) {
-        let slot = &mut self.slots[s as usize];
+        let slot = self.slot_mut(s);
         slot.valid |= blocks & slot.pending;
         slot.pending = 0;
-        if slot.empty() && slot.pins == 0 {
-            self.release(s);
-        }
+        self.free_if_empty(s);
     }
 
     pub fn busy(&self, line: u64) -> Option<&Busy> {
@@ -488,20 +393,16 @@ impl Index {
         self.busy.entry(line).or_default()
     }
 
-    /// Forgets a line's in-flight record once nothing is in flight.
     pub fn busy_done(&mut self, line: u64) {
-        if let Some(b) = self.busy.get(&line) {
-            if b.writes == 0 && b.fills == 0 {
-                debug_assert_eq!(b.filling, 0);
-                self.busy.remove(&line);
-            }
+        if self.busy(line).is_some_and(|b| b.writes == 0 && b.fills == 0) {
+            let done = self.busy.remove(&line);
+            debug_assert!(done.is_some_and(|b| b.filling == 0));
         }
     }
 
-    /// Every cached line: (slot, line, valid blocks) (tests).
     #[cfg(test)]
     pub fn cached(&self) -> Vec<(u32, u64, u64)> {
-        self.map.iter().map(|(&line, &s)| (s, line, self.slots[s as usize].valid)).collect()
+        self.map.iter().map(|(&line, &s)| (s, line, self.slot(s).valid)).collect()
     }
 
     pub fn idle(&self) -> bool {
@@ -509,87 +410,46 @@ impl Index {
     }
 
     pub fn stats(&self) -> IndexStats {
-        IndexStats {
-            slots: self.slots.len() as u64,
-            used: self.map.len() as u64,
-            small: self.small_live as u64,
-            main: self.main_live as u64,
-            ghost: self.ghost.map.len() as u64,
-            evictions: self.evictions,
-            promotions: self.promotions,
-            ghost_hits: self.ghost_hits,
-            alloc_failures: self.alloc_failures,
-        }
+        IndexStats { used: self.map.len() as u64, ghost: self.ghost.map.len() as u64, ..self.stats }
     }
 
-    /// The cached lines, small queue then main queue, oldest first.
+    /// The lines with valid blocks: small queue then main queue, oldest first.
     pub fn export(&self) -> Vec<MapEntry> {
         let mut out = Vec::with_capacity(self.map.len());
-        for (q, queue, code) in [(&self.small, Queue::Small, QUEUE_SMALL), (&self.main, Queue::Main, QUEUE_MAIN)] {
-            for &(s, ep) in q {
-                if self.current(s, ep, queue) {
-                    let slot = &self.slots[s as usize];
-                    if slot.valid != 0 {
-                        out.push(MapEntry {
-                            line: slot.line,
-                            valid: slot.valid,
-                            referenced: slot.referenced,
-                            slot: s,
-                            freq: slot.freq,
-                            queue: code,
-                        });
-                    }
+        for (entries, q, queue) in [(&self.small, Queue::Small, QUEUE_SMALL), (&self.main, Queue::Main, QUEUE_MAIN)] {
+            for &(slot, epoch) in entries {
+                let &Slot { line, valid, referenced, freq, .. } = self.slot(slot);
+                if valid != 0 && self.slot(slot).current(epoch, q) {
+                    out.push(MapEntry { line, valid, referenced, slot, freq, queue });
                 }
             }
         }
         out
     }
 
-    /// Loads a saved map into an empty index. On error the index is left
-    /// half-loaded and must be thrown away.
+    /// Loads a saved map of a disk of `lines` lines into an empty index, which is unusable after an error.
     pub fn import(&mut self, entries: &[MapEntry], lines: u64) -> Result<(), String> {
         assert!(self.map.is_empty(), "import into a used index");
-        let n = self.slots.len();
-        let mut used = vec![false; n];
-        for e in entries {
-            let s = e.slot as usize;
-            if s >= n || used[s] {
-                return Err(format!("slot {} is out of range or used twice", e.slot));
+        for &MapEntry { line, valid, referenced, slot, freq, queue } in entries {
+            if self.slots.get(slot as usize).map_or(true, |s| s.queue != Queue::Free) {
+                return Err(format!("slot {slot} is out of range or used twice"));
             }
-            if e.line >= lines || self.map.contains_key(&e.line) {
-                return Err(format!("line {} is out of range or cached twice", e.line));
+            if line >= lines || self.map.contains_key(&line) {
+                return Err(format!("line {line} is out of range or cached twice"));
             }
-            if e.valid == 0 || e.freq > 3 || e.referenced & !e.valid != 0 {
-                return Err(format!("line {} has an invalid entry", e.line));
+            if valid == 0 || freq > 3 || referenced & !valid != 0 {
+                return Err(format!("line {line} has an invalid entry"));
             }
-            let queue = match e.queue {
+            let q = match queue {
                 QUEUE_SMALL => Queue::Small,
                 QUEUE_MAIN => Queue::Main,
-                q => return Err(format!("line {} is in unknown queue {q}", e.line)),
+                _ => return Err(format!("line {line} is in unknown queue {queue}")),
             };
-            used[s] = true;
-            let slot = &mut self.slots[s];
-            *slot = Slot {
-                line: e.line,
-                valid: e.valid,
-                referenced: e.referenced,
-                epoch: 1,
-                pins: 0,
-                freq: e.freq,
-                queue,
-                pending: 0,
-                pending_tag: 0,
-            };
-            if queue == Queue::Small {
-                self.small.push_back((e.slot, 1));
-                self.small_live += 1;
-            } else {
-                self.main.push_back((e.slot, 1));
-                self.main_live += 1;
-            }
-            self.map.insert(e.line, e.slot);
+            *self.slot_mut(slot) = Slot { line, valid, referenced, freq, epoch: 1, ..Slot::default() };
+            self.enqueue(slot, q);
+            self.map.insert(line, slot);
         }
-        self.free = (0..n as u32).rev().filter(|&s| !used[s as usize]).collect();
+        self.free.retain(|&s| self.slots[s as usize].queue == Queue::Free);
         Ok(())
     }
 }

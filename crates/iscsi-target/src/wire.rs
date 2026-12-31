@@ -1,36 +1,32 @@
-//! Where a connection's time goes between the initiator and the disk:
-//! pauses while the target has nothing to do, waits for the writer
-//! thread, sends, and what the TCP stack reports (Windows). Also the TCP
-//! test switches: quick acknowledgements and the send buffer size.
-//!
-//! The counters are cheap enough to stay on: a few clock reads and one
-//! uncontended lock per command.
+//! Where a connection's time goes between the initiator and the disk, and what the TCP stack reports.
 
 use std::io;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-/// Buckets of a [`Hist`]: under 8 µs, then one per power of two up to
-/// 131 ms, then everything longer.
+pub use sys::{send_buffer, set_send_buffer, tcp_info};
+
+/// Of a [`Hist`]: below 8 µs, one per power of two up to 131 ms, and the rest.
 pub const BUCKETS: usize = 16;
 
-/// The bucket for `ns` nanoseconds.
 fn bucket(ns: u64) -> usize {
-    let us = ns / 1000;
-    if us < 8 {
-        return 0;
+    match ns / 1000 {
+        0..=7 => 0,
+        us => (us.ilog2() as usize - 2).min(BUCKETS - 1),
     }
-    ((63 - us.leading_zeros()) as usize - 2).min(BUCKETS - 1)
 }
 
-/// Lower edge of bucket `i`, in microseconds.
+/// The lower edge of bucket `i`, in microseconds.
 fn floor_us(i: usize) -> u64 {
-    if i == 0 {
-        0
-    } else {
-        1 << (i + 2)
+    match i {
+        0 => 0,
+        _ => 1 << (i + 2),
     }
+}
+
+pub(crate) fn nanos(d: Duration) -> u64 {
+    d.as_nanos().min(u64::MAX as u128) as u64
 }
 
 /// A histogram of durations that any thread can add to.
@@ -43,29 +39,27 @@ pub struct Hist {
 
 impl Hist {
     pub fn record(&self, d: Duration) {
-        let ns = d.as_nanos().min(u64::MAX as u128) as u64;
-        self.buckets[bucket(ns)].fetch_add(1, Ordering::Relaxed);
-        self.sum_ns.fetch_add(ns, Ordering::Relaxed);
-        self.max_ns.fetch_max(ns, Ordering::Relaxed);
+        let ns = nanos(d);
+        self.buckets[bucket(ns)].fetch_add(1, Relaxed);
+        self.sum_ns.fetch_add(ns, Relaxed);
+        self.max_ns.fetch_max(ns, Relaxed);
     }
 
-    /// The counts so far, and the longest duration since the previous
-    /// snapshot (taking a snapshot resets it, so only one reader should).
+    /// Resets the maximum, so only one reader should take snapshots.
     pub fn snapshot(&self) -> HistSnap {
         HistSnap {
-            buckets: std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)),
-            sum_ns: self.sum_ns.load(Ordering::Relaxed),
-            max_ns: self.max_ns.swap(0, Ordering::Relaxed),
+            buckets: std::array::from_fn(|i| self.buckets[i].load(Relaxed)),
+            sum_ns: self.sum_ns.load(Relaxed),
+            max_ns: self.max_ns.swap(0, Relaxed),
         }
     }
 }
 
-/// A copy of a [`Hist`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HistSnap {
     pub buckets: [u64; BUCKETS],
     pub sum_ns: u64,
-    /// The longest since the snapshot before this one.
+    /// Since the snapshot before this one.
     pub max_ns: u64,
 }
 
@@ -74,7 +68,7 @@ impl HistSnap {
         self.buckets.iter().sum()
     }
 
-    /// The growth since `earlier`; the maximum is this snapshot's.
+    /// The growth since `earlier`, with the maximum of this snapshot.
     pub fn since(&self, earlier: &HistSnap) -> HistSnap {
         HistSnap {
             buckets: std::array::from_fn(|i| self.buckets[i].wrapping_sub(earlier.buckets[i])),
@@ -83,64 +77,42 @@ impl HistSnap {
         }
     }
 
-    /// How many took at least `us` microseconds, counted by whole buckets:
-    /// those whose lower edge (8, 16, 32 ... µs) is at least `us`, so
-    /// 16_000 counts from 16.384 ms.
+    /// Counts the buckets whose lower edge is at least `us`: 16_000 counts from 16.384 ms.
     pub fn at_least_us(&self, us: u64) -> u64 {
         (0..BUCKETS).filter(|&i| floor_us(i) >= us).map(|i| self.buckets[i]).sum()
     }
 
-    /// "n 1200, avg 0.150 ms, max 15.871 ms (1-2 ms x3, 8-16 ms x37)": the
-    /// buckets from 1 ms up that are not empty.
+    /// Lists the buckets from 1 ms up.
     pub fn describe(&self) -> String {
         let n = self.count();
         if n == 0 {
             return "n 0".into();
         }
-        let mut s = format!("n {}, avg {}, max {}", n, ms(self.sum_ns / n), ms(self.max_ns));
-        let slow: Vec<String> = (8..BUCKETS)
-            .filter(|&i| self.buckets[i] > 0)
-            .map(|i| {
-                let lo = floor_us(i) / 1000;
-                if i == BUCKETS - 1 {
-                    format!("{}+ ms x{}", lo, self.buckets[i])
-                } else {
-                    format!("{}-{} ms x{}", lo, floor_us(i + 1) / 1000, self.buckets[i])
-                }
-            })
-            .collect();
-        if !slow.is_empty() {
-            s += &format!(" ({})", slow.join(", "));
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let mut slow = Vec::new();
+        for i in (8..BUCKETS).filter(|&i| self.buckets[i] > 0) {
+            let upper = if i == BUCKETS - 1 { "+".into() } else { format!("-{}", floor_us(i + 1) / 1000) };
+            slow.push(format!("{}{upper} ms x{}", floor_us(i) / 1000, self.buckets[i]));
         }
-        s
+        let slow = if slow.is_empty() { String::new() } else { format!(" ({})", slow.join(", ")) };
+        format!("n {n}, avg {:.3} ms, max {:.3} ms{slow}", ms(self.sum_ns / n), ms(self.max_ns))
     }
 }
 
-fn ms(ns: u64) -> String {
-    format!("{:.3} ms", ns as f64 / 1e6)
-}
-
-/// Counters every connection of a target adds to.
+/// What every connection of a target adds to.
 #[derive(Default)]
 pub struct WireCounters {
-    /// Pauses while a connection had nothing to work on: from its last
-    /// response being sent to the next command arriving.
+    /// Pauses with nothing to work on, from the last response sent to the next command.
     pub idle: Hist,
-    /// From a response being queued to the writer thread picking it up.
+    /// From queueing a response to the writer taking it.
     pub writer_wait: Hist,
-    /// Each batch of responses the writer sends: from writing the first
-    /// into the socket's buffer to the last having been handed to the
-    /// socket.
+    /// Batches of responses, from taking the first to having handed the last to the socket.
     pub send: Hist,
-    /// From a command being ready to run (it has arrived, with all of its
-    /// data) to its response having been handed to the socket.
+    /// From having a command with all of its data to having handed its response to the socket.
     pub turnaround: Hist,
-    /// Waits before a send for the send gap since the previous one
-    /// (`TargetConfig::send_gap`).
+    /// Waits for `TargetConfig::send_gap`.
     pub gap: Hist,
-    /// Read calls on the sockets.
     pub socket_reads: AtomicU64,
-    /// SCSI command PDUs received.
     pub scsi_pdus: AtomicU64,
 }
 
@@ -152,8 +124,8 @@ impl WireCounters {
             send: self.send.snapshot(),
             turnaround: self.turnaround.snapshot(),
             gap: self.gap.snapshot(),
-            socket_reads: self.socket_reads.load(Ordering::Relaxed),
-            scsi_pdus: self.scsi_pdus.load(Ordering::Relaxed),
+            socket_reads: self.socket_reads.load(Relaxed),
+            scsi_pdus: self.scsi_pdus.load(Relaxed),
         }
     }
 }
@@ -183,7 +155,6 @@ impl WireStats {
         }
     }
 
-    /// One line part for a statistics line.
     pub fn describe(&self) -> String {
         let mut s = format!(
             "{} commands in {} socket reads; pauses with nothing to do: {}; command to response sent: {}; \
@@ -202,11 +173,11 @@ impl WireStats {
     }
 }
 
-/// What the TCP stack reports about a connection (Windows' SIO_TCP_INFO).
+/// What Windows' SIO_TCP_INFO reports about a connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TcpInfo {
     pub mss: u32,
-    /// Smoothed and lowest round-trip time.
+    /// Smoothed.
     pub rtt_us: u32,
     pub min_rtt_us: u32,
     pub bytes_in_flight: u32,
@@ -220,12 +191,12 @@ pub struct TcpInfo {
     pub fast_retrans: u32,
     pub dup_acks_in: u32,
     pub timeout_episodes: u32,
-    /// Why sending paused (version 1 of the structure only): limited by
-    /// the receiver's window, the congestion window, or the sender
-    /// having nothing to send. Times in milliseconds.
+    /// Only in version 1 of the structure.
     pub snd_lim: Option<SndLim>,
 }
 
+/// How often and for how long sending paused: for the receiver's window, the congestion window, or want of
+/// something to send.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SndLim {
     pub trans_rwin: u32,
@@ -237,11 +208,9 @@ pub struct SndLim {
 }
 
 impl TcpInfo {
-    /// One line part: the current windows and round-trip time, and what
-    /// grew since `before` (the connection's previous report, if any).
+    /// The current windows and round-trip time, and what the counters grew by since `before`.
     pub fn describe(&self, before: Option<&TcpInfo>) -> String {
-        let zero = TcpInfo::default();
-        let b = before.unwrap_or(&zero);
+        let b = before.copied().unwrap_or_default();
         let mut s = format!(
             "TCP: RTT {:.3} ms (lowest {:.3}), MSS {}, send window {}, receive window {} (buffer {}), \
              congestion window {}, {} in flight; sent {}, received {}, retransmitted {} ({} fast), duplicate ACKs \
@@ -249,14 +218,14 @@ impl TcpInfo {
             self.rtt_us as f64 / 1000.0,
             self.min_rtt_us as f64 / 1000.0,
             self.mss,
-            size(self.snd_wnd as u64),
-            size(self.rcv_wnd as u64),
-            size(self.rcv_buf as u64),
-            size(self.cwnd as u64),
-            size(self.bytes_in_flight as u64),
+            size(self.snd_wnd.into()),
+            size(self.rcv_wnd.into()),
+            size(self.rcv_buf.into()),
+            size(self.cwnd.into()),
+            size(self.bytes_in_flight.into()),
             size(self.bytes_out.wrapping_sub(b.bytes_out)),
             size(self.bytes_in.wrapping_sub(b.bytes_in)),
-            size(self.bytes_retrans.wrapping_sub(b.bytes_retrans) as u64),
+            size(self.bytes_retrans.wrapping_sub(b.bytes_retrans).into()),
             self.fast_retrans.wrapping_sub(b.fast_retrans),
             self.dup_acks_in.wrapping_sub(b.dup_acks_in),
             self.timeout_episodes.wrapping_sub(b.timeout_episodes)
@@ -277,73 +246,51 @@ impl TcpInfo {
     }
 }
 
-/// "512 B", "64.0 KiB", "1.50 MiB".
-fn size(b: u64) -> String {
-    if b < 1024 {
-        format!("{} B", b)
-    } else if b < 1 << 20 {
-        format!("{:.1} KiB", b as f64 / 1024.0)
-    } else if b < 1 << 30 {
-        format!("{:.2} MiB", b as f64 / (1u64 << 20) as f64)
-    } else {
-        format!("{:.2} GiB", b as f64 / (1u64 << 30) as f64)
+fn size(bytes: u64) -> String {
+    let b = bytes as f64;
+    match bytes {
+        0..=0x3ff => format!("{bytes} B"),
+        0x400..=0xf_ffff => format!("{:.1} KiB", b / 1024.0),
+        0x10_0000..=0x3fff_ffff => format!("{:.2} MiB", b / 1024f64.powi(2)),
+        _ => format!("{:.2} GiB", b / 1024f64.powi(3)),
     }
-}
-
-/// The TCP stack's statistics for a connection (Windows 10 1703 and
-/// later; elsewhere `Unsupported`).
-pub fn tcp_info(stream: &TcpStream) -> io::Result<TcpInfo> {
-    sys::tcp_info(stream)
-}
-
-/// Sets the socket's send buffer (SO_SNDBUF), which also turns off
-/// Windows' automatic sizing of it. Windows only.
-pub fn set_send_buffer(stream: &TcpStream, bytes: usize) -> io::Result<()> {
-    sys::set_send_buffer(stream, bytes)
-}
-
-/// The socket's send buffer size, as SO_SNDBUF reports it. Windows only.
-pub fn send_buffer(stream: &TcpStream) -> io::Result<usize> {
-    sys::send_buffer(stream)
 }
 
 #[cfg(not(windows))]
 mod sys {
-    use super::TcpInfo;
-    use std::io;
-    use std::net::TcpStream;
+    use super::*;
 
-    fn unsupported() -> io::Error {
-        io::Error::new(io::ErrorKind::Unsupported, "only on Windows")
+    fn unsupported<T>() -> io::Result<T> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "only on Windows"))
     }
 
     pub fn tcp_info(_: &TcpStream) -> io::Result<TcpInfo> {
-        Err(unsupported())
+        unsupported()
     }
 
     pub fn set_send_buffer(_: &TcpStream, _: usize) -> io::Result<()> {
-        Err(unsupported())
+        unsupported()
     }
 
     pub fn send_buffer(_: &TcpStream) -> io::Result<usize> {
-        Err(unsupported())
+        unsupported()
     }
 }
 
 #[cfg(windows)]
 mod sys {
-    use super::{SndLim, TcpInfo};
+    use super::*;
     use std::ffi::c_void;
-    use std::io;
-    use std::net::TcpStream;
+    use std::mem::offset_of;
     use std::os::windows::io::AsRawSocket;
+    use std::ptr::{null, null_mut};
 
     /// _WSAIORW(IOC_VENDOR, 39).
     const SIO_TCP_INFO: u32 = 0xD800_0027;
     const SOL_SOCKET: i32 = 0xffff;
     const SO_SNDBUF: i32 = 0x1001;
 
-    /// TCP_INFO_v1 (mstcpip.h); TCP_INFO_v0 is its first 88 bytes.
+    /// TCP_INFO_v1 (mstcpip.h).
     #[repr(C)]
     #[derive(Default)]
     struct TcpInfoV1 {
@@ -377,12 +324,13 @@ mod sys {
         snd_lim_bytes_snd: u64,
     }
 
-    /// TCP_INFO_v0 ends after `syn_retrans`, padded to 8 bytes; version
-    /// 1's fields start there.
+    /// TCP_INFO_v0 is what comes before version 1's `snd_lim` fields.
     const V0_SIZE: usize = 88;
-    const _: () = assert!(std::mem::offset_of!(TcpInfoV1, syn_retrans) == 84);
-    const _: () = assert!(std::mem::offset_of!(TcpInfoV1, snd_lim_trans_rwin) == V0_SIZE);
-    const _: () = assert!(std::mem::size_of::<TcpInfoV1>() == 136);
+    const _: () = assert!(
+        offset_of!(TcpInfoV1, syn_retrans) == 84
+            && offset_of!(TcpInfoV1, snd_lim_trans_rwin) == V0_SIZE
+            && size_of::<TcpInfoV1>() == 136
+    );
 
     #[link(name = "ws2_32")]
     extern "system" {
@@ -406,44 +354,29 @@ mod sys {
         stream.as_raw_socket() as usize
     }
 
-    fn last_error() -> io::Error {
-        // SAFETY: no arguments; reads the calling thread's last error.
-        io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
-    }
-
-    /// WSAIoctl without overlapped I/O, which completes at once.
-    fn ioctl(stream: &TcpStream, code: u32, input: &u32, out: *mut c_void, out_len: usize) -> io::Result<()> {
-        let mut returned = 0u32;
-        // SAFETY: `input` is a valid u32; `out` is valid for `out_len`
-        // bytes or null with a length of 0.
-        let r = unsafe {
-            WSAIoctl(
-                socket(stream),
-                code,
-                (input as *const u32).cast(),
-                4,
-                out,
-                out_len as u32,
-                &mut returned,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        if r == 0 {
-            Ok(())
-        } else {
-            Err(last_error())
+    fn check(result: i32) -> io::Result<()> {
+        match result {
+            0 => Ok(()),
+            // SAFETY: reads the calling thread's last error.
+            _ => Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })),
         }
     }
 
+    /// Needs Windows 10 1703.
     pub fn tcp_info(stream: &TcpStream) -> io::Result<TcpInfo> {
         let mut v = TcpInfoV1::default();
-        let out: *mut c_void = (&mut v as *mut TcpInfoV1).cast();
-        // Version 1 needs Windows 10 build 20348 or later; version 0 is
-        // enough for everything but the reasons sending paused.
-        let v1 = ioctl(stream, SIO_TCP_INFO, &1, out, std::mem::size_of::<TcpInfoV1>()).is_ok();
+        let mut query = |version: u32, len: usize| {
+            let (input, out) = ((&version as *const u32).cast(), (&mut v as *mut TcpInfoV1).cast());
+            // SAFETY: `input` is valid for 4 bytes and `out` for `len`; without an OVERLAPPED the call
+            // completes at once.
+            check(unsafe {
+                WSAIoctl(socket(stream), SIO_TCP_INFO, input, 4, out, len as u32, &mut 0, null_mut(), null())
+            })
+        };
+        // Version 1 needs Windows 10 build 20348.
+        let v1 = query(1, size_of::<TcpInfoV1>()).is_ok();
         if !v1 {
-            ioctl(stream, SIO_TCP_INFO, &0, out, V0_SIZE)?;
+            query(0, V0_SIZE)?;
         }
         Ok(TcpInfo {
             mss: v.mss,
@@ -471,27 +404,18 @@ mod sys {
         })
     }
 
+    /// Also turns off Windows' automatic sizing of the buffer.
     pub fn set_send_buffer(stream: &TcpStream, bytes: usize) -> io::Result<()> {
         let v = i32::try_from(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too large"))?;
-        // SAFETY: `v` is a valid i32 of the length given.
-        let r = unsafe { setsockopt(socket(stream), SOL_SOCKET, SO_SNDBUF, (&v as *const i32).cast(), 4) };
-        if r == 0 {
-            Ok(())
-        } else {
-            Err(last_error())
-        }
+        // SAFETY: the value is valid for the 4 bytes given.
+        check(unsafe { setsockopt(socket(stream), SOL_SOCKET, SO_SNDBUF, (&v as *const i32).cast(), 4) })
     }
 
     pub fn send_buffer(stream: &TcpStream) -> io::Result<usize> {
         let mut v = 0i32;
-        let mut len = 4i32;
-        // SAFETY: `v` is valid for `len` bytes.
-        let r = unsafe { getsockopt(socket(stream), SOL_SOCKET, SO_SNDBUF, (&mut v as *mut i32).cast(), &mut len) };
-        if r == 0 {
-            Ok(v.max(0) as usize)
-        } else {
-            Err(last_error())
-        }
+        // SAFETY: the value is valid for the 4 bytes given.
+        check(unsafe { getsockopt(socket(stream), SOL_SOCKET, SO_SNDBUF, (&mut v as *mut i32).cast(), &mut 4) })?;
+        Ok(v.max(0) as usize)
     }
 }
 

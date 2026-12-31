@@ -1,7 +1,5 @@
-//! The NBD protocol as a client speaks it: the fixed newstyle handshake
-//! (`NBD_OPT_LIST`, `NBD_OPT_GO`), then requests and simple replies. The
-//! numbers are those of the protocol's description,
-//! <https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md>.
+//! The NBD protocol as a client speaks it: the fixed newstyle handshake, then requests and simple replies.
+//! <https://github.com/NetworkBlockDevice/nbd/blob/master/doc/proto.md>
 
 use std::fmt;
 use std::io::{self, IoSlice, Read, Write};
@@ -11,12 +9,11 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// The port NBD servers listen on (IANA's).
 pub(crate) const DEFAULT_PORT: u16 = 10809;
 
 pub(super) const NBDMAGIC: u64 = 0x4e42_444d_4147_4943;
 pub(super) const IHAVEOPT: u64 = 0x4948_4156_454f_5054;
-/// The second half of the oldstyle greeting, which has no options.
+/// What an oldstyle greeting has in the place of [`IHAVEOPT`].
 pub(super) const CLISERV_MAGIC: u64 = 0x0000_4202_8186_1253;
 pub(super) const OPTION_REPLY_MAGIC: u64 = 0x0003_e889_0455_65a9;
 
@@ -40,7 +37,6 @@ pub(super) const ERR_SHUTDOWN: u32 = REP_ERROR | 7;
 pub(super) const INFO_EXPORT: u16 = 0;
 pub(super) const INFO_BLOCK_SIZE: u16 = 3;
 
-/// Transmission flags: the export's, as the server gives them.
 pub(super) const FLAG_HAS_FLAGS: u16 = 1 << 0;
 pub(super) const FLAG_READ_ONLY: u16 = 1 << 1;
 pub(super) const FLAG_SEND_FLUSH: u16 = 1 << 2;
@@ -59,31 +55,22 @@ pub(super) const CMD_DISC: u16 = 2;
 pub(super) const CMD_FLUSH: u16 = 3;
 pub(super) const CMD_TRIM: u16 = 4;
 
-/// The longest export name NBD allows.
+/// Bytes in the longest export name NBD allows.
 pub(crate) const MAX_NAME: usize = 4096;
-/// The most a read or write carries without the server saying otherwise,
-/// and the most cachedisk sends in one.
+/// Bytes a read or write may carry when the server names no limit, and the most cachedisk sends in one.
 const MAX_PAYLOAD: u32 = 32 << 20;
-/// The longest option reply cachedisk reads (names and descriptions are at
-/// most 4 KiB each).
+/// Bytes; names and descriptions are at most 4 KiB each.
 const MAX_OPTION_REPLY: u32 = 1 << 20;
-/// The most exports a list may name.
 const MAX_LISTED: usize = 10_000;
 
 /// Where an NBD server listens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Address {
-    Tcp {
-        host: String,
-        port: u16,
-    },
-    /// A Unix socket (Linux and macOS).
+    Tcp { host: String, port: u16 },
     Unix(PathBuf),
 }
 
 impl Address {
-    /// `host[:port]`, `[IPv6 address]:port`, an IPv6 address alone, or on
-    /// Linux and macOS `unix:/path`.
     pub fn parse(v: &str) -> Result<Address, String> {
         let v = v.trim();
         if let Some(path) = v.strip_prefix("unix:") {
@@ -93,45 +80,38 @@ impl Address {
             if !path.starts_with('/') {
                 return Err(format!("{v:?}: a Unix socket's path must be absolute, such as unix:/run/nbd.sock"));
             }
-            return Ok(Address::Unix(PathBuf::from(path)));
+            return Ok(Address::Unix(path.into()));
         }
-        let bad = || {
+        let (host, port) = Address::split(v).ok_or_else(|| {
             format!(
                 "{v:?} is not an NBD server's address: give host[:port], [IPv6 address]:port or unix:/path/to/socket"
             )
-        };
-        let (host, port) = if let Some(rest) = v.strip_prefix('[') {
-            let (host, after) = rest.split_once(']').ok_or_else(bad)?;
-            host.parse::<Ipv6Addr>().map_err(|_| bad())?;
-            match after {
-                "" => (host, None),
-                p => (host, Some(p.strip_prefix(':').ok_or_else(bad)?)),
-            }
-        } else if v.parse::<Ipv6Addr>().is_ok() {
-            (v, None)
-        } else {
-            let (host, port) = match v.rsplit_once(':') {
-                Some((h, p)) => (h, Some(p)),
-                None => (v, None),
-            };
-            if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c)) {
-                return Err(bad());
-            }
-            (host, port)
-        };
-        let port = match port {
+        })?;
+        let port = match port.map(str::parse) {
             None => DEFAULT_PORT,
-            Some(p) => p
-                .parse::<u16>()
-                .ok()
-                .filter(|&p| p != 0)
-                .ok_or_else(|| format!("{v:?}: the port must be a number from 1 to 65535"))?,
+            Some(Ok(p)) if p != 0 => p,
+            Some(_) => return Err(format!("{v:?}: the port must be a number from 1 to 65535")),
         };
-        Ok(Address::Tcp { host: host.to_string(), port })
+        Ok(Address::Tcp { host: host.into(), port })
     }
 
-    /// Whether the server is on this computer (a Unix socket, or a loopback
-    /// address): then nothing goes over a network.
+    /// The host, checked, and the port, not checked.
+    fn split(v: &str) -> Option<(&str, Option<&str>)> {
+        let is_v6 = |host: &str| host.parse::<Ipv6Addr>().is_ok();
+        if let Some(rest) = v.strip_prefix('[') {
+            let (host, after) = rest.split_once(']').filter(|(host, _)| is_v6(host))?;
+            let port = if after.is_empty() { None } else { Some(after.strip_prefix(':')?) };
+            return Some((host, port));
+        }
+        if is_v6(v) {
+            return Some((v, None));
+        }
+        let (host, port) = v.rsplit_once(':').map_or((v, None), |(h, p)| (h, Some(p)));
+        let named = !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c));
+        named.then_some((host, port))
+    }
+
+    /// Whether the server is on this computer.
     pub fn is_local(&self) -> bool {
         match self {
             Address::Unix(_) => true,
@@ -141,12 +121,11 @@ impl Address {
         }
     }
 
-    /// The export's NBD URI: `nbd://host:port/NAME`, or
-    /// `nbd+unix:///NAME?socket=/path` (NBD's own way to name an export).
     pub fn uri(&self, export: &str) -> String {
+        let export = escape(export);
         match self {
-            Address::Tcp { .. } => format!("nbd://{self}/{}", escape(export)),
-            Address::Unix(p) => format!("nbd+unix:///{}?socket={}", escape(export), escape(&p.to_string_lossy())),
+            Address::Tcp { .. } => format!("nbd://{self}/{export}"),
+            Address::Unix(p) => format!("nbd+unix:///{export}?socket={}", escape(&p.to_string_lossy())),
         }
     }
 }
@@ -166,7 +145,7 @@ fn escape(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
-            out.push(b as char);
+            out.push(b.into());
         } else {
             out += &format!("%{b:02X}");
         }
@@ -174,102 +153,83 @@ fn escape(s: &str) -> String {
     out
 }
 
-/// A connection to an NBD server.
 pub(super) enum Stream {
     Tcp(TcpStream),
     #[cfg(unix)]
     Unix(UnixStream),
 }
 
+/// Runs `$do` with the socket of either kind as `$s`.
+macro_rules! with_socket {
+    ($stream:expr, $s:ident => $do:expr) => {
+        match $stream {
+            Stream::Tcp($s) => $do,
+            #[cfg(unix)]
+            Stream::Unix($s) => $do,
+        }
+    };
+}
+
 impl Stream {
-    /// Connects, giving up at `deadline`.
     pub fn connect(addr: &Address, deadline: Instant) -> Result<Stream, String> {
         let fail = |e: &dyn fmt::Display| format!("cannot connect to the NBD server at {addr}: {e}");
-        match addr {
-            Address::Tcp { host, port } => {
-                let found = (host.as_str(), *port).to_socket_addrs().map_err(|e| fail(&e))?;
-                let mut last = None;
-                for a in found {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        break;
-                    }
-                    match TcpStream::connect_timeout(&a, left) {
-                        Ok(s) => {
-                            let _ = s.set_nodelay(true);
-                            return Ok(Stream::Tcp(s));
-                        }
-                        Err(e) => last = Some(e),
-                    }
-                }
-                Err(match last {
-                    Some(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
-                        fail(&"it did not answer")
-                    }
-                    Some(e) => fail(&e),
-                    None => fail(&format!("{host} has no address")),
-                })
-            }
+        let (host, port) = match addr {
+            Address::Tcp { host, port } => (host.as_str(), *port),
             #[cfg(unix)]
-            Address::Unix(p) => UnixStream::connect(p).map(Stream::Unix).map_err(|e| fail(&e)),
+            Address::Unix(p) => return UnixStream::connect(p).map(Stream::Unix).map_err(|e| fail(&e)),
             #[cfg(not(unix))]
-            Address::Unix(_) => Err(fail(&"Unix sockets need Linux or macOS")),
+            Address::Unix(_) => return Err(fail(&"Unix sockets need Linux or macOS")),
+        };
+        let mut why = fail(&format!("{host} has no address"));
+        for a in (host, port).to_socket_addrs().map_err(|e| fail(&e))? {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match TcpStream::connect_timeout(&a, left) {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    return Ok(Stream::Tcp(s));
+                }
+                Err(e) if timed_out(&e) => why = fail(&"it did not answer"),
+                Err(e) => why = fail(&e),
+            }
         }
+        Err(why)
     }
 
     pub fn try_clone(&self) -> io::Result<Stream> {
-        match self {
-            Stream::Tcp(s) => s.try_clone().map(Stream::Tcp),
+        Ok(match self {
+            Stream::Tcp(s) => Stream::Tcp(s.try_clone()?),
             #[cfg(unix)]
-            Stream::Unix(s) => s.try_clone().map(Stream::Unix),
-        }
+            Stream::Unix(s) => Stream::Unix(s.try_clone()?),
+        })
     }
 
-    /// Read and write timeouts: only for the handshake. (A read that times
-    /// out can leave a Windows socket unusable.)
+    /// Only for the handshake: a read that times out can leave a Windows socket unusable.
     fn timeouts(&self, t: Option<Duration>) -> io::Result<()> {
-        match self {
-            Stream::Tcp(s) => s.set_read_timeout(t).and_then(|_| s.set_write_timeout(t)),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.set_read_timeout(t).and_then(|_| s.set_write_timeout(t)),
-        }
+        with_socket!(self, s => s.set_read_timeout(t).and_then(|_| s.set_write_timeout(t)))
     }
 
     /// Ends the connection both ways: calls blocked on it return.
     pub fn shutdown(&self) {
-        let _ = match self {
-            Stream::Tcp(s) => s.shutdown(Shutdown::Both),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.shutdown(Shutdown::Both),
-        };
+        let _ = with_socket!(self, s => s.shutdown(Shutdown::Both));
     }
 }
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Stream::Tcp(s) => s.read(buf),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.read(buf),
-        }
+        with_socket!(self, s => s.read(buf))
     }
 }
 
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Stream::Tcp(s) => s.write(buf),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.write(buf),
-        }
+        with_socket!(self, s => s.write(buf))
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        match self {
-            Stream::Tcp(s) => s.write_vectored(bufs),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.write_vectored(bufs),
-        }
+        with_socket!(self, s => s.write_vectored(bufs))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -277,16 +237,14 @@ impl Write for Stream {
     }
 }
 
-/// Writes all of `parts` in as few calls as the system takes: a request's
-/// header and its data go out together.
-pub(super) fn write_parts(w: &mut impl Write, parts: &[&[u8]]) -> io::Result<()> {
-    let mut slices = [IoSlice::new(&[]), IoSlice::new(&[])];
-    let n = parts.len().min(slices.len());
-    for (s, p) in slices.iter_mut().zip(parts) {
-        *s = IoSlice::new(p);
-    }
-    let mut bufs = &mut slices[..n];
-    IoSlice::advance_slices(&mut bufs, 0);
+fn timed_out(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+}
+
+/// Sends a request's header and its data in as few calls as the system takes.
+pub(super) fn send(w: &mut impl Write, header: &[u8], data: &[u8]) -> io::Result<()> {
+    let mut slices = [IoSlice::new(header), IoSlice::new(data)];
+    let mut bufs = &mut slices[..];
     while !bufs.is_empty() {
         match w.write_vectored(bufs) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -298,23 +256,51 @@ pub(super) fn write_parts(w: &mut impl Write, parts: &[&[u8]]) -> io::Result<()>
     Ok(())
 }
 
-/// The handshake with a server: every read and write gives up at the
-/// deadline.
+/// The handshake with a server: every read and write gives up at the deadline.
 struct Talk<'a> {
-    s: &'a mut Stream,
+    s: Stream,
     addr: &'a Address,
     deadline: Instant,
     timeout: Duration,
 }
 
-impl Talk<'_> {
+impl<'a> Talk<'a> {
+    /// Connects and gets past the greeting.
+    fn start(addr: &'a Address, timeout: Duration) -> Result<Talk<'a>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut t = Talk { s: Stream::connect(addr, deadline)?, addr, deadline, timeout };
+        if t.read().map(u64::from_be_bytes)? != NBDMAGIC {
+            return Err(format!("the server at {addr} is not an NBD server (its greeting is not NBD's)"));
+        }
+        match t.read().map(u64::from_be_bytes)? {
+            IHAVEOPT => {}
+            CLISERV_MAGIC => {
+                return Err(t.server("speaks only NBD's oldstyle handshake; cachedisk needs the newstyle one"))
+            }
+            _ => return Err(format!("the server at {addr} sent a greeting NBD does not have")),
+        }
+        let flags = t.read().map(u16::from_be_bytes)?;
+        if flags & HS_FIXED_NEWSTYLE == 0 {
+            return Err(t.server("does not speak NBD's fixed newstyle handshake, which cachedisk needs"));
+        }
+        t.write(&u32::from(HS_FIXED_NEWSTYLE | (flags & HS_NO_ZEROES)).to_be_bytes())?;
+        Ok(t)
+    }
+
+    /// "the NBD server at ADDRESS" and what it did.
+    fn server(&self, did: &str) -> String {
+        format!("the NBD server at {} {did}", self.addr)
+    }
+
+    fn garbled(&self) -> String {
+        self.server("sent a reply NBD does not have")
+    }
+
     fn late(&self) -> String {
-        format!(
-            "the NBD server at {} did not answer within {} s (a server that takes one client at a time keeps \
-             others waiting)",
-            self.addr,
-            self.timeout.as_secs()
-        )
+        let secs = self.timeout.as_secs();
+        self.server(&format!(
+            "did not answer within {secs} s (a server that takes one client at a time keeps others waiting)"
+        ))
     }
 
     fn arm(&self) -> Result<(), String> {
@@ -326,16 +312,24 @@ impl Talk<'_> {
     }
 
     fn failed(&self, e: io::Error) -> String {
+        if timed_out(&e) {
+            return self.late();
+        }
         match e.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => self.late(),
-            io::ErrorKind::UnexpectedEof => format!("the NBD server at {} closed the connection", self.addr),
+            io::ErrorKind::UnexpectedEof => self.server("closed the connection"),
             _ => format!("the connection to the NBD server at {} failed: {e}", self.addr),
         }
     }
 
-    fn read(&mut self, buf: &mut [u8]) -> Result<(), String> {
+    fn fill(&mut self, buf: &mut [u8]) -> Result<(), String> {
         self.arm()?;
         self.s.read_exact(buf).map_err(|e| self.failed(e))
+    }
+
+    fn read<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let mut b = [0; N];
+        self.fill(&mut b)?;
+        Ok(b)
     }
 
     fn write(&mut self, data: &[u8]) -> Result<(), String> {
@@ -343,71 +337,23 @@ impl Talk<'_> {
         self.s.write_all(data).map_err(|e| self.failed(e))
     }
 
-    fn u64(&mut self) -> Result<u64, String> {
-        let mut b = [0u8; 8];
-        self.read(&mut b)?;
-        Ok(u64::from_be_bytes(b))
-    }
-
-    fn u16(&mut self) -> Result<u16, String> {
-        let mut b = [0u8; 2];
-        self.read(&mut b)?;
-        Ok(u16::from_be_bytes(b))
-    }
-
-    /// The greeting: fixed newstyle only.
-    fn greet(&mut self) -> Result<(), String> {
-        if self.u64()? != NBDMAGIC {
-            return Err(format!("the server at {} is not an NBD server (its greeting is not NBD's)", self.addr));
-        }
-        match self.u64()? {
-            IHAVEOPT => {}
-            CLISERV_MAGIC => {
-                return Err(format!(
-                    "the NBD server at {} speaks only NBD's oldstyle handshake; cachedisk needs the newstyle one",
-                    self.addr
-                ))
-            }
-            _ => return Err(format!("the server at {} sent a greeting NBD does not have", self.addr)),
-        }
-        let flags = self.u16()?;
-        if flags & HS_FIXED_NEWSTYLE == 0 {
-            return Err(format!(
-                "the NBD server at {} does not speak NBD's fixed newstyle handshake, which cachedisk needs",
-                self.addr
-            ));
-        }
-        let ours = u32::from(HS_FIXED_NEWSTYLE | (flags & HS_NO_ZEROES));
-        self.write(&ours.to_be_bytes())
-    }
-
     fn option(&mut self, opt: u32, data: &[u8]) -> Result<(), String> {
-        let mut b = Vec::with_capacity(16 + data.len());
-        b.extend_from_slice(&IHAVEOPT.to_be_bytes());
-        b.extend_from_slice(&opt.to_be_bytes());
-        b.extend_from_slice(&(data.len() as u32).to_be_bytes());
-        b.extend_from_slice(data);
-        self.write(&b)
+        let len = data.len() as u32;
+        self.write(&[&IHAVEOPT.to_be_bytes()[..], &opt.to_be_bytes(), &len.to_be_bytes(), data].concat())
     }
 
-    /// One reply to option `opt`: its type and data.
+    /// One reply to the option `opt`: its type and data.
     fn reply(&mut self, opt: u32) -> Result<(u32, Vec<u8>), String> {
-        let mut h = [0u8; 20];
-        self.read(&mut h)?;
-        let (magic, o, typ, len) = (be64(&h[..8]), be32(&h[8..12]), be32(&h[12..16]), be32(&h[16..20]));
-        if magic != OPTION_REPLY_MAGIC || o != opt || len > MAX_OPTION_REPLY {
+        let h: [u8; 20] = self.read()?;
+        let len = be32(&h[16..]);
+        if be64(&h) != OPTION_REPLY_MAGIC || be32(&h[8..]) != opt || len > MAX_OPTION_REPLY {
             return Err(self.garbled());
         }
-        let mut data = vec![0u8; len as usize];
-        self.read(&mut data)?;
-        Ok((typ, data))
+        let mut data = vec![0; len as usize];
+        self.fill(&mut data)?;
+        Ok((be32(&h[12..]), data))
     }
 
-    fn garbled(&self) -> String {
-        format!("the NBD server at {} sent a reply NBD does not have", self.addr)
-    }
-
-    /// `NBD_OPT_LIST`: the exports, or why the server would not list them.
     fn list(&mut self) -> Result<Result<Vec<Listed>, Refused>, String> {
         self.option(OPT_LIST, &[])?;
         let mut out = Vec::new();
@@ -415,77 +361,68 @@ impl Talk<'_> {
             match self.reply(OPT_LIST)? {
                 (REP_ACK, _) => return Ok(Ok(out)),
                 (REP_SERVER, d) => {
-                    let n = d.get(..4).map(be32).ok_or_else(|| self.garbled())? as usize;
-                    let name = d.get(4..4 + n).ok_or_else(|| self.garbled())?;
+                    let named = d.split_at_checked(4).and_then(|(len, rest)| rest.split_at_checked(be32(len) as usize));
+                    let (name, about) = named.ok_or_else(|| self.garbled())?;
                     if out.len() == MAX_LISTED {
-                        return Err(format!("the NBD server at {} lists more than {MAX_LISTED} exports", self.addr));
+                        return Err(self.server(&format!("lists more than {MAX_LISTED} exports")));
                     }
-                    out.push(Listed { name: String::from_utf8_lossy(name).into_owned(), about: message(&d[4 + n..]) });
+                    out.push(Listed { name: String::from_utf8_lossy(name).into(), about: message(about) });
                 }
-                (typ, d) if typ & REP_ERROR != 0 => return Ok(Err(Refused { code: typ, text: message(&d) })),
+                (code, d) if code & REP_ERROR != 0 => return Ok(Err(Refused { code, text: message(&d) })),
                 _ => return Err(self.garbled()),
             }
         }
     }
 
-    /// `NBD_OPT_GO` for the export `name` ("" is the default export), asking
-    /// for its block sizes: then the transmission phase begins.
+    /// Opens the export `name` with `NBD_OPT_GO`, after which the transmission phase begins.
     fn go(&mut self, name: &str) -> Result<Export, String> {
-        let mut d = Vec::with_capacity(8 + name.len());
-        d.extend_from_slice(&(name.len() as u32).to_be_bytes());
-        d.extend_from_slice(name.as_bytes());
-        d.extend_from_slice(&1u16.to_be_bytes());
-        d.extend_from_slice(&INFO_BLOCK_SIZE.to_be_bytes());
-        self.option(OPT_GO, &d)?;
-        let (mut export, mut block) = (None, None);
+        let len = name.len() as u32;
+        let asked = [&len.to_be_bytes()[..], name.as_bytes(), &1u16.to_be_bytes(), &INFO_BLOCK_SIZE.to_be_bytes()];
+        self.option(OPT_GO, &asked.concat())?;
+        // What a client should assume about block sizes it was not told.
+        let (mut export, mut min_block, mut max_payload) = (None, 1, MAX_PAYLOAD);
+        let mut sizes = None;
         loop {
             match self.reply(OPT_GO)? {
-                (REP_INFO, d) => match d.get(..2).map(be16) {
-                    Some(INFO_EXPORT) if d.len() >= 12 => export = Some((be64(&d[2..10]), be16(&d[10..12]))),
-                    Some(INFO_BLOCK_SIZE) if d.len() >= 14 => {
-                        block = Some((be32(&d[2..6]), be32(&d[6..10]), be32(&d[10..14])))
-                    }
-                    Some(INFO_EXPORT | INFO_BLOCK_SIZE) | None => return Err(self.garbled()),
+                (REP_INFO, d) => match (d.get(..2).map(be16), d.len()) {
+                    (Some(INFO_EXPORT), 12..) => export = Some((be64(&d[2..]), be16(&d[10..]))),
+                    (Some(INFO_BLOCK_SIZE), 14..) => sizes = Some((be32(&d[2..]), be32(&d[6..]), be32(&d[10..]))),
+                    (Some(INFO_EXPORT | INFO_BLOCK_SIZE) | None, _) => return Err(self.garbled()),
                     // Information cachedisk did not ask for.
-                    Some(_) => {}
+                    _ => {}
                 },
                 (REP_ACK, _) => break,
-                (typ, d) if typ & REP_ERROR != 0 => {
-                    return Err(refused_go(self.addr, name, &Refused { code: typ, text: message(&d) }))
+                (code, d) if code & REP_ERROR != 0 => {
+                    return Err(refused_go(self.addr, name, &Refused { code, text: message(&d) }))
                 }
                 _ => return Err(self.garbled()),
             }
         }
-        let (size, flags) =
-            export.ok_or_else(|| format!("the NBD server at {} did not say how big the export is", self.addr))?;
-        let (min_block, max_payload) = match block {
-            Some((min, pref, max)) => {
-                if !min.is_power_of_two() || min > 64 << 10 || max < min {
-                    return Err(format!(
-                        "the NBD server at {} gave block sizes NBD does not allow (least {min}, preferred {pref}, \
-                         most {max})",
-                        self.addr
-                    ));
-                }
-                (min, max.min(MAX_PAYLOAD))
+        let (size, flags) = export.ok_or_else(|| self.server("did not say how big the export is"))?;
+        if let Some((min, preferred, max)) = sizes {
+            if !min.is_power_of_two() || min > 64 << 10 || max < min {
+                return Err(self.server(&format!(
+                    "gave block sizes NBD does not allow (least {min}, preferred {preferred}, most {max})"
+                )));
             }
-            // What a client should assume without them.
-            None => (1, MAX_PAYLOAD),
-        };
+            (min_block, max_payload) = (min, max.min(MAX_PAYLOAD));
+        }
         let flags = if flags & FLAG_HAS_FLAGS != 0 { flags } else { 0 };
         Ok(Export { size, flags, min_block, max_payload })
     }
 }
 
-/// A server's message in an option reply, as text.
+/// A server's message in an option reply, as text for people.
 fn message(d: &[u8]) -> String {
     let s = String::from_utf8_lossy(d);
     let s = s.trim();
     match s.char_indices().nth(200) {
         Some((at, _)) => format!("{}...", &s[..at]),
-        None => s.to_string(),
+        None => s.into(),
     }
 }
+
+// Each reads the number `b` starts with.
 
 fn be16(b: &[u8]) -> u16 {
     u16::from_be_bytes([b[0], b[1]])
@@ -496,45 +433,52 @@ fn be32(b: &[u8]) -> u32 {
 }
 
 fn be64(b: &[u8]) -> u64 {
-    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    (u64::from(be32(b)) << 32) | u64::from(be32(&b[4..]))
 }
 
-/// An export a server listed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An export a server listed, with its description, if any.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Listed {
     pub name: String,
-    /// Its description, if the server gave one.
     pub about: String,
 }
 
-/// An option the server refused: its error, and its message.
+/// An option the server refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Refused {
     pub code: u32,
     pub text: String,
 }
 
-/// Why the server would not open the export, in words.
+impl Refused {
+    /// " (MESSAGE)", if the server gave one.
+    pub fn said(&self) -> String {
+        if self.text.is_empty() {
+            return String::new();
+        }
+        format!(" ({})", self.text)
+    }
+}
+
+/// Why the server would not open the export.
 fn refused_go(addr: &Address, name: &str, r: &Refused) -> String {
     let export = if name.is_empty() { "its default export".to_string() } else { format!("the export {name:?}") };
-    let said = if r.text.is_empty() { String::new() } else { format!(" ({})", r.text) };
-    match r.code {
-        ERR_UNSUP => format!(
-            "the NBD server at {addr} is too old: it does not take NBD_OPT_GO, which cachedisk needs to open an \
-             export"
-        ),
-        ERR_TLS_REQD => format!(
-            "the NBD server at {addr} asks for TLS, which cachedisk does not speak: serve {export} without TLS, on \
-             a network you trust or on a Unix socket"
-        ),
-        ERR_UNKNOWN if name.is_empty() => {
-            format!("the NBD server at {addr} has no default export{said}: name the export (nbd_export)")
+    let said = r.said();
+    let why = match r.code {
+        ERR_UNSUP => {
+            "is too old: it does not take NBD_OPT_GO, which cachedisk needs to open an export".to_string()
         }
-        ERR_UNKNOWN => format!("the NBD server at {addr} has no export named {name:?}{said}"),
-        ERR_POLICY => format!("the NBD server at {addr} does not let this computer open {export}{said}"),
-        ERR_SHUTDOWN => format!("the NBD server at {addr} is shutting down"),
-        code => format!("the NBD server at {addr} refused to open {export} (error {}{said})", code & !REP_ERROR),
-    }
+        ERR_TLS_REQD => format!(
+            "asks for TLS, which cachedisk does not speak: serve {export} without TLS, on a network you trust or \
+             on a Unix socket"
+        ),
+        ERR_UNKNOWN if name.is_empty() => format!("has no default export{said}: name the export (nbd_export)"),
+        ERR_UNKNOWN => format!("has no export named {name:?}{said}"),
+        ERR_POLICY => format!("does not let this computer open {export}{said}"),
+        ERR_SHUTDOWN => "is shutting down".into(),
+        code => format!("refused to open {export} (error {}{said})", code & !REP_ERROR),
+    };
+    format!("the NBD server at {addr} {why}")
 }
 
 /// An export, as the server described it when it was opened.
@@ -542,32 +486,29 @@ fn refused_go(addr: &Address, name: &str, r: &Refused) -> String {
 pub(crate) struct Export {
     /// Bytes.
     pub size: u64,
-    /// Transmission flags (none unless the server set `NBD_FLAG_HAS_FLAGS`).
+    /// Transmission flags; none unless the server set `NBD_FLAG_HAS_FLAGS`.
     pub flags: u16,
-    /// What every offset and length must be a multiple of (1 if the server
-    /// did not say).
+    /// What every offset and length must be a multiple of.
     pub min_block: u32,
-    /// The most one read or write may carry.
+    /// The most bytes one read or write may carry.
     pub max_payload: u32,
 }
 
 impl Export {
-    /// The sector size cachedisk uses: the server's least block, and at
-    /// least 512.
+    /// The sector size cachedisk uses, in bytes.
     pub fn sector(&self) -> u32 {
         self.min_block.max(512)
     }
 
     /// The bytes cachedisk uses: whole sectors.
     pub fn usable_size(&self) -> u64 {
-        let s = u64::from(self.sector());
-        self.size / s * s
+        self.size - self.size % u64::from(self.sector())
     }
 
-    /// The most one request carries: whole sectors.
+    /// The most bytes cachedisk sends in one request: whole sectors.
     pub fn max_io(&self) -> usize {
-        let s = self.sector() as usize;
-        (self.max_payload as usize / s * s).max(s)
+        let s = self.sector();
+        (self.max_payload - self.max_payload % s).max(s) as usize
     }
 
     pub fn trims(&self) -> bool {
@@ -581,70 +522,59 @@ impl Export {
     /// Why cachedisk cannot use it, if it cannot.
     pub fn unusable(&self) -> Option<String> {
         if self.flags & FLAG_READ_ONLY != 0 {
-            Some("the server offers it read-only".into())
-        } else if self.flags & FLAG_SEND_FLUSH == 0 {
-            Some(
-                "the server takes no flushes (NBD_FLAG_SEND_FLUSH), so no write could ever be known to be safe on \
-                 it"
-                .into(),
-            )
-        } else if self.min_block > 4096 {
-            Some(format!(
-                "the server needs requests of {} bytes at least; cachedisk's sectors are 4096 at most",
-                self.min_block
-            ))
-        } else {
-            None
+            return Some("the server offers it read-only".into());
         }
+        if self.flags & FLAG_SEND_FLUSH == 0 {
+            return Some(
+                "the server takes no flushes (NBD_FLAG_SEND_FLUSH), so no write could ever be known to be safe on it"
+                    .into(),
+            );
+        }
+        let least = self.min_block;
+        (least > 4096).then(|| {
+            format!("the server needs requests of {least} bytes at least; cachedisk's sectors are 4096 at most")
+        })
     }
 }
 
-/// Connects and opens the export `name` within `timeout`: the connection,
-/// ready for requests (without timeouts), and the export.
+/// Opens the export `name` within `timeout`. The connection has no timeouts from then on.
 pub(super) fn open(addr: &Address, name: &str, timeout: Duration) -> Result<(Stream, Export), String> {
-    let deadline = Instant::now() + timeout;
-    let mut s = Stream::connect(addr, deadline)?;
-    let mut t = Talk { s: &mut s, addr, deadline, timeout };
-    t.greet()?;
+    let mut t = Talk::start(addr, timeout)?;
     let e = t.go(name)?;
-    s.timeouts(None).map_err(|e| format!("cannot set up the connection to the NBD server at {addr}: {e}"))?;
-    Ok((s, e))
+    t.s.timeouts(None).map_err(|e| format!("cannot set up the connection to the NBD server at {addr}: {e}"))?;
+    Ok((t.s, e))
 }
 
-/// The server's exports (`NBD_OPT_LIST`), or why it would not list them.
+/// The server's exports, or how it refused to list them.
 pub(super) fn list(addr: &Address, timeout: Duration) -> Result<Result<Vec<Listed>, Refused>, String> {
-    let deadline = Instant::now() + timeout;
-    let mut s = Stream::connect(addr, deadline)?;
-    let mut t = Talk { s: &mut s, addr, deadline, timeout };
-    t.greet()?;
+    let mut t = Talk::start(addr, timeout)?;
     let found = t.list()?;
-    // Done with this connection; the server may answer or just close it.
+    // The server may answer this or just close the connection.
     let _ = t.option(OPT_ABORT, &[]);
     Ok(found)
 }
 
-/// A request's header.
 pub(super) fn request(cmd: u16, cookie: u64, off: u64, len: u32) -> [u8; REQUEST_LEN] {
-    let mut b = [0u8; REQUEST_LEN];
-    b[0..4].copy_from_slice(&REQUEST_MAGIC.to_be_bytes());
+    let mut b = [0; REQUEST_LEN];
+    b[..4].copy_from_slice(&REQUEST_MAGIC.to_be_bytes());
+    // Bytes 4 and 5: command flags, none.
     b[6..8].copy_from_slice(&cmd.to_be_bytes());
     b[8..16].copy_from_slice(&cookie.to_be_bytes());
     b[16..24].copy_from_slice(&off.to_be_bytes());
-    b[24..28].copy_from_slice(&len.to_be_bytes());
+    b[24..].copy_from_slice(&len.to_be_bytes());
     b
 }
 
 /// A simple reply's error and cookie.
 pub(super) fn reply(b: &[u8; REPLY_LEN]) -> Result<(u32, u64), String> {
-    match be32(&b[0..4]) {
-        SIMPLE_REPLY_MAGIC => Ok((be32(&b[4..8]), be64(&b[8..16]))),
+    match be32(b) {
+        SIMPLE_REPLY_MAGIC => Ok((be32(&b[4..]), be64(&b[8..]))),
         STRUCTURED_REPLY_MAGIC => Err("the server sent a structured reply, which cachedisk did not ask for".into()),
         _ => Err("the server sent a reply NBD does not have".into()),
     }
 }
 
-/// An error a server answered a request with, in words. (NBD's numbers are
-/// Linux's, whatever system the server runs on.)
+/// An error a server answered a request with: Linux's numbers, whatever system the server runs on.
 pub(super) fn errno(e: u32) -> String {
     let what = match e {
         1 => "EPERM: not allowed",
@@ -657,7 +587,7 @@ pub(super) fn errno(e: u32) -> String {
         108 => "ESHUTDOWN: the server is shutting down",
         _ => return format!("error {e}"),
     };
-    what.to_string()
+    what.into()
 }
 
 #[cfg(test)]

@@ -1,6 +1,5 @@
-//! `cachedisk backends` and `cachedisk volumes KIND`: the backends this build
-//! has, and the volumes one of them could set a drive up on. The app builds
-//! its setup pages from them. Both need no admin rights and change nothing.
+//! `cachedisk backends` and `cachedisk volumes KIND`, which the app builds its setup pages from. Neither
+//! needs admin rights or changes anything.
 
 #[cfg(test)]
 use super::VolumeId;
@@ -9,81 +8,57 @@ use crate::admin::fmt_size;
 use crate::json::{obj, Json};
 use std::io::BufRead;
 
-/// `cachedisk backends [--json]`: each backend, its settings, and what
-/// setup asks for it.
 pub(crate) fn backends(args: &[String]) -> Result<(), String> {
-    let mut as_json = false;
-    for a in args {
-        match a.as_str() {
-            "--json" => as_json = true,
-            _ => return Err(format!("unknown option {a:?}")),
-        }
+    if let Some(a) = args.iter().find(|a| *a != "--json") {
+        return Err(format!("unknown option {a:?}"));
     }
-    if as_json {
-        print!("{}", backends_json().pretty());
-    } else {
-        print!("{}", backends_text());
-    }
+    print!("{}", if args.is_empty() { backends_text() } else { backends_json().pretty() });
     Ok(())
 }
 
 fn backends_json() -> Json {
-    let list: Vec<Json> = kinds()
-        .iter()
-        .map(|k| {
-            let settings: Vec<Json> = k
-                .settings()
-                .iter()
-                .map(|s| obj().add("key", s.key).add("about", s.about).add("needed", s.needed).add("path", s.path))
-                .collect();
-            let setup = k.setup().map(|setup| {
-                let questions: Vec<Json> = setup
-                    .questions()
-                    .iter()
-                    .map(|q| {
-                        obj()
-                            .add("key", q.key)
-                            .add("option", option(q.key))
-                            .add("title", q.title)
-                            .add("about", q.about)
-                            .add("answer", q.answer.name())
-                            .add("needed", q.needed)
-                            .add("with", q.with)
-                    })
-                    .collect();
-                obj().add("questions", questions)
-            });
-            obj()
-                .add("name", k.name())
-                .add("title", k.title())
-                .add("about", k.about())
-                .add("settings", settings)
-                .add("setup", setup)
-        })
-        .collect();
-    obj().add("backends", list)
+    let setting = |s: &super::Setting| {
+        obj().add("key", s.key).add("about", s.about).add("needed", s.needed).add("path", s.path)
+    };
+    let question = |q: &super::Question| {
+        obj()
+            .add("key", q.key)
+            .add("option", option(q.key))
+            .add("title", q.title)
+            .add("about", q.about)
+            .add("answer", q.answer.name())
+            .add("needed", q.needed)
+            .add("with", q.with)
+    };
+    let backend = |k: &&dyn BackendKind| {
+        let settings: Vec<Json> = k.settings().iter().map(setting).collect();
+        let questions = |s: &dyn BackendSetup| s.questions().iter().map(question).collect::<Vec<_>>();
+        obj()
+            .add("name", k.name())
+            .add("title", k.title())
+            .add("about", k.about())
+            .add("settings", settings)
+            .add("setup", k.setup().map(|s| obj().add("questions", questions(s))))
+    };
+    obj().add("backends", kinds().iter().map(backend).collect::<Vec<_>>())
 }
 
 fn backends_text() -> String {
     let mut out = String::new();
     for k in kinds() {
+        let settings: Vec<String> =
+            k.settings().iter().map(|s| format!("{}{}", s.key, if s.needed { " (needed)" } else { "" })).collect();
+        let volumes = match k.setup() {
+            Some(setup) => volumes_usage(k.name(), setup),
+            None => "none to list (its settings are written by hand)".into(),
+        };
         out += &format!("{}: {}\n  {}\n", k.name(), k.title(), k.about());
-        let settings: Vec<String> = k
-            .settings()
-            .iter()
-            .map(|s| if s.needed { format!("{} (needed)", s.key) } else { s.key.to_string() })
-            .collect();
-        out += &format!("  settings: {}\n", settings.join(", "));
-        match k.setup() {
-            Some(setup) => out += &format!("  volumes: {}\n", volumes_usage(k.name(), setup)),
-            None => out += "  volumes: none to list (its settings are written by hand)\n",
-        }
+        out += &format!("  settings: {}\n  volumes: {volumes}\n", settings.join(", "));
     }
     out
 }
 
-/// `cachedisk volumes iscsi --nas-portal TEXT [--nas-chap-user TEXT]
-/// (nas_chap_secret on standard input)`.
+/// The command line of `volumes` for a backend: `[...]` around what may be left out.
 fn volumes_usage(name: &str, setup: &dyn BackendSetup) -> String {
     let mut line = format!("cachedisk volumes {name}");
     let mut stdin = Vec::new();
@@ -101,29 +76,21 @@ fn volumes_usage(name: &str, setup: &dyn BackendSetup) -> String {
     line
 }
 
-/// A question's command line option: `nas-portal` for `nas_portal`.
+/// A question's command line option, without the dashes before it.
 fn option(key: &str) -> String {
     key.replace('_', "-")
 }
 
-/// `cachedisk volumes KIND [--OPTION VALUE]... [--json]`: the volumes the
-/// backend finds with these answers to its questions. A secret is read
-/// from the first line of standard input.
 pub(crate) fn volumes(args: &[String]) -> Result<(), String> {
     let (k, answers, as_json) = volumes_args(args, read_secret)?;
-    let setup = k.setup().ok_or("no setup")?;
-    let mut found = setup.find(&answers)?;
+    let mut found = k.setup().ok_or("no setup")?.find(&answers)?;
     found.mark_in_use(&crate::drives::volumes_in_use());
-    if as_json {
-        print!("{}", found_json(k, &found).pretty());
-    } else {
-        print!("{}", found_text(&found));
-    }
+    print!("{}", if as_json { found_json(k, &found).pretty() } else { found_text(&found) });
     Ok(())
 }
 
-/// The backend, the answers and `--json`, from the command line, and the
-/// secrets from `secret` (which reads them).
+/// The backend, the answers and whether `--json` was given. `secret` reads the secret with a key; its
+/// second argument starts the message for a missing one.
 fn volumes_args(
     args: &[String],
     mut secret: impl FnMut(&str, &str) -> Result<String, String>,
@@ -131,51 +98,52 @@ fn volumes_args(
     let mut it = args.iter();
     let (mut name, mut as_json, mut given) = (None, false, Vec::new());
     while let Some(a) = it.next() {
-        match a.as_str() {
-            "--json" => as_json = true,
-            o if o.starts_with("--") && o.len() > 2 => given.push((&o[2..], crate::value(&mut it, a)?)),
-            o if o.starts_with('-') => return Err(format!("unknown option {a:?}")),
-            o if name.is_none() => name = Some(o),
+        match a.strip_prefix("--") {
+            Some("json") => as_json = true,
+            Some(o) if !o.is_empty() => given.push((o, crate::value(&mut it, a)?)),
+            _ if a.starts_with('-') => return Err(format!("unknown option {a:?}")),
+            _ if name.is_none() => name = Some(a),
             _ => return Err(format!("unexpected argument {a:?}")),
         }
     }
     let name =
         name.ok_or_else(|| format!("name a backend: cachedisk volumes {}", kind_names().replace(" or ", "|")))?;
     let k = kind(name).ok_or_else(|| format!("there is no backend {name:?}; the backends are {}", kind_names()))?;
+    let name = k.name();
     let setup = k
         .setup()
-        .ok_or_else(|| format!("the {} backend has no volumes to list: its settings are written by hand", k.name()))?;
+        .ok_or_else(|| format!("the {name} backend has no volumes to list: its settings are written by hand"))?;
+    let questions = setup.questions();
     let mut answers = Answers::new();
     for (o, v) in given {
-        let q = setup
-            .questions()
+        let q = questions
             .iter()
             .find(|q| option(q.key) == o)
-            .ok_or_else(|| format!("unknown option \"--{o}\" (cachedisk {})", volumes_usage(k.name(), setup)))?;
+            .ok_or_else(|| format!("unknown option \"--{o}\" (cachedisk {})", volumes_usage(name, setup)))?;
         if q.answer == AnswerKind::Secret {
             return Err(format!("{} comes on standard input, never on the command line", q.key));
         }
-        if answers.insert(q.key, v.to_string()).is_some() {
+        if answers.insert(q.key, v.into()).is_some() {
             return Err(format!("--{o} is given twice"));
         }
     }
-    let needed = |q: &&super::Question| q.needed && q.answer != AnswerKind::Secret && !answers.contains_key(q.key);
-    if let Some(q) = setup.questions().iter().find(needed) {
-        return Err(format!("cachedisk volumes {} needs --{} ({})", k.name(), option(q.key), q.title));
+    let (secrets, texts): (Vec<_>, Vec<_>) = questions.iter().partition(|q| q.answer == AnswerKind::Secret);
+    if let Some(q) = texts.iter().find(|q| q.needed && !answers.contains_key(q.key)) {
+        return Err(format!("cachedisk volumes {name} needs --{} ({})", option(q.key), q.title));
     }
-    for q in setup.questions().iter().filter(|q| q.answer == AnswerKind::Secret) {
-        // A secret that goes with an answer (a CHAP secret with its user
-        // name), or one that is always needed.
-        let wanted = q.with.map_or(q.needed, |w| answers.contains_key(w));
+    for q in secrets {
+        let (wanted, why) = match q.with {
+            Some(w) => (answers.contains_key(w), format!("with --{}, ", option(w))),
+            None => (q.needed, String::new()),
+        };
         if wanted {
-            let why = q.with.map_or_else(String::new, |w| format!("with --{}, ", option(w)));
             answers.insert(q.key, secret(q.key, &why)?);
         }
     }
     Ok((k, answers, as_json))
 }
 
-/// A secret: the first line of standard input.
+/// The next line of standard input.
 fn read_secret(key: &str, why: &str) -> Result<String, String> {
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line).map_err(|e| format!("cannot read {key}: {e}"))?;
@@ -183,30 +151,28 @@ fn read_secret(key: &str, why: &str) -> Result<String, String> {
     if secret.is_empty() {
         return Err(format!("{why}{key} comes on standard input (one line)"));
     }
-    Ok(secret.to_string())
+    Ok(secret.into())
+}
+
+fn pairs_json(pairs: &[(&str, String)]) -> Json {
+    pairs.iter().fold(obj(), |o, (key, v)| o.add(key, v.as_str()))
 }
 
 fn found_json(k: &dyn BackendKind, f: &Found) -> Json {
-    let about = f.about.iter().fold(obj(), |o, (key, v)| o.add(key, v.as_str()));
     let volumes: Vec<Json> = f.candidates.iter().map(candidate_json).collect();
-    obj().add("backend", k.name()).add("about", about).add("volumes", volumes)
+    obj().add("backend", k.name()).add("about", pairs_json(&f.about)).add("volumes", volumes)
 }
 
 fn candidate_json(c: &Candidate) -> Json {
-    let pick = c.pick.iter().fold(obj(), |o, (key, v)| o.add(key, v.as_str()));
-    let (contents, contents_error) = match &c.contents {
-        Ok(x) => (x.json(), None),
-        Err(e) => (Json::Null, Some(e.as_str())),
-    };
     obj()
-        .add("pick", pick)
+        .add("pick", pairs_json(&c.pick))
         .add("title", c.title.as_str())
         .add("detail", c.detail.as_str())
         .add("named", c.named.as_str())
         .add("size_bytes", c.size)
         .add("sector", c.sector)
-        .add("contents", contents)
-        .add("contents_error", contents_error)
+        .add("contents", c.contents.as_ref().ok().map(|x| x.json()))
+        .add("contents_error", c.contents.as_ref().err().map(String::as_str))
         .add("erases", c.erases.clone())
         .add("warnings", c.warnings.clone())
         .add("blocked", c.blocked.clone())
@@ -215,36 +181,36 @@ fn candidate_json(c: &Candidate) -> Json {
 }
 
 fn found_text(f: &Found) -> String {
-    let about: Vec<String> = f.about.iter().map(|(k, v)| format!("{k} {v}")).collect();
+    let join = |pairs: &[(&str, String)], between: &str| {
+        pairs.iter().map(|(k, v)| format!("{k}{between}{v}")).collect::<Vec<_>>().join(", ")
+    };
     let mut out = format!("{} volume(s) found", f.candidates.len());
-    if !about.is_empty() {
-        out += &format!(" ({})", about.join(", "));
+    if !f.about.is_empty() {
+        out += &format!(" ({})", join(&f.about, " "));
     }
     out += ".\n";
     for c in &f.candidates {
-        let mut line = format!("  {}:", c.title);
+        out += &format!("  {}:", c.title);
         if let Some(size) = c.size {
-            line += &format!(" {},", fmt_size(size));
+            out += &format!(" {},", fmt_size(size));
         }
-        line += &match &c.contents {
-            Ok(x) => format!(" {}", x.describe()),
-            Err(e) => format!(" cannot tell what it holds ({e})"),
+        out += &match &c.contents {
+            Ok(x) => format!(" {}\n", x.describe()),
+            Err(e) => format!(" cannot tell what it holds ({e})\n"),
         };
-        out += &line;
-        out += "\n";
+        let mut line = |text: String| out += &format!("    {text}\n");
         if !c.detail.is_empty() {
-            out += &format!("    {}\n", c.detail);
+            line(c.detail.clone());
         }
-        let pick: Vec<String> = c.pick.iter().map(|(k, v)| format!("{k} = {v}")).collect();
-        out += &format!("    picked by: {}\n", pick.join(", "));
+        line(format!("picked by: {}", join(&c.pick, " = ")));
         if let Some(e) = &c.erases {
-            out += &format!("    setting a drive up on it erases {e}\n");
+            line(format!("setting a drive up on it erases {e}"));
         }
         for w in &c.warnings {
-            out += &format!("    warning: {w}\n");
+            line(format!("warning: {w}"));
         }
         if let Some(b) = &c.blocked {
-            out += &format!("    cannot hold a drive: {b}\n");
+            line(format!("cannot hold a drive: {b}"));
         }
     }
     out

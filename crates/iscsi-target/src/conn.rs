@@ -1,11 +1,6 @@
-//! One iSCSI connection: login, then the full feature phase.
-//!
-//! The reading thread parses PDUs, collects Data-Out, executes SCSI commands
-//! and hands everything it wants to send to a writer thread. Only the writer
-//! assigns StatSN, so status numbers always go out in order. A connection
-//! may share its session with others (see the `session` module). Reads the
-//! device can serve straight from a file skip the worker pools (see the
-//! `fast` module).
+//! One connection: login, then the full feature phase, in which this thread reads PDUs and runs the
+//! commands that only touch memory, and a writer thread sends. Only the writer assigns StatSN, so status
+//! numbers go out in order.
 
 mod fast;
 
@@ -16,22 +11,29 @@ use crate::pdu::{self, op, reject, Bhs, RESERVED_TAG};
 use crate::scsi::{status, Outcome, Sense};
 use crate::sendq::{self, SendQueue};
 use crate::session::{Fence, Membership, Running, Seq, Session, Sn};
-use crate::text;
-use crate::wire;
-use crate::{debug, info, trace, warn, Target};
+use crate::wire::{self, nanos};
+use crate::{chap, debug, info, lock, text, trace, warn, Target};
 use aligned_buf::{AlignedBuf, BufPool};
 use fast::Fast;
+use std::cmp::Ordering::{Equal, Greater, Less};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SendError, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Login PDUs may carry at most 8192 bytes (RFC 7143, 6.1); allow more.
+/// More than the 8192 bytes a login PDU may carry (RFC 7143, 6.1).
 const LOGIN_MAX_DATA: usize = 64 * 1024;
+
+/// How long a closed connection waits for its commands before it leaves a session of several connections,
+/// for which a new session of the same initiator waits (see `Target::reinstate`).
+const DRAIN_WAIT: Duration = Duration::from_secs(60);
+
+/// A batch of this many bytes keeps the connection busy, so it does not wait for more responses.
+const COALESCE_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionType {
@@ -39,115 +41,33 @@ pub enum SessionType {
     Discovery,
 }
 
-/// How long a connection of a session of several connections waits, after
-/// it has closed, for its commands still running before it leaves the
-/// session. Until it leaves, a new session for the same initiator waits
-/// for it (see `Target::reinstate`).
-const DRAIN_WAIT: Duration = Duration::from_secs(60);
-
-/// Outcome of a successful login.
 pub struct LoginResult {
     pub session_type: SessionType,
     pub params: Params,
     pub initiator: String,
-    /// Next StatSN to send.
+    /// The next one to send.
     pub stat_sn: u32,
-    /// CmdSN of the first command in the full feature phase.
+    /// Of the first command in the full feature phase.
     pub cmd_sn: u32,
     pub tsih: u16,
-    /// The connection's CID.
     pub cid: u16,
-    /// Whether this connection was added to a session another connection
-    /// started.
+    /// Whether another connection started the session.
     pub joined: bool,
-    /// The connection's place in a session that may have several
-    /// connections.
+    /// Set if the session may have several connections.
     pub(crate) member: Option<Membership>,
 }
 
-/// This connection's place in a session of several connections.
-struct Mcs {
-    session: Arc<Session>,
-    /// The connection's id among the session's connections.
-    id: u64,
-    cid: u16,
-    /// Set once the connection is logged out (see `Membership`).
-    logged_out: Arc<AtomicBool>,
-}
-
-/// Something for the writer to send.
-enum Out {
-    /// A finished SCSI command. For reads with GOOD status the data goes out
-    /// as Data-In PDUs and the last one carries the status.
-    Scsi {
-        itt: u32,
-        lun: u64,
-        status: u8,
-        sense: Option<Sense>,
-        data: AlignedBuf,
-        is_read: bool,
-        edtl: u32,
-        /// Residual flags (0x02 underflow, 0x04 overflow) and count for
-        /// commands without Data-In.
-        residual: (u8, u32),
-        times: Times,
-    },
-    R2t {
-        itt: u32,
-        lun: u64,
-        ttt: u32,
-        r2tsn: u32,
-        offset: u32,
-        len: u32,
-    },
-    NopIn {
-        itt: u32,
-        lun: u64,
-        data: Vec<u8>,
-    },
-    /// A task management response; `close` ends the connection after it.
-    Tmf {
-        itt: u32,
-        response: u8,
-        close: bool,
-    },
-    Text {
-        itt: u32,
-        ttt: u32,
-        fin: bool,
-        data: Vec<u8>,
-    },
-    /// A logout response; `close` ends the connection after it.
-    Logout {
-        itt: u32,
-        response: u8,
-        close: bool,
-    },
-    Reject {
-        reason: u8,
-        header: [u8; pdu::BHS_LEN],
-    },
-}
-
-/// When a command was ready to run (it had arrived with all of its data),
-/// and when its response was queued for the writer.
-#[derive(Clone, Copy, Debug)]
-struct Times {
-    ready: Instant,
-    queued: Instant,
-}
-
-/// What a connection is working on, to time the pauses between commands.
+/// What a connection works on, to time the pauses between commands.
 #[derive(Default)]
 struct Flow {
     /// Commands ready to run or running whose response has not been sent.
     busy: u32,
-    /// When `busy` last dropped to zero; taken when the pause is counted.
+    /// When `busy` last dropped to zero, until the pause is counted.
     idle_since: Option<Instant>,
 }
 
 impl Flow {
-    /// `n` responses were sent, or dropped, at `now`.
+    /// `n` responses were sent, or dropped.
     fn done(&mut self, n: u32, now: Instant) {
         self.busy = self.busy.saturating_sub(n);
         if self.busy == 0 {
@@ -156,1159 +76,140 @@ impl Flow {
     }
 }
 
-/// With `coalesce`, a batch holding this many bytes goes without waiting
-/// for more responses: sending it keeps the connection busy for a while.
-const COALESCE_MAX_BYTES: usize = 256 * 1024;
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+#[derive(Clone, Copy)]
+struct Task {
+    itt: u32,
+    lun: u64,
+    cdb: [u8; 16],
+    is_read: bool,
+    edtl: u32,
+    /// When it had arrived with all of its data.
+    ready: Instant,
 }
 
-/// What a finished command needs to come off the connection's books.
-#[derive(Clone)]
-struct Books {
-    target: Arc<Target>,
-    pool: Arc<BufPool>,
-    running: Arc<Running>,
-    seq: Arc<Seq>,
-    flow: Arc<Mutex<Flow>>,
+/// The end of a SCSI command. With GOOD status its data goes out as Data-In PDUs, the last of which
+/// carries the status.
+struct Response {
+    task: Task,
+    outcome: Outcome,
+    data: AlignedBuf,
+    /// The flag (0x02 underflow, 0x04 overflow) and the count.
+    residual: (u8, u32),
+    queued: Instant,
 }
 
-impl Books {
-    /// Takes a command that ran on a pool, or was read directly, off the
-    /// books before its response goes out, so that the initiator may reuse
-    /// the ITT as soon as it sees the response. Returns the response, or
-    /// `None` if task management aborted the command (the response is then
-    /// dropped, and counts as sent); and the task management responses that
-    /// waited for this command last, to release once its response is queued.
-    fn finish(&self, itt: u32, out: Out) -> (Option<Out>, Vec<Arc<Fence>>) {
-        let (aborted, fences) = {
-            let mut tasks = self.running.lock();
-            let r = tasks.finished(itt);
-            self.seq.running.fetch_sub(1, Ordering::AcqRel);
-            r
+impl Task {
+    /// `moved`: the bytes the command has to transfer, which may not be what the initiator expects.
+    fn respond(self, outcome: Outcome, data: AlignedBuf, moved: usize) -> Response {
+        let edtl = self.edtl as usize;
+        let residual = match edtl.cmp(&moved) {
+            Greater => (0x02, (edtl - moved) as u32),
+            Less => (0x04, (moved - edtl) as u32),
+            Equal => (0, 0),
         };
-        if aborted {
-            self.drop_response(out);
-            lock(&self.flow).done(1, Instant::now());
-            return (None, fences);
-        }
-        (Some(out), fences)
+        Response { task: self, outcome, data, residual, queued: Instant::now() }
     }
+}
 
-    /// Takes back the data buffer of a response that is not sent.
-    fn drop_response(&self, out: Out) {
-        if let Out::Scsi { data, .. } = out {
-            self.pool.put(data);
+/// Something for the writer to send.
+enum Out {
+    Scsi(Response),
+    /// Any other PDU, but for its sequence numbers and data length. `close` ends the connection after it.
+    Pdu { header: Bhs, data: Vec<u8>, close: bool },
+}
+
+fn final_pdu(opcode: u8, itt: u32) -> Bhs {
+    let mut h = Bhs::new(opcode);
+    h.set_flags(0x80);
+    h.set_itt(itt);
+    h
+}
+
+/// Sends to the writer. With direct reads the writer sleeps on their completions rather than on the
+/// channel, so each send, and the drop of a sender, wakes it.
+#[derive(Clone)]
+struct Tx {
+    tx: Sender<Out>,
+    /// Dropped after `tx`, so that the writer finds the channel closed.
+    poke: PokeOnDrop,
+}
+
+#[derive(Clone)]
+struct PokeOnDrop(Option<Arc<Fast>>);
+
+impl PokeOnDrop {
+    fn poke(&self) {
+        if let Some(fast) = &self.0 {
+            fast.poke();
         }
     }
 }
 
-/// The sending side of the writer's channel. With direct reads the writer
-/// sleeps on their completion queue rather than on the channel, so a send,
-/// and the drop of a sender, wake it.
-struct Tx {
-    tx: Option<Sender<Out>>,
-    fast: Option<Arc<Fast>>,
+impl Drop for PokeOnDrop {
+    fn drop(&mut self) {
+        self.poke();
+    }
 }
 
 impl Tx {
-    fn send(&self, out: Out) -> Result<(), SendError<Out>> {
-        let r = self.tx.as_ref().expect("a sender is only taken when dropped").send(out);
-        if let Some(f) = &self.fast {
-            f.poke();
-        }
-        r
-    }
-}
-
-impl Clone for Tx {
-    fn clone(&self) -> Self {
-        Tx { tx: self.tx.clone(), fast: self.fast.clone() }
-    }
-}
-
-impl Drop for Tx {
-    fn drop(&mut self) {
-        // The sender goes first, so that the writer, once woken, finds the
-        // channel closed when this was the last one.
-        drop(self.tx.take());
-        if let Some(f) = &self.fast {
-            f.poke();
-        }
-    }
-}
-
-/// The connection's direct reads, when the target serves reads that way and
-/// the device offers them.
-fn direct_reads(target: &Target, session_type: SessionType, peer: SocketAddr) -> Option<Arc<Fast>> {
-    if !target.config.direct_reads || session_type != SessionType::Normal || target.readers.is_none() {
-        return None;
-    }
-    match Fast::open(target.lun.device())? {
-        Ok(f) => {
-            debug!("{}: reads of cached data go straight to the cache file", peer);
-            Some(Arc::new(f))
-        }
-        Err(e) => {
-            warn!("{}: cannot open the cache file for direct reads; reads go through the worker pool: {}", peer, e);
-            None
-        }
-    }
-}
-
-/// The connection's socket as the reader sees it: counts the read calls.
-struct Counted {
-    inner: TcpStream,
-    target: Arc<Target>,
-}
-
-impl Read for Counted {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.target.counters.wire.socket_reads.fetch_add(1, Ordering::Relaxed);
-        self.inner.read(buf)
-    }
-}
-
-/// Applies the send buffer size to a new connection.
-fn tcp_options(stream: &TcpStream, target: &Target, peer: SocketAddr) {
-    let c = &target.config;
-    if let Some(n) = c.send_buffer {
-        if let Err(e) = wire::set_send_buffer(stream, n) {
-            warn!("{}: cannot set the send buffer to {} bytes: {}", peer, n, e);
-        }
-    }
-    let buffer = match wire::send_buffer(stream) {
-        Ok(n) => format!("{} bytes", n),
-        Err(e) => format!("unknown ({})", e),
-    };
-    if c.send_buffer.is_some() {
-        info!("{}: TCP send buffer {}", peer, buffer);
-    } else {
-        debug!("{}: TCP send buffer {}", peer, buffer);
-    }
-}
-
-/// Serves one TCP connection until logout or disconnect.
-pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
-    stream.set_nodelay(true)?;
-    let local = stream.local_addr()?;
-    let peer = stream.peer_addr()?;
-    tcp_options(&stream, &target, peer);
-    let mut rd = pdu::PduReader::new(Counted { inner: stream.try_clone()?, target: target.clone() }, 256 * 1024);
-    let mut wr = stream.try_clone()?;
-
-    let mut login = match login(&mut rd, &mut wr, &target)? {
-        Some(l) => l,
-        None => {
-            let _ = stream.shutdown(Shutdown::Both);
-            return Ok(());
-        }
-    };
-    if login.joined {
-        info!(
-            "{}: connection {} joins session TSIH {} of {}, data segments {}/{}",
-            peer, login.cid, login.tsih, login.initiator, login.params.target_mrdsl, login.params.initiator_mrdsl,
-        );
-    } else {
-        info!(
-            "{}: {:?} session from {} (TSIH {}), burst {}/{}, data segments {}/{}, InitialR2T {}, ImmediateData {}",
-            peer,
-            login.session_type,
-            login.initiator,
-            login.tsih,
-            login.params.first_burst_length,
-            login.params.max_burst_length,
-            login.params.target_mrdsl,
-            login.params.initiator_mrdsl,
-            login.params.initial_r2t,
-            login.params.immediate_data,
-        );
-    }
-    // In a session of several connections, the connection's place in it;
-    // dropped last, once its commands have finished.
-    let member = login.member.take();
-    let running = Arc::new(Running::default());
-    let (seq, mcs) = match &member {
-        None => (Arc::new(Seq::new(login.cmd_sn, target.config.cmd_window, false)), None),
-        Some(m) => {
-            if !login.joined {
-                info!("{}: session TSIH {} may have {} connections", peer, login.tsih, login.params.max_connections);
-            }
-            if !m.attach(stream.try_clone()?, running.clone()) {
-                info!("{}: session TSIH {} ended during the login", peer, login.tsih);
-                let _ = stream.shutdown(Shutdown::Both);
-                return Ok(());
-            }
-            let mcs =
-                Mcs { session: m.session().clone(), id: m.id(), cid: login.cid, logged_out: m.logged_out().clone() };
-            (m.session().seq.clone(), Some(mcs))
-        }
-    };
-    let pool = Arc::new(BufPool::new(64, 32 * 1024 * 1024));
-    let flow = Arc::new(Mutex::new(Flow::default()));
-    let books = Books {
-        target: target.clone(),
-        pool: pool.clone(),
-        running: running.clone(),
-        seq: seq.clone(),
-        flow: flow.clone(),
-    };
-    let fast = direct_reads(&target, login.session_type, peer);
-    let (tx, rx) = mpsc::channel::<Out>();
-    let tx = Tx { tx: Some(tx), fast: fast.clone() };
-    let writer = Writer {
-        w: SendQueue::new(stream.try_clone()?, target.config.send_chunk),
-        stat_sn: login.stat_sn,
-        seq: seq.clone(),
-        mrdsl: login.params.initiator_mrdsl as usize,
-        max_burst: login.params.max_burst_length as usize,
-        pool: pool.clone(),
-        target: target.clone(),
-        flow: flow.clone(),
-        fast: fast.clone(),
-        books: books.clone(),
-        pending: VecDeque::new(),
-        done: Vec::new(),
-    };
-    let wh = std::thread::Builder::new().name("iscsi-writer".into()).spawn(move || writer.run(rx))?;
-
-    let mut ffp = Ffp {
-        target: target.clone(),
-        running: running.clone(),
-        params: login.params,
-        session_type: login.session_type,
-        seq,
-        pool,
-        tx,
-        pending: HashMap::new(),
-        next_ttt: 1,
-        local,
-        text_accum: Vec::new(),
-        arrived: Instant::now(),
-        flow: flow.clone(),
-        mcs,
-        fast: fast.clone(),
-        pieces: Vec::new(),
-    };
-    let res = ffp.run(&mut rd);
-    if let Err(e) = &res {
-        debug!("{}: reader stopped: {}", peer, e);
-        let _ = stream.shutdown(Shutdown::Both);
-    }
-    // In a session of several connections: whether this one closed between
-    // requests, with no write waiting for data and no command running. Its
-    // last responses may still be on their way out, which is checked once
-    // the writer has finished.
-    let quiet = member.is_some() && res.is_ok() && {
-        ffp.drop_doomed();
-        ffp.pending.is_empty() && running.lock().running.is_empty()
-    };
-    if let (Some(m), false) = (&member, quiet) {
-        // ErrorRecoveryLevel 0: a connection that fails, or ends without a
-        // logout while it has tasks, takes its session, and the session's
-        // other connections, with it; the initiator then logs in again
-        // rather than wait for tasks, or commands, the connection took with
-        // it.
-        m.end_unless_logged_out();
-    }
-    drop(ffp); // closes the channel, so the writer finishes and exits
-    match wh.join() {
-        Ok(Err(e)) => debug!("{}: writer stopped: {}", peer, e),
-        Err(_) => warn!("{}: writer thread panicked", peer),
-        Ok(Ok(())) => {}
-    }
-    if let Some(f) = &fast {
-        // The writer may have left with direct reads in flight (after a
-        // send error, or a logout); their buffers must outlive them.
-        f.drain(&books);
-    }
-    let _ = stream.shutdown(Shutdown::Both);
-    info!("{}: connection closed", peer);
-    if let Some(m) = member {
-        if quiet {
-            if lock(&flow).busy == 0 {
-                // Every response went out: nothing is lost with the
-                // connection, and the session goes on without it.
-                m.logged_out().store(true, Ordering::Release);
-            } else {
-                m.end_unless_logged_out();
-            }
-        }
-        // The session stays open until the commands still running have
-        // finished, so that none of them changes the disk after a new
-        // session for the same initiator has started.
-        if !running.wait_finished(DRAIN_WAIT) {
-            warn!("{}: commands still running after {} s; leaving the session anyway", peer, DRAIN_WAIT.as_secs());
-        }
-        drop(m);
-    }
-    if login.session_type == SessionType::Normal {
-        info!("{}: commands since the target started: {}", peer, target.lun.stats.summary());
-    }
-    res
-}
-
-struct LoginResponse<'a> {
-    req: &'a Bhs,
-    flags: u8,
-    stat_sn: u32,
-    /// ExpCmdSN and MaxCmdSN.
-    cmd_sns: (u32, u32),
-    tsih: u16,
-    status_class: u8,
-    status_detail: u8,
-}
-
-fn send_login_response<W: Write>(w: &mut W, r: LoginResponse<'_>, data: &[u8]) -> io::Result<()> {
-    let mut h = Bhs::new(op::LOGIN_RSP);
-    h.set_flags(r.flags);
-    h.set_u8(2, 0x00); // Version-max
-    h.set_u8(3, 0x00); // Version-active
-    h.set_data_len(data.len());
-    h.0[8..14].copy_from_slice(&r.req.0[8..14]); // ISID
-    h.set_u16(14, r.tsih);
-    h.set_itt(r.req.itt());
-    h.set_u32(24, r.stat_sn);
-    h.set_u32(28, r.cmd_sns.0);
-    h.set_u32(32, r.cmd_sns.1);
-    h.set_u8(36, r.status_class);
-    h.set_u8(37, r.status_detail);
-    pdu::write_pdu(w, &h, data)?;
-    w.flush()
-}
-
-/// Where authentication stands during a login.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Auth {
-    /// Nothing negotiated yet.
-    Pending,
-    /// We chose CHAP and wait for the initiator's algorithm list.
-    Chosen,
-    /// We sent a challenge and wait for the response.
-    Challenged { id: u8, challenge: [u8; 16] },
-    /// Authenticated, or no authentication needed.
-    Done,
-}
-
-/// ExpCmdSN and MaxCmdSN for a login response: the session's, for a
-/// connection being added to one; else from the login's CmdSN.
-fn login_cmd_sns(joining: Option<&Session>, cmd_sn: u32, window: u32) -> (u32, u32) {
-    match joining {
-        Some(s) => (s.seq.exp(), s.seq.max()),
-        None => (cmd_sn, cmd_sn.wrapping_add(window.saturating_sub(1))),
-    }
-}
-
-/// Runs the login phase. Returns `None` when the login was refused (the
-/// refusal has already been sent).
-pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Arc<Target>) -> io::Result<Option<LoginResult>> {
-    let prefs = &target.config.prefs;
-    let window = target.config.cmd_window;
-    let mut params = Params::rfc_defaults(prefs.max_recv_data_segment_length);
-    let mut first = true;
-    let mut stat_sn: u32 = 1;
-    let mut cmd_sn: u32 = 0;
-    let mut initiator: Option<String> = None;
-    let mut session_type: Option<SessionType> = None;
-    let mut target_name: Option<String> = None;
-    let mut sent_tpgt = false;
-    let mut sent_mrdsl = false;
-    let mut sent_alias = false;
-    let mut text_accum: Vec<u8> = Vec::new();
-    let mut auth = Auth::Pending;
-    let mut isid = [0u8; 6];
-    let mut cid: u16 = 0;
-    // The session a connection being added joins.
-    let mut joining: Option<Arc<Session>> = None;
-
-    loop {
-        let bhs = pdu::read_bhs(rd)?;
-        if bhs.opcode() != op::LOGIN_REQ {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("expected a login request, got {:?}", bhs)));
-        }
-        pdu::skip(rd, bhs.ahs_len())?;
-        let dlen = bhs.data_len();
-        if dlen > LOGIN_MAX_DATA {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "login data segment too long"));
-        }
-        let mut data = vec![0u8; dlen];
-        pdu::read_data(rd, &mut data)?;
-
-        let flags = bhs.flags();
-        let transit = flags & 0x80 != 0;
-        let cont = flags & 0x40 != 0;
-        let csg = (flags >> 2) & 0x3;
-        let nsg = flags & 0x3;
-
-        // Refuses the login with a status class and detail.
-        macro_rules! fail {
-            ($class:expr, $detail:expr) => {
-                return refuse(wr, &bhs, $class, $detail, stat_sn, cmd_sn, window)
-            };
-        }
-
-        if first {
-            cmd_sn = bhs.u32_at(24);
-            let version_min = bhs.u8_at(3);
-            if version_min > 0 {
-                fail!(0x02, 0x05); // unsupported version
-            }
-            isid.copy_from_slice(&bhs.0[8..14]);
-            cid = bhs.u16_at(20);
-            let tsih = bhs.u16_at(14);
-            if tsih != 0 {
-                // A connection being added to a session. Refusals: 0x06 too
-                // many connections, 0x0a session does not exist.
-                let found = target.session(tsih);
-                let verdict = match &found {
-                    None => Err((0x0a, "no such session open to more connections")),
-                    Some(s) => s.may_join(&isid, cid),
-                };
-                info!(
-                    "login adds connection {} to session TSIH {} (ISID {:02x?}): {}",
-                    cid,
-                    tsih,
-                    isid,
-                    verdict.map_or_else(|(_, why)| why, |()| "joining")
-                );
-                match verdict {
-                    Ok(()) => joining = found,
-                    Err((detail, _)) => fail!(0x02, detail),
-                }
-            }
-        }
-
-        text_accum.extend_from_slice(&data);
-        if cont {
-            // The initiator has more text for this stage: acknowledge and wait.
-            send_login_response(
-                wr,
-                LoginResponse {
-                    req: &bhs,
-                    flags: csg << 2,
-                    stat_sn,
-                    cmd_sns: login_cmd_sns(joining.as_deref(), cmd_sn, window),
-                    tsih: joining.as_ref().map_or(0, |s| s.tsih),
-                    status_class: 0,
-                    status_detail: 0,
-                },
-                &[],
-            )?;
-            stat_sn = stat_sn.wrapping_add(1);
-            first = false;
-            continue;
-        }
-        let pairs = text::parse(&text_accum);
-        text_accum.clear();
-
-        let mut resp: Vec<(String, String)> = Vec::new();
-        let mut auth_method: Option<String> = None;
-        let mut chap_keys: HashMap<String, String> = HashMap::new();
-        for (k, v) in pairs {
-            if k.starts_with("CHAP_") {
-                trace!("login key {}", k);
-                chap_keys.insert(k, v);
-                continue;
-            }
-            trace!("login key {}={}", k, v);
-            if k == "MaxConnections" && prefs.max_connections > 1 {
-                info!("login offers MaxConnections={} (this target allows {})", v, prefs.max_connections);
-            }
-            match k.as_str() {
-                "InitiatorName" => initiator = Some(v),
-                "InitiatorAlias" => {}
-                "SessionType" => {
-                    session_type = Some(match v.as_str() {
-                        "Normal" => SessionType::Normal,
-                        "Discovery" => SessionType::Discovery,
-                        _ => fail!(0x02, 0x09),
-                    })
-                }
-                "TargetName" => target_name = Some(v),
-                "AuthMethod" => auth_method = Some(v),
-                "TargetAlias" | "TargetAddress" | "TargetPortalGroupTag" => {}
-                _ => {
-                    if let Some(r) = params::negotiate(&mut params, prefs, &k, &v) {
-                        resp.push((k, r));
-                    }
-                }
-            }
-        }
-
-        if first && initiator.is_none() {
-            fail!(0x02, 0x07); // missing parameter
-        }
-        let stype = session_type.unwrap_or(SessionType::Normal);
-        if let Some(s) = &joining {
-            if first && (initiator.as_deref() != Some(s.initiator.as_str()) || stype != SessionType::Normal) {
-                info!("refusing the added connection: another initiator name or session type");
-                fail!(0x02, 0x0a); // session does not exist
-            }
-        }
-
-        // Authentication (RFC 7143, 12.1.3). With CHAP configured, normal
-        // sessions must pass it before leaving the security stage.
-        let chap = target.config.chap.as_ref();
-        let chap_required = chap.is_some() && stype == SessionType::Normal;
-        if csg == 0 {
-            if let Some(m) = auth_method {
-                let offered: Vec<&str> = m.split(',').map(str::trim).collect();
-                if chap.is_some() && auth == Auth::Pending && offered.contains(&"CHAP") {
-                    resp.push(("AuthMethod".into(), "CHAP".into()));
-                    auth = Auth::Chosen;
-                } else if !chap_required && offered.contains(&"None") {
-                    resp.push(("AuthMethod".into(), "None".into()));
-                    auth = Auth::Done;
-                } else {
-                    warn!("login from {} offers no usable authentication method ({})", who(&initiator), m);
-                    fail!(0x02, 0x01); // authentication failure
-                }
-            }
-            if let Some(a) = chap_keys.get("CHAP_A") {
-                if auth != Auth::Chosen || !a.split(',').any(|x| x.trim() == "5") {
-                    fail!(0x02, 0x01);
-                }
-                let mut c = [0u8; 17];
-                crate::random::fill(&mut c)?;
-                let challenge: [u8; 16] = c[1..].try_into().unwrap();
-                resp.push(("CHAP_A".into(), "5".into()));
-                resp.push(("CHAP_I".into(), c[0].to_string()));
-                resp.push(("CHAP_C".into(), crate::chap::encode_hex(&challenge)));
-                auth = Auth::Challenged { id: c[0], challenge };
-            }
-            if chap_keys.contains_key("CHAP_N") || chap_keys.contains_key("CHAP_R") {
-                let (Auth::Challenged { id, challenge }, Some(creds)) = (auth, chap) else {
-                    fail!(0x02, 0x01);
-                };
-                if chap_keys.contains_key("CHAP_I") || chap_keys.contains_key("CHAP_C") {
-                    warn!("login from {} asks for mutual CHAP, which is not supported", who(&initiator));
-                    fail!(0x02, 0x01);
-                }
-                let name = chap_keys.get("CHAP_N").map(String::as_str).unwrap_or("");
-                let expected = crate::chap::response(id, &creds.secret, &challenge);
-                let answer_ok = chap_keys
-                    .get("CHAP_R")
-                    .and_then(|r| crate::chap::decode_binary(r))
-                    .is_some_and(|r| crate::chap::same(&r, &expected));
-                if !answer_ok || !crate::chap::same(name.as_bytes(), creds.user.as_bytes()) {
-                    warn!("CHAP authentication failed for user {:?} from {}", name, who(&initiator));
-                    fail!(0x02, 0x01);
-                }
-                debug!("CHAP authentication succeeded for {:?}", name);
-                auth = Auth::Done;
-            }
-            if transit && auth == Auth::Pending && !chap_required {
-                auth = Auth::Done; // AuthMethod defaults to None
-            }
-        } else if auth != Auth::Done {
-            if chap_required {
-                warn!("login from {} skipped authentication", who(&initiator));
-                fail!(0x02, 0x01);
-            }
-            auth = Auth::Done;
-        }
-        if stype == SessionType::Normal {
-            match &target_name {
-                None if first => fail!(0x02, 0x07),
-                Some(n) if n != &target.config.iqn => {
-                    warn!("login for unknown target {}", n);
-                    fail!(0x02, 0x03); // not found
-                }
-                _ => {}
-            }
-            if !sent_tpgt {
-                resp.push(("TargetPortalGroupTag".into(), "1".into()));
-                sent_tpgt = true;
-            }
-            if !sent_alias {
-                if let Some(alias) = &target.config.alias {
-                    resp.push(("TargetAlias".into(), alias.clone()));
-                }
-                sent_alias = true;
-            }
-        }
-        if csg == 1 && !sent_mrdsl {
-            resp.push(("MaxRecvDataSegmentLength".into(), prefs.max_recv_data_segment_length.to_string()));
-            sent_mrdsl = true;
-        }
-
-        let (resp_flags, done) = if transit {
-            match (csg, nsg) {
-                // Stay in the security stage until authentication is done.
-                (0, 1) | (0, 3) if auth != Auth::Done => (csg << 2, false),
-                (0, 1) | (0, 3) | (1, 3) => (0x80 | (csg << 2) | nsg, nsg == 3),
-                _ => fail!(0x02, 0x0b), // invalid during login
-            }
-        } else {
-            (csg << 2, false)
-        };
-        let tsih = match &joining {
-            Some(s) => s.tsih,
-            None if done => target.alloc_tsih(),
-            None => 0,
-        };
-        // At the end of the login, before the last response (after which
-        // the initiator may add connections), a connection being added takes
-        // a place in its session, and a new normal session replaces an open
-        // one of the same initiator and ISID (session reinstatement), then
-        // opens itself to more connections if it may have them.
-        let mut member = None;
-        if done {
-            match &joining {
-                Some(s) => {
-                    match s.join(target, cid) {
-                        Ok(m) => member = Some(m),
-                        Err(detail) => fail!(0x02, detail),
-                    }
-                    // The session's values, with what this connection declared.
-                    let declared = params.initiator_mrdsl;
-                    params = s.params.clone();
-                    params.initiator_mrdsl = declared;
-                }
-                None => {
-                    params.finalize();
-                    if stype == SessionType::Normal {
-                        let name = initiator.clone().unwrap_or_default();
-                        target.reinstate(&name, &isid);
-                        if params.max_connections > 1 {
-                            let seq = Seq::new(cmd_sn, window, true);
-                            member = Some(target.open_session(tsih, name, isid, params.clone(), seq, cid));
-                        }
-                    }
-                }
-            }
-        }
-        // A failure here drops `member`, which takes the connection out of
-        // its session.
-        send_login_response(
-            wr,
-            LoginResponse {
-                req: &bhs,
-                flags: resp_flags,
-                stat_sn,
-                cmd_sns: login_cmd_sns(joining.as_deref(), cmd_sn, window),
-                tsih,
-                status_class: 0,
-                status_detail: 0,
-            },
-            &text::encode(&resp),
-        )?;
-        stat_sn = stat_sn.wrapping_add(1);
-        first = false;
-
-        if done {
-            return Ok(Some(LoginResult {
-                session_type: stype,
-                params,
-                initiator: initiator.unwrap_or_default(),
-                stat_sn,
-                cmd_sn,
-                tsih,
-                cid,
-                joined: joining.is_some(),
-                member,
-            }));
-        }
-    }
-}
-
-fn refuse<W: Write>(
-    wr: &mut W,
-    req: &Bhs,
-    class: u8,
-    detail: u8,
-    stat_sn: u32,
-    cmd_sn: u32,
-    window: u32,
-) -> io::Result<Option<LoginResult>> {
-    warn!("login refused: status {:#04x}{:02x}", class, detail);
-    send_login_response(
-        wr,
-        LoginResponse {
-            req,
-            flags: 0,
-            stat_sn,
-            cmd_sns: login_cmd_sns(None, cmd_sn, window),
-            tsih: 0,
-            status_class: class,
-            status_detail: detail,
-        },
-        &[],
-    )?;
-    Ok(None)
-}
-
-/// One outstanding R2T: the data sequence it asked for.
-struct R2tSeq {
-    ttt: u32,
-    end: usize,
-    next_offset: usize,
-    next_data_sn: u32,
-}
-
-/// A command waiting for its Data-Out.
-///
-/// The data must arrive exactly in order: each sequence (the unsolicited
-/// one, and one per R2T) numbers its PDUs from DataSN 0 with contiguous
-/// buffer offsets. A PDU out of sequence fails the task (see `data_out`).
-struct Pending {
-    lun: u64,
-    cdb: [u8; 16],
-    edtl: usize,
-    buf: AlignedBuf,
-    received: usize,
-    /// True while unsolicited Data-Out may still arrive. R2Ts start only
-    /// after the unsolicited sequence has ended.
-    unsol_open: bool,
-    /// End of the unsolicited window (immediate data plus FirstBurstLength).
-    unsol_end: usize,
-    unsol_next_offset: usize,
-    unsol_next_data_sn: u32,
-    /// Offset up to which data has been sent unsolicited or requested.
-    next_r2t_offset: usize,
-    r2ts: Vec<R2tSeq>,
-    r2tsn: u32,
-    /// Set when a sequence error has doomed the task; it then only waits
-    /// for its outstanding data to end before reporting this sense.
-    failed: Option<Sense>,
-}
-
-/// Full feature phase, reading side.
-struct Ffp {
-    target: Arc<Target>,
-    running: Arc<Running>,
-    params: Params,
-    session_type: SessionType,
-    seq: Arc<Seq>,
-    pool: Arc<BufPool>,
-    tx: Tx,
-    pending: HashMap<u32, Pending>,
-    next_ttt: u32,
-    local: SocketAddr,
-    text_accum: Vec<u8>,
-    /// When the PDU being handled arrived (its header was read).
-    arrived: Instant,
-    flow: Arc<Mutex<Flow>>,
-    /// Set in a session that may have several connections.
-    mcs: Option<Mcs>,
-    /// The connection's direct reads, if it has them.
-    fast: Option<Arc<Fast>>,
-    /// Scratch space for the pieces of a direct read.
-    pieces: Vec<Piece>,
-}
-
-fn nanos(d: Duration) -> u64 {
-    d.as_nanos().min(u64::MAX as u128) as u64
-}
-
-fn protocol_error(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg.into())
-}
-
-impl Ffp {
-    fn run<R: Read>(&mut self, rd: &mut R) -> io::Result<()> {
-        loop {
-            // Ok only for a close between requests, where nothing is lost.
-            let Some(bhs) = pdu::next_bhs(rd)? else { return Ok(()) };
-            self.arrived = Instant::now();
-            if self.running.doomed.load(Ordering::Acquire) {
-                self.drop_doomed();
-            }
-            pdu::skip(rd, bhs.ahs_len())?;
-            let dlen = bhs.data_len();
-            if dlen > self.params.target_mrdsl as usize {
-                return Err(protocol_error(format!("data segment of {} bytes exceeds our limit", dlen)));
-            }
-            trace!("rx {:?}", bhs);
-            match bhs.opcode() {
-                op::SCSI_CMD => {
-                    self.note_command();
-                    self.scsi_cmd(&bhs, rd)?
-                }
-                op::DATA_OUT => self.data_out(&bhs, rd)?,
-                op::NOP_OUT => self.nop_out(&bhs, rd)?,
-                op::TEXT_REQ => self.text_req(&bhs, rd)?,
-                op::TMF_REQ => self.tmf(&bhs, rd)?,
-                op::LOGOUT_REQ => {
-                    if self.logout(&bhs, rd)? {
-                        return Ok(());
-                    }
-                }
-                op::SNACK_REQ => {
-                    pdu::skip_data(rd, dlen)?;
-                    self.reject(reject::COMMAND_NOT_SUPPORTED, &bhs);
-                }
-                other => {
-                    pdu::skip_data(rd, dlen)?;
-                    self.reject(reject::PROTOCOL_ERROR, &bhs);
-                    return Err(protocol_error(format!("unexpected opcode {:#04x}", other)));
-                }
-            }
-        }
-    }
-
+    /// The writer only goes away after an I/O error, which the reader then sees too.
     fn send(&self, out: Out) {
-        // The writer only goes away after an I/O error; the reader will see
-        // the same error on its next read.
         let _ = self.tx.send(out);
+        self.poke.poke();
     }
 
-    /// A SCSI command arrived. If the connection had nothing to work on,
-    /// counts the pause since its last response went out.
-    fn note_command(&self) {
-        let w = &self.target.counters.wire;
-        w.scsi_pdus.fetch_add(1, Ordering::Relaxed);
-        let mut f = lock(&self.flow);
-        if f.busy == 0 {
-            if let Some(since) = f.idle_since.take() {
-                w.idle.record(self.arrived.saturating_duration_since(since));
-            }
-        }
+    fn pdu(&self, header: Bhs, data: Vec<u8>) {
+        self.send(Out::Pdu { header, data, close: false });
     }
+}
 
-    fn reject(&self, reason: u8, bhs: &Bhs) {
-        debug!("rejecting {:?} with reason {:#04x}", bhs, reason);
-        self.send(Out::Reject { reason, header: bhs.0 });
-    }
+/// What a connection's reader, its writer and its commands on the pools share.
+struct Conn {
+    target: Arc<Target>,
+    pool: BufPool,
+    running: Arc<Running>,
+    seq: Arc<Seq>,
+    flow: Mutex<Flow>,
+    fast: Option<Arc<Fast>>,
+}
 
-    /// Checks the CmdSN of a request and advances ExpCmdSN for a
-    /// non-immediate one. The request must be silently ignored when its
-    /// CmdSN lies outside [ExpCmdSN, MaxCmdSN] (RFC 7143, 4.2.2.1) or, in a
-    /// session of several connections, has arrived already. Immediate
-    /// requests are always taken.
-    fn cmd_sn(&self, bhs: &Bhs) -> Sn {
-        if bhs.is_immediate() {
-            return Sn::Take;
-        }
-        let cmd_sn = bhs.u32_at(24);
-        let sn = self.seq.accept(cmd_sn);
-        if sn == Sn::Ignore {
-            debug!(
-                "ignoring {:?}: CmdSN {} outside window {}..+{} or received already",
-                bhs,
-                cmd_sn,
-                self.seq.exp(),
-                self.seq.window()
-            );
-        }
-        sn
-    }
-
-    /// [`Ffp::cmd_sn`] for requests that are not tasks, which task
-    /// management does not abort.
-    fn accept_cmd_sn(&self, bhs: &Bhs) -> bool {
-        self.cmd_sn(bhs) != Sn::Ignore
-    }
-
-    /// Drops the writes waiting for Data-Out that task management on
-    /// another connection of the session aborted.
-    fn drop_doomed(&mut self) {
-        let doomed: Vec<u32> = {
-            let mut tasks = self.running.lock();
-            self.running.doomed.store(false, Ordering::Release);
-            tasks.doomed.drain().collect()
+impl Conn {
+    fn execute(&self, task: Task, dout: &[u8], fail: Option<Sense>) -> Response {
+        let lu = &self.target.lun;
+        let mut din = if task.is_read { self.pool.take(task.edtl as usize) } else { AlignedBuf::new() };
+        let outcome = match fail {
+            Some(sense) => Outcome::check(sense),
+            None => lu.execute(pdu::decode_lun(task.lun), &task.cdb, dout, &mut din),
         };
-        for itt in doomed {
-            if let Some(p) = self.pending.remove(&itt) {
-                debug!("dropping ITT {:#x}: aborted by task management on another connection", itt);
-                self.pool.put(p.buf);
-            }
+        let good = outcome.status == status::GOOD;
+        if !good {
+            debug!("command {:02x?} -> status {:#04x} sense {:?}", &task.cdb[..10], outcome.status, outcome.sense);
         }
-    }
-
-    fn alloc_ttt(&mut self) -> u32 {
-        let t = self.next_ttt;
-        self.next_ttt = self.next_ttt.wrapping_add(1);
-        if self.next_ttt == RESERVED_TAG {
-            self.next_ttt = 1;
-        }
-        t
-    }
-
-    fn scsi_cmd<R: Read>(&mut self, bhs: &Bhs, rd: &mut R) -> io::Result<()> {
-        let imm = bhs.data_len();
-        if self.session_type == SessionType::Discovery {
-            pdu::skip_data(rd, imm)?;
-            self.reject(reject::PROTOCOL_ERROR, bhs);
-            return Ok(());
-        }
-        match self.cmd_sn(bhs) {
-            Sn::Take => {}
-            Sn::Ignore => return pdu::skip_data(rd, imm),
-            Sn::Aborted => {
-                debug!("dropping ITT {:#x}: task management aborted it before it arrived", bhs.itt());
-                return pdu::skip_data(rd, imm);
-            }
-        }
-        let itt = bhs.itt();
-        let lun = bhs.lun();
-        let flags = bhs.flags();
-        let (is_read, is_write, fin) = (flags & 0x40 != 0, flags & 0x20 != 0, flags & 0x80 != 0);
-        let edtl = bhs.u32_at(20) as usize;
-        let mut cdb = [0u8; 16];
-        cdb.copy_from_slice(&bhs.0[32..48]);
-
-        if is_read && is_write {
-            pdu::skip_data(rd, imm)?;
-            self.complete(itt, lun, &cdb, AlignedBuf::new(), false, 0, Some(Sense::INVALID_FIELD_IN_CDB));
-            return Ok(());
-        }
-        if !is_write {
-            if imm > 0 {
-                pdu::skip_data(rd, imm)?;
-            }
-            self.complete(itt, lun, &cdb, AlignedBuf::new(), is_read, edtl as u32, None);
-            return Ok(());
-        }
-        if imm > edtl {
-            pdu::skip_data(rd, imm)?;
-            self.reject(reject::PROTOCOL_ERROR, bhs);
-            return Ok(());
-        }
-        if edtl > self.target.max_edtl() {
-            // Larger than anything a valid command may carry.
-            pdu::skip_data(rd, imm)?;
-            self.reject(reject::PROTOCOL_ERROR, bhs);
-            return Ok(());
-        }
-        if self.pending.contains_key(&itt) || self.running.lock().running.contains_key(&itt) {
-            // ITTs must be unique among the tasks in flight.
-            pdu::skip_data(rd, imm)?;
-            return Err(protocol_error(format!("ITT {:#x} is already in use", itt)));
-        }
-        if self.mcs.is_some() {
-            // Task management on another connection looks for it here.
-            self.running.lock().waiting.insert(itt);
-        }
-        // Not zeroed: the task runs only once Data-Out has filled all of it.
-        let mut buf = self.pool.take(edtl);
-        pdu::read_data(rd, &mut buf[..imm])?;
-        // Unsolicited Data-Out may follow unless the F bit says otherwise, or
-        // InitialR2T forbids it, or the immediate data already used up the
-        // first burst.
-        let unsol_end =
-            if self.params.initial_r2t { imm } else { (self.params.first_burst_length as usize).min(edtl).max(imm) };
-        let unsol_open = !fin && imm < unsol_end;
-        let mut p = Pending {
-            lun,
-            cdb,
-            edtl,
-            buf,
-            received: imm,
-            unsol_open,
-            unsol_end,
-            unsol_next_offset: imm,
-            unsol_next_data_sn: 0,
-            next_r2t_offset: imm,
-            r2ts: Vec::new(),
-            r2tsn: 0,
-            failed: None,
+        let moved = match (task.is_read, good) {
+            (true, true) => din.len(),
+            (true, false) => 0,
+            (false, _) => lu.expected_data_out(&task.cdb).unwrap_or(task.edtl as usize),
         };
-        if p.received == p.edtl {
-            self.finish_write(itt, p);
-        } else {
-            self.issue_r2ts(itt, &mut p);
-            self.pending.insert(itt, p);
-        }
-        Ok(())
+        task.respond(outcome, din, moved)
     }
 
-    /// Asks for more data, up to MaxOutstandingR2T sequences at a time, once
-    /// the unsolicited data has ended.
-    fn issue_r2ts(&mut self, itt: u32, p: &mut Pending) {
-        if p.unsol_open || p.failed.is_some() {
-            return;
-        }
-        while (p.r2ts.len() as u32) < self.params.max_outstanding_r2t && p.next_r2t_offset < p.edtl {
-            let len = (self.params.max_burst_length as usize).min(p.edtl - p.next_r2t_offset);
-            let ttt = self.alloc_ttt();
-            self.send(Out::R2t {
-                itt,
-                lun: p.lun,
-                ttt,
-                r2tsn: p.r2tsn,
-                offset: p.next_r2t_offset as u32,
-                len: len as u32,
-            });
-            p.r2ts.push(R2tSeq { ttt, end: p.next_r2t_offset + len, next_offset: p.next_r2t_offset, next_data_sn: 0 });
-            p.r2tsn += 1;
-            p.next_r2t_offset += len;
-        }
-    }
-
-    fn data_out<R: Read>(&mut self, bhs: &Bhs, rd: &mut R) -> io::Result<()> {
-        let itt = bhs.itt();
-        let ttt = bhs.u32_at(20);
-        let data_sn = bhs.u32_at(36);
-        let offset = bhs.u32_at(40) as usize;
-        let len = bhs.data_len();
-        let fin = bhs.flags() & 0x80 != 0;
-        let Some(mut p) = self.pending.remove(&itt) else {
-            // Usually a task that was just aborted.
-            debug!("Data-Out for unknown task {:#x}", itt);
-            return pdu::skip_data(rd, len);
-        };
-        let end = offset.saturating_add(len);
-        let r2t = if ttt == RESERVED_TAG {
-            None
-        } else {
-            match p.r2ts.iter().position(|r| r.ttt == ttt) {
-                Some(i) => Some(i),
-                None => {
-                    // Nothing ties this PDU to a sequence, so there is no way
-                    // to tell when the task's data ends.
-                    pdu::skip_data(rd, len)?;
-                    self.pool.put(p.buf);
-                    return Err(protocol_error(format!(
-                        "Data-Out with unknown Target Transfer Tag {:#x} for ITT {:#x}",
-                        ttt, itt
-                    )));
-                }
-            }
-        };
-        // A PDU out of sequence implies a lost one (RFC 7143, 7.8). Without
-        // recovery R2Ts (ERL 0) the task ends with CHECK CONDITION once all
-        // of its data sequences have ended (7.7, option b); the session stays.
-        let fault = match r2t {
-            None if !p.unsol_open || end > p.unsol_end => Some(Sense::UNEXPECTED_UNSOLICITED_DATA),
-            None if data_sn != p.unsol_next_data_sn || offset != p.unsol_next_offset => {
-                Some(Sense::PROTOCOL_SERVICE_CRC_ERROR)
-            }
-            Some(i) => {
-                let r = &p.r2ts[i];
-                if data_sn != r.next_data_sn || offset != r.next_offset || end > r.end || (fin && end != r.end) {
-                    Some(Sense::PROTOCOL_SERVICE_CRC_ERROR)
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-        match fault {
-            Some(sense) => {
-                debug!(
-                    "Data-Out out of sequence (ITT {:#x}, TTT {:#x}, DataSN {}, offset {}, length {}): failing the task",
-                    itt, ttt, data_sn, offset, len
-                );
-                pdu::skip_data(rd, len)?;
-                p.failed.get_or_insert(sense);
-            }
-            None if p.failed.is_some() => pdu::skip_data(rd, len)?,
-            None => {
-                pdu::read_data(rd, &mut p.buf[offset..end])?;
-                p.received += len;
-            }
-        }
-        // Track where each sequence stands, also for a failed task.
-        match r2t {
-            None if p.unsol_open => {
-                p.unsol_next_offset = end;
-                p.unsol_next_data_sn = data_sn.wrapping_add(1);
-                if fin || (p.failed.is_none() && end == p.unsol_end) {
-                    p.unsol_open = false;
-                    p.next_r2t_offset = end.min(p.edtl);
-                }
-            }
-            None => {}
-            Some(i) => {
-                p.r2ts[i].next_offset = end;
-                p.r2ts[i].next_data_sn = data_sn.wrapping_add(1);
-                if fin {
-                    p.r2ts.swap_remove(i);
-                }
-            }
-        }
-        if let Some(sense) = p.failed {
-            if !p.unsol_open && p.r2ts.is_empty() {
-                self.pool.put(p.buf);
-                self.complete(itt, p.lun, &p.cdb, AlignedBuf::new(), false, p.edtl as u32, Some(sense));
-            } else {
-                self.pending.insert(itt, p);
-            }
-        } else if p.received >= p.edtl {
-            self.finish_write(itt, p);
-        } else {
-            self.issue_r2ts(itt, &mut p);
-            self.pending.insert(itt, p);
-        }
-        Ok(())
-    }
-
-    fn finish_write(&mut self, itt: u32, p: Pending) {
-        self.complete(itt, p.lun, &p.cdb, p.buf, false, p.edtl as u32, None);
-    }
-
-    /// Runs a command whose Data-Out (if any) is complete and queues its
-    /// response. Media commands go to the worker pools (reads to their own);
-    /// the rest, which only touch memory, run here.
-    #[allow(clippy::too_many_arguments)]
-    fn complete(
-        &mut self,
-        itt: u32,
-        lun: u64,
-        cdb: &[u8; 16],
-        dout: AlignedBuf,
-        is_read: bool,
-        edtl: u32,
-        fail: Option<Sense>,
-    ) {
-        let on_pool = fail.is_none() && runs_on_pool(cdb[0]) && self.target.workers.is_some();
-        if self.mcs.is_some() {
-            let mut tasks = self.running.lock();
-            tasks.waiting.remove(&itt);
-            if tasks.doomed.remove(&itt) {
-                // Aborted by another connection while it waited for its data.
-                drop(tasks);
-                debug!("dropping ITT {:#x}: aborted by task management on another connection", itt);
-                self.pool.put(dout);
-                return;
-            }
-            if on_pool {
-                tasks.running.insert(itt, false);
-            }
-        } else if on_pool {
-            self.running.lock().running.insert(itt, false);
-        }
-        // Every call from here ends in one SCSI response, sent by the writer
-        // or dropped for an aborted task; both take the command off `busy`.
-        lock(&self.flow).busy += 1;
-        let ready = self.arrived;
-        if !on_pool {
-            let out = execute(&self.target, &self.pool, itt, lun, cdb, &dout, is_read, edtl, fail, ready);
-            self.pool.put(dout);
-            self.send(out);
-            return;
-        }
-        self.seq.running.fetch_add(1, Ordering::AcqRel);
-        let reads = reads_medium(cdb[0]);
-        if let (true, true, Some(fast)) = (reads, is_read, &self.fast) {
-            let max = self.target.config.direct_max;
-            if max > 0 && fast.jobs() >= max {
-                // This connection's threads have enough to do: the
-                // workers read in parallel.
-                self.target.counters.direct_full.fetch_add(1, Ordering::Relaxed);
-            } else if fast.start(&self.target, &self.pool, itt, lun, cdb, edtl, ready, &mut self.pieces) {
-                return;
-            }
-        }
-        let books = Books {
-            target: self.target.clone(),
-            pool: self.pool.clone(),
-            running: self.running.clone(),
-            seq: self.seq.clone(),
-            flow: self.flow.clone(),
-        };
-        let (tx, cdb) = (self.tx.clone(), *cdb);
-        let workers = if reads { &self.target.readers } else { &self.target.workers };
-        let workers = workers.as_ref().expect("checked above");
+    /// Runs a command registered as running on the pool for its kind, then hands `deliver` its response,
+    /// as [`Conn::finish`] does.
+    fn spawn(self: &Arc<Self>, task: Task, dout: AlignedBuf, deliver: impl FnOnce(Option<Response>) + Send + 'static) {
+        let reads = reads_medium(task.cdb[0]);
+        let pool = if reads { &self.target.readers } else { &self.target.workers };
+        let conn = self.clone();
         let handed = Instant::now();
-        workers.spawn(move || {
-            let started = Instant::now();
-            let out = run_command(&books.target, &books.pool, itt, lun, &cdb, &dout, is_read, edtl, ready);
-            books.pool.put(dout);
-            let c = &books.target.counters;
-            let queued = nanos(started - handed);
+        pool.as_ref().expect("the target has worker pools").spawn(move || {
+            let queued = nanos(handed.elapsed());
+            let run = || conn.execute(task, &dout, None);
+            let response = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+                crate::error!("command {:02x?} panicked", &task.cdb[..10]);
+                let moved = if task.is_read { 0 } else { task.edtl as usize };
+                task.respond(Outcome::check(Sense::INTERNAL_TARGET_FAILURE), AlignedBuf::new(), moved)
+            });
+            conn.pool.put(dout);
+            let c = &conn.target.counters;
             c.commands.fetch_add(1, Ordering::Relaxed);
             c.queued_ns.fetch_add(queued, Ordering::Relaxed);
             c.command_ns.fetch_add(nanos(handed.elapsed()), Ordering::Relaxed);
@@ -1316,244 +217,35 @@ impl Ffp {
                 c.reads.fetch_add(1, Ordering::Relaxed);
                 c.read_queued_ns.fetch_add(queued, Ordering::Relaxed);
             }
-            let (out, fences) = books.finish(itt, out);
-            if let Some(out) = out {
-                let _ = tx.send(out);
-            }
-            // Task management responses that waited for this command last.
-            for fence in fences {
-                fence.release();
-            }
+            conn.finish(response, deliver);
         });
     }
 
-    fn nop_out<R: Read>(&mut self, bhs: &Bhs, rd: &mut R) -> io::Result<()> {
-        let mut data = vec![0u8; bhs.data_len()];
-        pdu::read_data(rd, &mut data)?;
-        let itt = bhs.itt();
-        if itt == RESERVED_TAG {
-            // The answer to a NOP-In, or a ping that wants no reply.
-            return Ok(());
-        }
-        if !self.accept_cmd_sn(bhs) {
-            return Ok(());
-        }
-        self.send(Out::NopIn { itt, lun: bhs.lun(), data });
-        Ok(())
-    }
-
-    fn text_req<R: Read>(&mut self, bhs: &Bhs, rd: &mut R) -> io::Result<()> {
-        let mut data = vec![0u8; bhs.data_len()];
-        pdu::read_data(rd, &mut data)?;
-        if !self.accept_cmd_sn(bhs) {
-            return Ok(());
-        }
-        let itt = bhs.itt();
-        self.text_accum.extend_from_slice(&data);
-        if bhs.flags() & 0x40 != 0 {
-            let ttt = self.alloc_ttt();
-            self.send(Out::Text { itt, ttt, fin: false, data: Vec::new() });
-            return Ok(());
-        }
-        let pairs = text::parse(&self.text_accum);
-        self.text_accum.clear();
-        let iqn = &self.target.config.iqn;
-        let mut resp: Vec<(String, String)> = Vec::new();
-        for (k, v) in pairs {
-            if k == "SendTargets" {
-                let wanted = v == "All" || &v == iqn || (v.is_empty() && self.session_type == SessionType::Normal);
-                if wanted {
-                    resp.push(("TargetName".into(), iqn.clone()));
-                    let addr = match self.local {
-                        SocketAddr::V4(a) => format!("{}:{},1", a.ip(), a.port()),
-                        SocketAddr::V6(a) => format!("[{}]:{},1", a.ip(), a.port()),
-                    };
-                    resp.push(("TargetAddress".into(), addr));
-                }
-            } else {
-                resp.push((k, "NotUnderstood".into()));
-            }
-        }
-        self.send(Out::Text { itt, ttt: RESERVED_TAG, fin: true, data: text::encode(&resp) });
-        Ok(())
-    }
-
-    fn tmf<R: Read>(&mut self, bhs: &Bhs, rd: &mut R) -> io::Result<()> {
-        pdu::skip_data(rd, bhs.data_len())?;
-        if !self.accept_cmd_sn(bhs) {
-            return Ok(());
-        }
-        let function = bhs.flags() & 0x7f;
-        let lun_ok = pdu::decode_lun(bhs.lun()) == Some(0);
-        let itt = bhs.itt();
-        // TARGET COLD RESET: like a warm reset, then the connection closes
-        // after the response (and, in a session of several connections, the
-        // session ends).
-        let close = function == 7;
-        // A response that waits for aborted commands goes out, on this
-        // connection, once the last of them has finished.
-        let tx = self.tx.clone();
-        let fence = Fence::new(move || {
-            let _ = tx.send(Out::Tmf { itt, response: 0, close });
-        });
-        let response = match function {
-            1 => self.abort_task(bhs, &fence),
-            // ABORT TASK SET, CLEAR TASK SET, LOGICAL UNIT RESET.
-            2 | 4 | 5 if !lun_ok => Some(2),
-            2 | 4 | 5 | 6 | 7 => {
-                // A cold reset ends the session, so the commands still on
-                // their way would never come: it does not wait for them
-                // (which RFC 7143, 4.2.3.3, allows for target resets).
-                self.abort_all(bhs, &fence, function != 7);
-                (!fence.waits()).then_some(0)
-            }
-            8 => Some(4), // task reassignment needs ErrorRecoveryLevel 2
-            _ => Some(5), // CLEAR ACA (no ACA support) and anything unknown
-        };
-        match response {
-            None => {
-                info!("task management function {}: response once the commands it aborted have finished", function);
-                fence.release();
-            }
-            Some(response) => {
-                info!("task management function {} -> response {}", function, response);
-                self.send(Out::Tmf { itt, response, close });
-            }
-        }
-        if let (true, Some(m)) = (close, &self.mcs) {
-            m.session.end(Some(m.id), "target cold reset");
-        }
-        Ok(())
-    }
-
-    /// ABORT TASK (RFC 7143, 11.5.1). Commands run to completion as they
-    /// arrive, so only writes still waiting for Data-Out can be stopped; an
-    /// aborted task gets no SCSI Response. In a session of several
-    /// connections the task may be on any of them. Returns the response,
-    /// or `None` if `fence` waits for the task to finish.
-    fn abort_task(&mut self, bhs: &Bhs, fence: &Arc<Fence>) -> Option<u8> {
-        let rtt = bhs.u32_at(20);
-        if let Some(p) = self.pending.remove(&rtt) {
-            self.running.lock().waiting.remove(&rtt);
-            self.pool.put(p.buf);
-            return Some(0);
-        }
-        // Running on the pool: it cannot be stopped, but its response can be
-        // dropped. Answer once it has finished.
-        if self.running.lock().abort([rtt], fence) {
-            return None;
-        }
-        if let Some(m) = &self.mcs {
-            for other in m.session.others(m.id) {
-                let mut tasks = other.lock();
-                if tasks.abort([rtt], fence) {
-                    return None;
-                }
-                if tasks.waiting.remove(&rtt) {
-                    // Waiting for its data: its connection drops it.
-                    tasks.doomed.insert(rtt);
-                    other.doomed.store(true, Ordering::Release);
-                    return Some(0);
-                }
-            }
-        }
-        // No such task. If its CmdSN is in the window and below this
-        // request's, the command never arrived: count it as received and
-        // report success. Otherwise it already finished.
-        let ref_cmd_sn = bhs.u32_at(32);
-        let in_window = self.seq.in_window(ref_cmd_sn);
-        let before_us = (ref_cmd_sn.wrapping_sub(bhs.u32_at(24)) as i32) < 0;
-        if !(in_window && before_us) {
-            return Some(1);
-        }
-        if self.seq.gaps() {
-            // With several connections it may still be on its way on another
-            // one; counted as received, it is ignored when it comes.
-            self.seq.accept(ref_cmd_sn);
-            return Some(0);
-        }
-        if ref_cmd_sn == self.seq.exp() {
-            self.seq.accept(ref_cmd_sn);
-        }
-        Some(0)
-    }
-
-    /// Aborts every task of the session: of this connection and, in a
-    /// session of several connections, of the others, along with (if
-    /// `missing`) the commands sent before this request that have not
-    /// arrived yet. `fence` waits for the commands still running, and for
-    /// those yet to arrive.
-    fn abort_all(&mut self, bhs: &Bhs, fence: &Arc<Fence>, missing: bool) {
-        for (_, p) in self.pending.drain() {
-            self.pool.put(p.buf);
-        }
-        {
+    /// Takes a running command off the books before `deliver` queues its response, as the initiator may
+    /// reuse the ITT once it sees that. `None`: task management aborted the command, and the response is
+    /// dropped. Then releases the task management responses that waited for this command last.
+    fn finish(&self, response: Response, deliver: impl FnOnce(Option<Response>)) {
+        let (aborted, fences) = {
             let mut tasks = self.running.lock();
-            tasks.waiting.clear();
-            tasks.doomed.clear();
-            let running: Vec<u32> = tasks.running.keys().copied().collect();
-            tasks.abort(running, fence);
-        }
-        if let Some(m) = &self.mcs {
-            for other in m.session.others(m.id) {
-                let mut tasks = other.lock();
-                if tasks.abort_all(fence) {
-                    other.doomed.store(true, Ordering::Release);
-                }
-            }
-            if missing {
-                self.seq.abort_below(bhs.u32_at(24), fence);
-            }
-        }
-    }
-
-    /// Returns true when the logout was accepted and this connection
-    /// closes.
-    fn logout<R: Read>(&mut self, bhs: &Bhs, rd: &mut R) -> io::Result<bool> {
-        pdu::skip_data(rd, bhs.data_len())?;
-        if !self.accept_cmd_sn(bhs) {
-            return Ok(false);
-        }
-        let reason = bhs.flags() & 0x7f;
-        let itt = bhs.itt();
-        debug!("logout, reason {}", reason);
-        let Some(m) = &self.mcs else {
-            let response = if reason == 2 { 2 } else { 0 };
-            self.send(Out::Logout { itt, response, close: true });
-            return Ok(true);
+            let finished = tasks.finished(response.task.itt);
+            self.seq.running.fetch_sub(1, Ordering::AcqRel);
+            finished
         };
-        let cid = bhs.u16_at(20);
-        let response = match reason {
-            // Close the session: this connection after the response, the
-            // others now.
-            0 => {
-                m.logged_out.store(true, Ordering::Release);
-                m.session.end(Some(m.id), "logout");
-                0
-            }
-            // Close this connection.
-            1 if cid == m.cid => {
-                m.logged_out.store(true, Ordering::Release);
-                0
-            }
-            // Close another connection; this one stays. 1: CID not found.
-            1 => {
-                let response = if m.session.close_connection(cid) { 0 } else { 1 };
-                self.send(Out::Logout { itt, response, close: false });
-                return Ok(false);
-            }
-            // Recovery needs ErrorRecoveryLevel 2; this connection closes,
-            // and with it the session.
-            _ => 2,
-        };
-        self.send(Out::Logout { itt, response, close: true });
-        Ok(true)
+        if aborted {
+            self.pool.put(response.data);
+            lock(&self.flow).done(1, Instant::now());
+            deliver(None);
+        } else {
+            deliver(Some(response));
+        }
+        for fence in fences {
+            fence.release();
+        }
     }
 }
 
-/// The media commands that only read. They run on workers of their own, so
-/// that a read never waits behind writes that wait for the device (a full
-/// write log holds writes for seconds).
+/// The media commands that only read. They have workers of their own, so that a read never waits behind
+/// writes that wait for the device: a full write log holds those for seconds.
 fn reads_medium(opcode: u8) -> bool {
     matches!(
         opcode,
@@ -1562,474 +254,1278 @@ fn reads_medium(opcode: u8) -> bool {
     )
 }
 
-/// Commands that may block on the device run on the worker pools.
+/// The commands that may block on the device.
 fn runs_on_pool(opcode: u8) -> bool {
-    matches!(
-        opcode,
-        0x08 | 0x28 | 0xa8 | 0x88 // READ
-            | 0x0a | 0x2a | 0xaa | 0x8a // WRITE
-            | 0x2e | 0xae | 0x8e // WRITE AND VERIFY
-            | 0x2f | 0xaf | 0x8f // VERIFY
-            | 0x35 | 0x91 // SYNCHRONIZE CACHE
-            | 0x42 // UNMAP
-    )
+    reads_medium(opcode)
+        || matches!(
+            opcode,
+            0x0a | 0x2a | 0xaa | 0x8a // WRITE
+                | 0x2e | 0xae | 0x8e // WRITE AND VERIFY
+                | 0x35 | 0x91 // SYNCHRONIZE CACHE
+                | 0x42 // UNMAP
+        )
 }
 
-/// Executes a command and builds its response.
-#[allow(clippy::too_many_arguments)]
-fn execute(
-    target: &Target,
-    pool: &BufPool,
-    itt: u32,
-    lun: u64,
-    cdb: &[u8; 16],
-    dout: &[u8],
-    is_read: bool,
-    edtl: u32,
-    fail: Option<Sense>,
-    ready: Instant,
-) -> Out {
-    let lu = &target.lun;
-    let mut din = if is_read { pool.take(edtl as usize) } else { AlignedBuf::new() };
-    let outcome = match fail {
-        Some(s) => Outcome::check(s),
-        None => lu.execute(pdu::decode_lun(lun), cdb, dout, &mut din),
-    };
-    if outcome.status != status::GOOD {
-        debug!("command {:02x?} -> status {:#04x} sense {:?}", &cdb[..10], outcome.status, outcome.sense);
+fn protocol_error(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// The socket as the reader sees it, with its read calls counted.
+struct Counted<'a>(&'a TcpStream, &'a Target);
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.1.counters.wire.socket_reads.fetch_add(1, Ordering::Relaxed);
+        self.0.read(buf)
     }
-    // Residuals for commands that carry Data-Out.
-    let mut residual = (0u8, 0u32);
-    if !is_read {
-        if let Some(expected) = lu.expected_data_out(cdb) {
-            let edtl = edtl as usize;
-            if edtl > expected {
-                residual = (0x02, (edtl - expected) as u32);
-            } else if edtl < expected {
-                residual = (0x04, (expected - edtl) as u32);
+}
+
+fn size_send_buffer(stream: &TcpStream, wanted: Option<usize>, peer: SocketAddr) {
+    if let Some(n) = wanted {
+        if let Err(e) = wire::set_send_buffer(stream, n) {
+            warn!("{peer}: cannot set the send buffer to {n} bytes: {e}");
+        }
+    }
+    let buffer = match wire::send_buffer(stream) {
+        Ok(n) => format!("{n} bytes"),
+        Err(e) => format!("unknown ({e})"),
+    };
+    let level = if wanted.is_some() { crate::logging::INFO } else { crate::logging::DEBUG };
+    crate::log_at!(level, "{peer}: TCP send buffer {buffer}");
+}
+
+fn direct_reads(target: &Target, session_type: SessionType, peer: SocketAddr) -> Option<Arc<Fast>> {
+    if !target.config.direct_reads || session_type != SessionType::Normal || target.readers.is_none() {
+        return None;
+    }
+    match Fast::open(target.lun.device())? {
+        Ok(fast) => {
+            debug!("{peer}: reads of cached data go straight to the cache file");
+            Some(Arc::new(fast))
+        }
+        Err(e) => {
+            warn!("{peer}: cannot open the cache file for direct reads; reads go through the worker pool: {e}");
+            None
+        }
+    }
+}
+
+/// Serves one connection until it logs out or disconnects.
+pub fn run(stream: TcpStream, target: Arc<Target>) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let local = stream.local_addr()?;
+    let peer = stream.peer_addr()?;
+    size_send_buffer(&stream, target.config.send_buffer, peer);
+    let mut rd = pdu::PduReader::new(Counted(&stream, &target), 256 * 1024);
+    let Some(login) = login(&mut rd, &mut &stream, &target)? else {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Ok(());
+    };
+    let LoginResult { session_type, params: p, initiator, stat_sn, cmd_sn, tsih, cid, joined, member } = login;
+    if joined {
+        info!(
+            "{}: connection {} joins session TSIH {} of {}, data segments {}/{}",
+            peer, cid, tsih, initiator, p.target_mrdsl, p.initiator_mrdsl
+        );
+    } else {
+        info!(
+            "{}: {:?} session from {} (TSIH {}), burst {}/{}, data segments {}/{}, InitialR2T {}, ImmediateData {}",
+            peer,
+            session_type,
+            initiator,
+            tsih,
+            p.first_burst_length,
+            p.max_burst_length,
+            p.target_mrdsl,
+            p.initiator_mrdsl,
+            p.initial_r2t,
+            p.immediate_data
+        );
+    }
+    let running = Arc::new(Running::default());
+    let seq = match &member {
+        None => Arc::new(Seq::new(cmd_sn, target.config.cmd_window, false)),
+        Some(m) => {
+            if !joined {
+                info!("{}: session TSIH {} may have {} connections", peer, tsih, p.max_connections);
+            }
+            if !m.attach(stream.try_clone()?, running.clone()) {
+                info!("{peer}: session TSIH {tsih} ended during the login");
+                let _ = stream.shutdown(Shutdown::Both);
+                return Ok(());
+            }
+            m.session().seq.clone()
+        }
+    };
+    let fast = direct_reads(&target, session_type, peer);
+    let conn = Arc::new(Conn {
+        target: target.clone(),
+        pool: BufPool::new(64, 32 * 1024 * 1024),
+        running,
+        seq,
+        flow: Mutex::default(),
+        fast: fast.clone(),
+    });
+    let (tx, rx) = mpsc::channel();
+    let tx = Tx { tx, poke: PokeOnDrop(fast) };
+    let writer = Writer {
+        w: SendQueue::new(stream.try_clone()?, target.config.send_chunk),
+        rx,
+        conn: conn.clone(),
+        stat_sn,
+        mrdsl: p.initiator_mrdsl as usize,
+        max_burst: p.max_burst_length as usize,
+        ready: Vec::new(),
+        direct: VecDeque::new(),
+        done: Vec::new(),
+    };
+    let writer = std::thread::Builder::new().name("iscsi-writer".into()).spawn(move || writer.run())?;
+    let mut reader = Reader {
+        conn: conn.clone(),
+        params: p,
+        session_type,
+        tx,
+        pending: HashMap::new(),
+        next_ttt: 1,
+        local,
+        text: Vec::new(),
+        arrived: Instant::now(),
+        member: member.as_ref(),
+        cid,
+        pieces: Vec::new(),
+    };
+    let res = reader.run(&mut rd);
+    if let Err(e) = &res {
+        debug!("{peer}: reader stopped: {e}");
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    // At ErrorRecoveryLevel 0 a connection that ends without a logout while it has tasks takes its session
+    // with it: the initiator then logs in again rather than wait for what was lost. This tells whether it
+    // closed between requests, with nothing waiting or running; the last responses may still be on their
+    // way, which is checked once the writer has finished.
+    let quiet = member.is_some() && res.is_ok() && {
+        reader.drop_doomed();
+        reader.pending.is_empty() && conn.running.lock().running.is_empty()
+    };
+    if let (Some(m), false) = (&member, quiet) {
+        m.end_unless_logged_out();
+    }
+    drop(reader); // with its sender, so that the writer finishes
+    match writer.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => debug!("{peer}: writer stopped: {e}"),
+        Err(_) => warn!("{peer}: writer thread panicked"),
+    }
+    if let Some(fast) = &conn.fast {
+        // After a send error or a logout there may be direct reads in flight, which their buffers must outlive.
+        fast.drain(&conn);
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+    info!("{peer}: connection closed");
+    if let Some(m) = member {
+        if quiet && lock(&conn.flow).busy == 0 {
+            // Every response went out: the session goes on without this connection.
+            m.logged_out().store(true, Ordering::Release);
+        } else if quiet {
+            m.end_unless_logged_out();
+        }
+        // It keeps its place until its commands have finished, so that none changes the disk after a new
+        // session of the same initiator has started.
+        if !conn.running.wait_finished(DRAIN_WAIT) {
+            warn!("{}: commands still running after {} s; leaving the session anyway", peer, DRAIN_WAIT.as_secs());
+        }
+    }
+    if session_type == SessionType::Normal {
+        info!("{}: commands since the target started: {}", peer, target.lun.stats.summary());
+    }
+    res
+}
+
+/// Why a login ends early.
+enum Stop {
+    Io(io::Error),
+    /// The status detail of an initiator error (status class 2).
+    Refused(u8),
+}
+
+impl From<io::Error> for Stop {
+    fn from(e: io::Error) -> Stop {
+        Stop::Io(e)
+    }
+}
+
+const AUTHENTICATION_FAILURE: Stop = Stop::Refused(0x01);
+const TARGET_NOT_FOUND: Stop = Stop::Refused(0x03);
+const UNSUPPORTED_VERSION: Stop = Stop::Refused(0x05);
+const MISSING_PARAMETER: Stop = Stop::Refused(0x07);
+const SESSION_TYPE_NOT_SUPPORTED: Stop = Stop::Refused(0x09);
+const NO_SUCH_SESSION: Stop = Stop::Refused(0x0a);
+const INVALID_DURING_LOGIN: Stop = Stop::Refused(0x0b);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Auth {
+    Pending,
+    /// We chose CHAP, and the initiator has to offer its algorithms.
+    Chosen,
+    Challenged { id: u8, challenge: [u8; 16] },
+    /// Also when none is needed.
+    Done,
+}
+
+#[derive(Default)]
+struct LoginReply {
+    flags: u8,
+    tsih: u16,
+    data: Vec<u8>,
+    done: bool,
+    member: Option<Membership>,
+}
+
+struct Login<'a> {
+    target: &'a Arc<Target>,
+    params: Params,
+    /// Until the first response.
+    first: bool,
+    stat_sn: u32,
+    cmd_sn: u32,
+    initiator: Option<String>,
+    session_type: SessionType,
+    target_name: Option<String>,
+    text: Vec<u8>,
+    auth: Auth,
+    isid: [u8; 6],
+    cid: u16,
+    /// The session that the connection is being added to.
+    joining: Option<Arc<Session>>,
+    sent_portal_group: bool,
+    sent_mrdsl: bool,
+}
+
+/// Runs the login phase. `None`: the login was refused, and the initiator has been told.
+pub fn login<R: Read, W: Write>(rd: &mut R, wr: &mut W, target: &Arc<Target>) -> io::Result<Option<LoginResult>> {
+    let mut l = Login {
+        target,
+        params: Params::rfc_defaults(target.config.prefs.max_recv_data_segment_length),
+        first: true,
+        stat_sn: 1,
+        cmd_sn: 0,
+        initiator: None,
+        session_type: SessionType::Normal,
+        target_name: None,
+        text: Vec::new(),
+        auth: Auth::Pending,
+        isid: [0; 6],
+        cid: 0,
+        joining: None,
+        sent_portal_group: false,
+        sent_mrdsl: false,
+    };
+    loop {
+        let req = pdu::read_bhs(rd)?;
+        if req.opcode() != op::LOGIN_REQ {
+            return Err(protocol_error(format!("expected a login request, got {req:?}")));
+        }
+        pdu::skip(rd, req.ahs_len())?;
+        if req.data_len() > LOGIN_MAX_DATA {
+            return Err(protocol_error("login data segment too long"));
+        }
+        let mut data = vec![0; req.data_len()];
+        pdu::read_data(rd, &mut data)?;
+        let reply = match l.answer(&req, &data) {
+            Ok(reply) => reply,
+            Err(Stop::Io(e)) => return Err(e),
+            Err(Stop::Refused(detail)) => {
+                warn!("login refused: status {:#04x}{:02x}", 2, detail);
+                l.joining = None;
+                l.send(wr, &req, &LoginReply::default(), (2, detail))?;
+                return Ok(None);
+            }
+        };
+        // If this fails, dropping the reply's membership takes the connection out of its session.
+        l.send(wr, &req, &reply, (0, 0))?;
+        l.stat_sn = l.stat_sn.wrapping_add(1);
+        l.first = false;
+        if reply.done {
+            return Ok(Some(LoginResult {
+                session_type: l.session_type,
+                params: l.params,
+                initiator: l.initiator.unwrap_or_default(),
+                stat_sn: l.stat_sn,
+                cmd_sn: l.cmd_sn,
+                tsih: reply.tsih,
+                cid: l.cid,
+                joined: l.joining.is_some(),
+                member: reply.member,
+            }));
+        }
+    }
+}
+
+impl Login<'_> {
+    fn send<W: Write>(&self, wr: &mut W, req: &Bhs, reply: &LoginReply, status: (u8, u8)) -> io::Result<()> {
+        // A connection being added gets the session's numbers.
+        let (exp_cmd_sn, max_cmd_sn) = match &self.joining {
+            Some(s) => (s.seq.exp(), s.seq.max()),
+            None => (self.cmd_sn, self.cmd_sn.wrapping_add(self.target.config.cmd_window.saturating_sub(1))),
+        };
+        let mut h = Bhs::new(op::LOGIN_RSP);
+        h.set_flags(reply.flags);
+        h.set_data_len(reply.data.len());
+        h.0[8..14].copy_from_slice(&req.0[8..14]); // ISID
+        h.set_u16(14, reply.tsih);
+        h.set_itt(req.itt());
+        h.set_u32(24, self.stat_sn);
+        h.set_u32(28, exp_cmd_sn);
+        h.set_u32(32, max_cmd_sn);
+        h.set_u8(36, status.0);
+        h.set_u8(37, status.1);
+        pdu::write_pdu(wr, &h, &reply.data)?;
+        wr.flush()
+    }
+
+    fn who(&self) -> &str {
+        self.initiator.as_deref().unwrap_or("an initiator that sent no name")
+    }
+
+    fn answer(&mut self, req: &Bhs, data: &[u8]) -> Result<LoginReply, Stop> {
+        let (transit, more) = (req.flags() & 0x80 != 0, req.flags() & 0x40 != 0);
+        let (stage, next) = (req.flags() >> 2 & 3, req.flags() & 3);
+        if self.first {
+            self.start(req)?;
+        }
+        let tsih = self.joining.as_ref().map_or(0, |s| s.tsih);
+        let mut reply = LoginReply { flags: stage << 2, tsih, ..Default::default() };
+        self.text.extend_from_slice(data);
+        if more {
+            return Ok(reply);
+        }
+
+        let config = &self.target.config;
+        let mut auth_method = None;
+        let mut chap_keys = HashMap::new();
+        for (k, v) in text::parse(&std::mem::take(&mut self.text)) {
+            if k.starts_with("CHAP_") {
+                trace!("login key {k}");
+                chap_keys.insert(k, v);
+                continue;
+            }
+            trace!("login key {k}={v}");
+            if k == "MaxConnections" && config.prefs.max_connections > 1 {
+                info!("login offers MaxConnections={} (this target allows {})", v, config.prefs.max_connections);
+            }
+            match k.as_str() {
+                "InitiatorName" => self.initiator = Some(v),
+                "SessionType" => {
+                    self.session_type = match v.as_str() {
+                        "Normal" => SessionType::Normal,
+                        "Discovery" => SessionType::Discovery,
+                        _ => return Err(SESSION_TYPE_NOT_SUPPORTED),
+                    }
+                }
+                "TargetName" => self.target_name = Some(v),
+                "AuthMethod" => auth_method = Some(v),
+                "InitiatorAlias" | "TargetAlias" | "TargetAddress" | "TargetPortalGroupTag" => {}
+                _ => {
+                    if let Some(value) = params::negotiate(&mut self.params, &config.prefs, &k, &v) {
+                        reply.data.extend(text::encode(&[(k, value)]));
+                    }
+                }
+            }
+        }
+        if self.first && self.initiator.is_none() {
+            return Err(MISSING_PARAMETER);
+        }
+        let normal = self.session_type == SessionType::Normal;
+        if let (true, Some(s)) = (self.first, &self.joining) {
+            if self.initiator.as_ref() != Some(&s.initiator) || !normal {
+                info!("refusing the added connection: another initiator name or session type");
+                return Err(NO_SUCH_SESSION);
+            }
+        }
+        let chap_required = config.chap.is_some() && normal;
+        if stage == 0 {
+            self.authenticate(auth_method, &chap_keys, &mut reply.data)?;
+            if transit && self.auth == Auth::Pending && !chap_required {
+                self.auth = Auth::Done; // AuthMethod defaults to None
+            }
+        } else if self.auth != Auth::Done {
+            if chap_required {
+                warn!("login from {} skipped authentication", self.who());
+                return Err(AUTHENTICATION_FAILURE);
+            }
+            self.auth = Auth::Done;
+        }
+        if normal {
+            match &self.target_name {
+                None if self.first => return Err(MISSING_PARAMETER),
+                Some(name) if name != &config.iqn => {
+                    warn!("login for unknown target {name}");
+                    return Err(TARGET_NOT_FOUND);
+                }
+                _ => {}
+            }
+            if !std::mem::replace(&mut self.sent_portal_group, true) {
+                reply.data.extend(text::encode(&[("TargetPortalGroupTag", "1")]));
+                if let Some(alias) = &config.alias {
+                    reply.data.extend(text::encode(&[("TargetAlias", alias)]));
+                }
+            }
+        }
+        if stage == 1 && !std::mem::replace(&mut self.sent_mrdsl, true) {
+            let mrdsl = config.prefs.max_recv_data_segment_length.to_string();
+            reply.data.extend(text::encode(&[("MaxRecvDataSegmentLength", mrdsl)]));
+        }
+
+        if transit {
+            match (stage, next) {
+                // Stay in the security stage until the authentication is done.
+                (0, 1 | 3) if self.auth != Auth::Done => {}
+                (0, 1 | 3) | (1, 3) => {
+                    reply.flags |= 0x80 | next;
+                    reply.done = next == 3;
+                }
+                _ => return Err(INVALID_DURING_LOGIN),
+            }
+        }
+        if reply.done {
+            self.enter_session(&mut reply)?;
+        }
+        Ok(reply)
+    }
+
+    fn start(&mut self, req: &Bhs) -> Result<(), Stop> {
+        self.cmd_sn = req.u32_at(24);
+        if req.u8_at(3) > 0 {
+            return Err(UNSUPPORTED_VERSION); // the lowest the initiator speaks
+        }
+        self.isid.copy_from_slice(&req.0[8..14]);
+        self.cid = req.u16_at(20);
+        let tsih = req.u16_at(14);
+        if tsih == 0 {
+            return Ok(());
+        }
+        self.joining = self.target.session(tsih);
+        let verdict = match &self.joining {
+            None => Err((0x0a, "no such session open to more connections")),
+            Some(s) => s.may_join(&self.isid, self.cid),
+        };
+        let (cid, isid, why) = (self.cid, self.isid, verdict.map_or_else(|(_, why)| why, |()| "joining"));
+        info!("login adds connection {cid} to session TSIH {tsih} (ISID {isid:02x?}): {why}");
+        verdict.map_err(|(detail, _)| Stop::Refused(detail))
+    }
+
+    /// The security stage (RFC 7143, 12.1.3). With CHAP configured, normal sessions must pass it.
+    fn authenticate(
+        &mut self,
+        method: Option<String>,
+        keys: &HashMap<String, String>,
+        resp: &mut Vec<u8>,
+    ) -> Result<(), Stop> {
+        let creds = self.target.config.chap.as_ref();
+        if let Some(m) = method {
+            let offers = |method| m.split(',').any(|x| x.trim() == method);
+            let chosen = if creds.is_some() && self.auth == Auth::Pending && offers("CHAP") {
+                self.auth = Auth::Chosen;
+                "CHAP"
+            } else if (creds.is_none() || self.session_type != SessionType::Normal) && offers("None") {
+                self.auth = Auth::Done;
+                "None"
+            } else {
+                warn!("login from {} offers no usable authentication method ({})", self.who(), m);
+                return Err(AUTHENTICATION_FAILURE);
+            };
+            resp.extend(text::encode(&[("AuthMethod", chosen)]));
+        }
+        if let Some(algorithms) = keys.get("CHAP_A") {
+            // 5 is MD5.
+            if self.auth != Auth::Chosen || !algorithms.split(',').any(|x| x.trim() == "5") {
+                return Err(AUTHENTICATION_FAILURE);
+            }
+            let (mut id, mut challenge) = ([0], [0; 16]);
+            crate::random::fill(&mut id)?;
+            crate::random::fill(&mut challenge)?;
+            let [id] = id;
+            let (i, c) = (id.to_string(), chap::encode_hex(&challenge));
+            resp.extend(text::encode(&[("CHAP_A", "5"), ("CHAP_I", &i), ("CHAP_C", &c)]));
+            self.auth = Auth::Challenged { id, challenge };
+        }
+        let (name, answer) = (keys.get("CHAP_N"), keys.get("CHAP_R"));
+        if name.is_none() && answer.is_none() {
+            return Ok(());
+        }
+        let (Auth::Challenged { id, challenge }, Some(creds)) = (self.auth, creds) else {
+            return Err(AUTHENTICATION_FAILURE);
+        };
+        if keys.contains_key("CHAP_I") || keys.contains_key("CHAP_C") {
+            warn!("login from {} asks for mutual CHAP, which is not supported", self.who());
+            return Err(AUTHENTICATION_FAILURE);
+        }
+        let name = name.map_or("", String::as_str);
+        let expected = chap::response(id, &creds.secret, &challenge);
+        let answered = answer.and_then(|r| chap::decode_binary(r)).is_some_and(|r| chap::same(&r, &expected));
+        if !answered || !chap::same(name.as_bytes(), creds.user.as_bytes()) {
+            warn!("CHAP authentication failed for user {:?} from {}", name, self.who());
+            return Err(AUTHENTICATION_FAILURE);
+        }
+        debug!("CHAP authentication succeeded for {name:?}");
+        self.auth = Auth::Done;
+        Ok(())
+    }
+
+    /// Ends the login. This comes before the last response, after which the initiator may add connections.
+    fn enter_session(&mut self, reply: &mut LoginReply) -> Result<(), Stop> {
+        if let Some(s) = &self.joining {
+            reply.member = Some(s.join(self.target, self.cid).map_err(Stop::Refused)?);
+            // The session's values, but for what each connection declares.
+            self.params = Params { initiator_mrdsl: self.params.initiator_mrdsl, ..s.params.clone() };
+            return Ok(());
+        }
+        reply.tsih = self.target.alloc_tsih();
+        self.params.finalize();
+        if self.session_type == SessionType::Normal {
+            let name = self.initiator.clone().unwrap_or_default();
+            self.target.reinstate(&name, &self.isid);
+            if self.params.max_connections > 1 {
+                let seq = Seq::new(self.cmd_sn, self.target.config.cmd_window, true);
+                let params = self.params.clone();
+                reply.member = Some(self.target.open_session(reply.tsih, name, self.isid, params, seq, self.cid));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Data-Out PDUs with one tag: DataSN counts from 0 and the offsets are contiguous. At ErrorRecoveryLevel 0
+/// a PDU out of sequence, which implies a lost one, fails the task (RFC 7143, 7.8).
+struct DataSequence {
+    /// RESERVED_TAG for the unsolicited data.
+    ttt: u32,
+    next_offset: usize,
+    end: usize,
+    next_data_sn: u32,
+}
+
+/// A command waiting for its Data-Out.
+struct Pending {
+    task: Task,
+    buf: AlignedBuf,
+    received: usize,
+    /// Those still open: the unsolicited one, or, once that has ended, one per R2T.
+    sequences: Vec<DataSequence>,
+    /// Up to where the data has been sent unsolicited or asked for.
+    requested: usize,
+    r2tsn: u32,
+    /// What a task out of sequence reports once all its sequences have ended (RFC 7143, 7.7, option b).
+    failed: Option<Sense>,
+}
+
+/// The reading side of the full feature phase.
+struct Reader<'a> {
+    conn: Arc<Conn>,
+    params: Params,
+    session_type: SessionType,
+    tx: Tx,
+    pending: HashMap<u32, Pending>,
+    next_ttt: u32,
+    local: SocketAddr,
+    text: Vec<u8>,
+    /// When the header of the PDU being handled had been read.
+    arrived: Instant,
+    /// Set in a session that may have several connections.
+    member: Option<&'a Membership>,
+    cid: u16,
+    /// Scratch space for direct reads.
+    pieces: Vec<Piece>,
+}
+
+impl Reader<'_> {
+    /// Ok after a logout, or a close between requests.
+    fn run<R: Read>(&mut self, rd: &mut R) -> io::Result<()> {
+        while let Some(bhs) = pdu::next_bhs(rd)? {
+            self.arrived = Instant::now();
+            if self.conn.running.doomed.load(Ordering::Acquire) {
+                self.drop_doomed();
+            }
+            pdu::skip(rd, bhs.ahs_len())?;
+            let len = bhs.data_len();
+            if len > self.params.target_mrdsl as usize {
+                return Err(protocol_error(format!("data segment of {len} bytes exceeds our limit")));
+            }
+            trace!("rx {bhs:?}");
+            match bhs.opcode() {
+                op::SCSI_CMD => {
+                    self.note_command();
+                    self.scsi_cmd(&bhs, rd)?;
+                }
+                op::DATA_OUT => self.data_out(&bhs, rd)?,
+                _ => {
+                    let mut data = vec![0; len];
+                    pdu::read_data(rd, &mut data)?;
+                    if self.request(&bhs, data)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Handles what is neither a SCSI command nor its data. Returns whether the connection closes.
+    fn request(&mut self, bhs: &Bhs, data: Vec<u8>) -> io::Result<bool> {
+        let opcode = bhs.opcode();
+        if opcode == op::NOP_OUT && bhs.itt() == RESERVED_TAG {
+            return Ok(false); // the answer to a NOP-In, or a ping that wants no reply
+        }
+        let numbered = matches!(opcode, op::NOP_OUT | op::TEXT_REQ | op::TMF_REQ | op::LOGOUT_REQ);
+        if numbered && self.cmd_sn(bhs) == Sn::Ignore {
+            return Ok(false);
+        }
+        match opcode {
+            op::NOP_OUT => self.nop_out(bhs, data),
+            op::TEXT_REQ => self.text_req(bhs, &data),
+            op::TMF_REQ => self.tmf(bhs),
+            op::LOGOUT_REQ => return Ok(self.logout(bhs)),
+            op::SNACK_REQ => self.reject(reject::COMMAND_NOT_SUPPORTED, bhs),
+            other => {
+                self.reject(reject::PROTOCOL_ERROR, bhs);
+                return Err(protocol_error(format!("unexpected opcode {other:#04x}")));
+            }
+        }
+        Ok(false)
+    }
+
+    /// Counts the pause since the last response, if the connection had nothing to work on.
+    fn note_command(&self) {
+        let wire = &self.conn.target.counters.wire;
+        wire.scsi_pdus.fetch_add(1, Ordering::Relaxed);
+        let mut flow = lock(&self.conn.flow);
+        if flow.busy == 0 {
+            if let Some(since) = flow.idle_since.take() {
+                wire.idle.record(self.arrived.saturating_duration_since(since));
             }
         }
     }
-    scsi_out(itt, lun, outcome, din, is_read, edtl, residual, ready)
+
+    fn reject(&self, reason: u8, bhs: &Bhs) {
+        debug!("rejecting {bhs:?} with reason {reason:#04x}");
+        let mut h = final_pdu(op::REJECT, RESERVED_TAG);
+        h.set_u8(2, reason);
+        self.tx.pdu(h, bhs.0.to_vec());
+    }
+
+    /// Requests out of the CmdSN window are silently ignored (RFC 7143, 4.2.2.1); immediate ones never are.
+    fn cmd_sn(&self, bhs: &Bhs) -> Sn {
+        if bhs.is_immediate() {
+            return Sn::Take;
+        }
+        let (seq, cmd_sn) = (&self.conn.seq, bhs.u32_at(24));
+        let sn = seq.accept(cmd_sn);
+        if sn == Sn::Ignore {
+            let (exp, window) = (seq.exp(), seq.window());
+            debug!("ignoring {bhs:?}: CmdSN {cmd_sn} outside window {exp}..+{window} or received already");
+        }
+        sn
+    }
+
+    /// Drops the waiting writes that task management on another connection aborted.
+    fn drop_doomed(&mut self) {
+        let doomed = {
+            let mut tasks = self.conn.running.lock();
+            self.conn.running.doomed.store(false, Ordering::Release);
+            std::mem::take(&mut tasks.doomed)
+        };
+        for itt in doomed {
+            if let Some(p) = self.pending.remove(&itt) {
+                self.drop_aborted(itt, p.buf);
+            }
+        }
+    }
+
+    fn drop_aborted(&self, itt: u32, buf: AlignedBuf) {
+        debug!("dropping ITT {itt:#x}: aborted by task management on another connection");
+        self.conn.pool.put(buf);
+    }
+
+    fn alloc_ttt(&mut self) -> u32 {
+        let ttt = self.next_ttt;
+        self.next_ttt = if ttt + 1 == RESERVED_TAG { 1 } else { ttt + 1 };
+        ttt
+    }
+
+    fn scsi_cmd<R: Read>(&mut self, bhs: &Bhs, rd: &mut R) -> io::Result<()> {
+        let imm = bhs.data_len();
+        let itt = bhs.itt();
+        if self.session_type == SessionType::Discovery {
+            pdu::skip_data(rd, imm)?;
+            self.reject(reject::PROTOCOL_ERROR, bhs);
+            return Ok(());
+        }
+        let sn = self.cmd_sn(bhs);
+        if sn == Sn::Aborted {
+            debug!("dropping ITT {itt:#x}: task management aborted it before it arrived");
+        }
+        if sn != Sn::Take {
+            return pdu::skip_data(rd, imm);
+        }
+        let (fin, is_read, is_write) = (bhs.flags() & 0x80 != 0, bhs.flags() & 0x40 != 0, bhs.flags() & 0x20 != 0);
+        let edtl = bhs.u32_at(20);
+        let cdb = bhs.0[32..].try_into().unwrap();
+        let task = Task { itt, lun: bhs.lun(), cdb, is_read, edtl, ready: self.arrived };
+        if !is_write {
+            pdu::skip_data(rd, imm)?;
+            self.complete(task, AlignedBuf::new(), None);
+            return Ok(());
+        }
+        if is_read {
+            pdu::skip_data(rd, imm)?;
+            let task = Task { is_read: false, edtl: 0, ..task };
+            self.complete(task, AlignedBuf::new(), Some(Sense::INVALID_FIELD_IN_CDB));
+            return Ok(());
+        }
+        let edtl = edtl as usize;
+        if imm > edtl || edtl > self.conn.target.max_edtl() {
+            pdu::skip_data(rd, imm)?;
+            self.reject(reject::PROTOCOL_ERROR, bhs);
+            return Ok(());
+        }
+        if self.pending.contains_key(&itt) || self.conn.running.lock().running.contains_key(&itt) {
+            pdu::skip_data(rd, imm)?;
+            return Err(protocol_error(format!("ITT {itt:#x} is already in use")));
+        }
+        if self.member.is_some() {
+            // Where task management on another connection finds it.
+            self.conn.running.lock().waiting.insert(itt);
+        }
+        // Not zeroed: the command runs only once its data has filled the buffer.
+        let mut buf = self.conn.pool.take(edtl);
+        pdu::read_data(rd, &mut buf[..imm])?;
+        let mut p =
+            Pending { task, buf, received: imm, sequences: Vec::new(), requested: imm, r2tsn: 0, failed: None };
+        let burst_end = (self.params.first_burst_length as usize).min(edtl);
+        if !fin && !self.params.initial_r2t && imm < burst_end {
+            p.sequences.push(DataSequence { ttt: RESERVED_TAG, next_offset: imm, end: burst_end, next_data_sn: 0 });
+        }
+        self.advance(p);
+        Ok(())
+    }
+
+    /// Runs a write that has all its data, or asks for more once the unsolicited data has ended.
+    fn advance(&mut self, mut p: Pending) {
+        let edtl = p.task.edtl as usize;
+        let unsolicited = p.sequences.iter().any(|s| s.ttt == RESERVED_TAG);
+        match p.failed {
+            Some(_) if !p.sequences.is_empty() => {}
+            Some(sense) => {
+                self.conn.pool.put(p.buf);
+                return self.complete(p.task, AlignedBuf::new(), Some(sense));
+            }
+            None if p.received >= edtl => return self.complete(p.task, p.buf, None),
+            None if unsolicited => {}
+            None => {
+                while p.sequences.len() < self.params.max_outstanding_r2t as usize && p.requested < edtl {
+                    let len = (self.params.max_burst_length as usize).min(edtl - p.requested);
+                    let ttt = self.alloc_ttt();
+                    let mut h = final_pdu(op::R2T, p.task.itt);
+                    h.set_lun(p.task.lun);
+                    h.set_u32(20, ttt);
+                    h.set_u32(36, p.r2tsn);
+                    h.set_u32(40, p.requested as u32);
+                    h.set_u32(44, len as u32);
+                    self.tx.pdu(h, Vec::new());
+                    let (next_offset, end) = (p.requested, p.requested + len);
+                    p.sequences.push(DataSequence { ttt, next_offset, end, next_data_sn: 0 });
+                    p.r2tsn += 1;
+                    p.requested = end;
+                }
+            }
+        }
+        self.pending.insert(p.task.itt, p);
+    }
+
+    fn data_out<R: Read>(&mut self, bhs: &Bhs, rd: &mut R) -> io::Result<()> {
+        let (itt, ttt, data_sn) = (bhs.itt(), bhs.u32_at(20), bhs.u32_at(36));
+        let (offset, len) = (bhs.u32_at(40) as usize, bhs.data_len());
+        let fin = bhs.flags() & 0x80 != 0;
+        let Some(mut p) = self.pending.remove(&itt) else {
+            // Usually a task that was just aborted.
+            debug!("Data-Out for unknown task {itt:#x}");
+            return pdu::skip_data(rd, len);
+        };
+        let end = offset.saturating_add(len);
+        let unsolicited = ttt == RESERVED_TAG;
+        let sequence = p.sequences.iter().position(|s| s.ttt == ttt);
+        let fault = match sequence.map(|i| &p.sequences[i]) {
+            None if !unsolicited => {
+                // Without its sequence there is no telling when the task's data ends.
+                pdu::skip_data(rd, len)?;
+                self.conn.pool.put(p.buf);
+                return Err(protocol_error(format!(
+                    "Data-Out with unknown Target Transfer Tag {ttt:#x} for ITT {itt:#x}"
+                )));
+            }
+            None => Some(Sense::UNEXPECTED_UNSOLICITED_DATA),
+            Some(s) if unsolicited && end > s.end => Some(Sense::UNEXPECTED_UNSOLICITED_DATA),
+            Some(s) => {
+                let in_order = data_sn == s.next_data_sn && offset == s.next_offset;
+                let ends_well = unsolicited || (end <= s.end && (!fin || end == s.end));
+                (!in_order || !ends_well).then_some(Sense::PROTOCOL_SERVICE_CRC_ERROR)
+            }
+        };
+        if let Some(sense) = fault {
+            debug!(
+                "Data-Out out of sequence (ITT {itt:#x}, TTT {ttt:#x}, DataSN {data_sn}, offset {offset}, \
+                 length {len}): failing the task"
+            );
+            p.failed.get_or_insert(sense);
+        }
+        if p.failed.is_some() {
+            pdu::skip_data(rd, len)?;
+        } else {
+            pdu::read_data(rd, &mut p.buf[offset..end])?;
+            p.received += len;
+        }
+        // Also for a failed task, which ends with its sequences.
+        if let Some(i) = sequence {
+            let s = &mut p.sequences[i];
+            s.next_offset = end;
+            s.next_data_sn = data_sn.wrapping_add(1);
+            if fin || (unsolicited && p.failed.is_none() && end == s.end) {
+                p.sequences.swap_remove(i);
+                if unsolicited {
+                    p.requested = end.min(p.task.edtl as usize);
+                }
+            }
+        }
+        self.advance(p);
+        Ok(())
+    }
+
+    /// Runs a command that has all its data, or fails it with `fail`. Those that may block on the device go
+    /// to the pools.
+    fn complete(&mut self, task: Task, dout: AlignedBuf, fail: Option<Sense>) {
+        let (conn, itt) = (&self.conn, task.itt);
+        let on_pool = fail.is_none() && runs_on_pool(task.cdb[0]) && conn.target.workers.is_some();
+        if self.member.is_some() || on_pool {
+            let mut tasks = conn.running.lock();
+            tasks.waiting.remove(&itt);
+            if tasks.doomed.remove(&itt) {
+                drop(tasks);
+                return self.drop_aborted(itt, dout);
+            }
+            if on_pool {
+                tasks.running.insert(itt, false);
+            }
+        }
+        // From here on there is one response, sent or dropped, which takes the command off again.
+        lock(&conn.flow).busy += 1;
+        let task = Task { ready: self.arrived, ..task };
+        if !on_pool {
+            let response = conn.execute(task, &dout, fail);
+            conn.pool.put(dout);
+            return self.tx.send(Out::Scsi(response));
+        }
+        conn.seq.running.fetch_add(1, Ordering::AcqRel);
+        if let (true, Some(fast)) = (task.is_read, &conn.fast) {
+            let max = conn.target.config.direct_max;
+            if max == 0 || fast.jobs() < max {
+                if fast.start(conn, task, &mut self.pieces) {
+                    return;
+                }
+            } else if reads_medium(task.cdb[0]) {
+                // This connection's threads have enough to do: the workers read in parallel.
+                conn.target.counters.direct_full.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let tx = self.tx.clone();
+        conn.spawn(task, dout, move |response| {
+            if let Some(r) = response {
+                tx.send(Out::Scsi(r));
+            }
+        });
+    }
+
+    fn nop_out(&self, bhs: &Bhs, mut data: Vec<u8>) {
+        let mut h = final_pdu(op::NOP_IN, bhs.itt());
+        h.set_lun(bhs.lun());
+        h.set_u32(20, RESERVED_TAG);
+        data.truncate(self.params.initiator_mrdsl as usize);
+        self.tx.pdu(h, data);
+    }
+
+    fn text_req(&mut self, bhs: &Bhs, data: &[u8]) {
+        let mut h = final_pdu(op::TEXT_RSP, bhs.itt());
+        self.text.extend_from_slice(data);
+        if bhs.flags() & 0x40 != 0 {
+            // More text follows.
+            h.set_flags(0);
+            h.set_u32(20, self.alloc_ttt());
+            return self.tx.pdu(h, Vec::new());
+        }
+        h.set_u32(20, RESERVED_TAG);
+        let iqn = &self.conn.target.config.iqn;
+        let mut resp = Vec::new();
+        for (k, v) in text::parse(&std::mem::take(&mut self.text)) {
+            if k != "SendTargets" {
+                resp.extend(text::encode(&[(k.as_str(), "NotUnderstood")]));
+            } else if v == "All" || &v == iqn || (v.is_empty() && self.session_type == SessionType::Normal) {
+                let address = match self.local {
+                    SocketAddr::V4(a) => format!("{a},1"),
+                    SocketAddr::V6(a) => format!("[{}]:{},1", a.ip(), a.port()), // without the scope
+                };
+                resp.extend(text::encode(&[("TargetName", iqn), ("TargetAddress", &address)]));
+            }
+        }
+        self.tx.pdu(h, resp);
+    }
+
+    fn tmf(&mut self, bhs: &Bhs) {
+        let function = bhs.flags() & 0x7f;
+        let lun_ok = pdu::decode_lun(bhs.lun()) == Some(0);
+        // TARGET COLD RESET closes the connection after the response, and ends the session.
+        let close = function == 7;
+        let mut header = final_pdu(op::TMF_RSP, bhs.itt());
+        // Sends the response, function complete, once the last command it waits for has finished.
+        let tx = self.tx.clone();
+        let fence = Fence::new(move || tx.send(Out::Pdu { header, data: Vec::new(), close }));
+        let response = match function {
+            1 => self.abort_task(bhs, &fence),
+            // ABORT TASK SET, CLEAR TASK SET, LOGICAL UNIT RESET.
+            2 | 4 | 5 if !lun_ok => Some(2),
+            2 | 4 | 5 | 6 | 7 => {
+                self.abort_all(bhs, &fence);
+                (!fence.waits()).then_some(0)
+            }
+            8 => Some(4), // task reassignment needs ErrorRecoveryLevel 2
+            _ => Some(5),
+        };
+        match response {
+            None => {
+                info!("task management function {function}: response once the commands it aborted have finished");
+                fence.release();
+            }
+            Some(response) => {
+                info!("task management function {function} -> response {response}");
+                header.set_u8(2, response);
+                self.tx.send(Out::Pdu { header, data: Vec::new(), close });
+            }
+        }
+        if let (true, Some(m)) = (close, self.member) {
+            m.session().end(Some(m.id()), "target cold reset");
+        }
+    }
+
+    /// ABORT TASK (RFC 7143, 11.5.1). A running command cannot be stopped, but its response can be dropped:
+    /// `None` means that `fence` waits for that. Else returns the response.
+    fn abort_task(&mut self, bhs: &Bhs, fence: &Arc<Fence>) -> Option<u8> {
+        let rtt = bhs.u32_at(20);
+        if let Some(p) = self.pending.remove(&rtt) {
+            self.conn.running.lock().waiting.remove(&rtt);
+            self.conn.pool.put(p.buf);
+            return Some(0);
+        }
+        if self.conn.running.lock().abort([rtt], fence) {
+            return None;
+        }
+        for other in self.member.map_or(Vec::new(), |m| m.session().others(m.id())) {
+            let mut tasks = other.lock();
+            if tasks.abort([rtt], fence) {
+                return None;
+            }
+            if tasks.waiting.remove(&rtt) {
+                // Its own connection drops it.
+                tasks.doomed.insert(rtt);
+                other.doomed.store(true, Ordering::Release);
+                return Some(0);
+            }
+        }
+        // There is no such task. If its CmdSN is in the window and before this request's, the command never
+        // arrived: it counts as received, and is ignored should it still come on another connection.
+        // Otherwise it has already finished.
+        let (seq, ref_cmd_sn) = (&self.conn.seq, bhs.u32_at(32));
+        let before_us = (ref_cmd_sn.wrapping_sub(bhs.u32_at(24)) as i32) < 0;
+        if !seq.in_window(ref_cmd_sn) || !before_us {
+            return Some(1);
+        }
+        if seq.gaps() || ref_cmd_sn == seq.exp() {
+            seq.accept(ref_cmd_sn);
+        }
+        Some(0)
+    }
+
+    /// Aborts every task of the session. `fence` waits for those running, and for the commands sent before
+    /// this request that have not arrived.
+    fn abort_all(&mut self, bhs: &Bhs, fence: &Arc<Fence>) {
+        for (_, p) in self.pending.drain() {
+            self.conn.pool.put(p.buf);
+        }
+        {
+            let mut tasks = self.conn.running.lock();
+            tasks.abort_all(fence);
+            tasks.doomed.clear();
+        }
+        let Some(m) = self.member else { return };
+        for other in m.session().others(m.id()) {
+            if other.lock().abort_all(fence) {
+                other.doomed.store(true, Ordering::Release);
+            }
+        }
+        // A cold reset (7) ends the session, so what is on its way never comes; RFC 7143, 4.2.3.3, lets
+        // target resets not wait for it.
+        if bhs.flags() & 0x7f != 7 {
+            self.conn.seq.abort_below(bhs.u32_at(24), fence);
+        }
+    }
+
+    /// Returns whether this connection closes.
+    fn logout(&self, bhs: &Bhs) -> bool {
+        let reason = bhs.flags() & 0x7f;
+        debug!("logout, reason {reason}");
+        let (mut response, mut close) = (0, true);
+        match (reason, self.member) {
+            // Recovery needs ErrorRecoveryLevel 2; the connection closes all the same.
+            (2, None) => response = 2,
+            (_, None) => {}
+            (0, Some(m)) => {
+                m.logged_out().store(true, Ordering::Release);
+                m.session().end(Some(m.id()), "logout");
+            }
+            (1, Some(m)) if bhs.u16_at(20) == self.cid => m.logged_out().store(true, Ordering::Release),
+            (1, Some(m)) => {
+                // Another connection; 1 means that there is none with that CID.
+                response = u8::from(!m.session().close_connection(bhs.u16_at(20)));
+                close = false;
+            }
+            (_, Some(_)) => response = 2,
+        }
+        let mut header = final_pdu(op::LOGOUT_RSP, bhs.itt());
+        header.set_u8(2, response);
+        self.tx.send(Out::Pdu { header, data: Vec::new(), close });
+        close
+    }
 }
 
-/// Runs a command on a worker thread: [`execute`], with a panic turned
-/// into a CHECK CONDITION.
-#[allow(clippy::too_many_arguments)]
-fn run_command(
-    target: &Target,
-    pool: &BufPool,
-    itt: u32,
-    lun: u64,
-    cdb: &[u8; 16],
-    dout: &[u8],
-    is_read: bool,
-    edtl: u32,
-    ready: Instant,
-) -> Out {
-    catch_unwind(AssertUnwindSafe(|| execute(target, pool, itt, lun, cdb, dout, is_read, edtl, None, ready)))
-        .unwrap_or_else(|_| {
-            crate::error!("command {:02x?} panicked", &cdb[..10]);
-            let failure = Outcome::check(Sense::INTERNAL_TARGET_FAILURE);
-            scsi_out(itt, lun, failure, AlignedBuf::new(), is_read, edtl, (0, 0), ready)
-        })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scsi_out(
-    itt: u32,
-    lun: u64,
-    outcome: Outcome,
-    data: AlignedBuf,
-    is_read: bool,
-    edtl: u32,
-    residual: (u8, u32),
-    ready: Instant,
-) -> Out {
-    let times = Times { ready, queued: Instant::now() };
-    Out::Scsi { itt, lun, status: outcome.status, sense: outcome.sense, data, is_read, edtl, residual, times }
-}
-
-/// Full feature phase, writing side.
+/// The writing side of the full feature phase.
 struct Writer {
     w: SendQueue<TcpStream>,
+    rx: Receiver<Out>,
+    conn: Arc<Conn>,
     stat_sn: u32,
-    seq: Arc<Seq>,
+    /// The initiator's MaxRecvDataSegmentLength.
     mrdsl: usize,
     max_burst: usize,
-    pool: Arc<BufPool>,
-    target: Arc<Target>,
-    flow: Arc<Mutex<Flow>>,
-    /// The connection's direct reads, whose completions the writer collects.
-    fast: Option<Arc<Fast>>,
-    books: Books,
-    /// Responses of direct reads that have ended, to send.
-    pending: VecDeque<Out>,
+    /// When each command whose response is in the batch was ready to run.
+    ready: Vec<Instant>,
+    /// Responses of direct reads, to send.
+    direct: VecDeque<Response>,
     /// Scratch space for completions.
     done: Vec<Done>,
 }
 
-/// What [`Writer::next`] found.
-enum Next {
-    Msg(Out),
-    /// Nothing yet (when not waiting).
-    Empty,
-    /// The channel is closed and no direct read is left.
-    Closed,
-}
-
 impl Writer {
-    fn run(mut self, rx: Receiver<Out>) -> io::Result<()> {
-        let r = self.pump(&rx);
+    fn run(mut self) -> io::Result<()> {
+        let r = self.pump();
         if r.is_err() {
             let _ = self.w.get_ref().shutdown(Shutdown::Both);
         }
         r
     }
 
-    fn pump(&mut self, rx: &Receiver<Out>) -> io::Result<()> {
-        // When each SCSI response of the batch being sent was ready to run.
-        let mut ready: Vec<Instant> = Vec::new();
-        // When the last send ended, for the send gap.
-        let mut sent: Option<Instant> = None;
-        loop {
-            let msg = match self.next(rx, true) {
-                Next::Msg(m) => m,
-                Next::Empty => continue,
-                Next::Closed => return Ok(()),
-            };
+    fn pump(&mut self) -> io::Result<()> {
+        let mut sent = None;
+        while let Ok(out) = self.next(true) {
             let start = Instant::now();
-            let mut close = self.take(msg, &mut ready)?;
-            if !close {
-                close = self.gather(rx, &mut ready, start)?;
+            let mut close = self.take(out) || self.gather(start);
+            if let (false, Some(gap), Some(sent)) = (close, self.conn.target.config.send_gap, sent) {
+                close = self.hold(sent + gap);
             }
-            if let (false, Some(gap), Some(sent)) = (close, self.target.config.send_gap, sent) {
-                close = self.hold(rx, &mut ready, sent + gap)?;
-            }
-            let pool = &self.pool;
-            self.w.send(|b| pool.put(b))?;
+            self.w.send(|buf| self.conn.pool.put(buf))?;
             let now = Instant::now();
             sent = Some(now);
-            let wire = &self.target.counters.wire;
+            let wire = &self.conn.target.counters.wire;
             wire.send.record(now - start);
-            if !ready.is_empty() {
-                let n = ready.len() as u32;
-                for r in ready.drain(..) {
-                    wire.turnaround.record(now.saturating_duration_since(r));
+            if !self.ready.is_empty() {
+                let n = self.ready.len() as u32;
+                for ready in self.ready.drain(..) {
+                    wire.turnaround.record(now.saturating_duration_since(ready));
                 }
-                lock(&self.flow).done(n, now);
+                lock(&self.conn.flow).done(n, now);
             }
             if close {
                 let _ = self.w.get_ref().shutdown(Shutdown::Write);
-                return Ok(());
+                break;
             }
         }
+        Ok(())
     }
 
-    /// The next message to send: from the channel, or the response of a
-    /// direct read that has ended. With `block`, waits for one, sleeping on
-    /// the direct reads' completion queue when the connection has them.
-    fn next(&mut self, rx: &Receiver<Out>, block: bool) -> Next {
+    /// The next thing to send, waiting for it with `block`. Disconnected: there will be none.
+    fn next(&mut self, block: bool) -> Result<Out, TryRecvError> {
         loop {
-            if let Some(m) = self.pending.pop_front() {
-                return Next::Msg(m);
+            if let Some(r) = self.direct.pop_front() {
+                return Ok(Out::Scsi(r));
             }
-            let Some(fast) = self.fast.clone() else {
-                let r = if block { rx.recv().map_err(|_| TryRecvError::Disconnected) } else { rx.try_recv() };
-                return match r {
-                    Ok(m) => Next::Msg(m),
-                    Err(TryRecvError::Empty) => Next::Empty,
-                    Err(TryRecvError::Disconnected) => Next::Closed,
-                };
+            let Some(fast) = &self.conn.fast else {
+                return if block { self.rx.recv().map_err(|_| TryRecvError::Disconnected) } else { self.rx.try_recv() };
             };
-            match rx.try_recv() {
-                Ok(m) => return Next::Msg(m),
-                // Direct reads still in flight are answered first, as the
-                // commands on the pools are.
-                Err(TryRecvError::Disconnected) if fast.jobs() == 0 => return Next::Closed,
-                Err(_) => {}
+            let received = || match self.rx.try_recv() {
+                // Direct reads in flight are answered first, as the commands on the pools are.
+                Err(TryRecvError::Disconnected) if fast.jobs() > 0 => Err(TryRecvError::Empty),
+                r => r,
+            };
+            let r = received();
+            if !matches!(r, Err(TryRecvError::Empty)) {
+                return r;
             }
-            self.collect(&fast, None);
-            if !self.pending.is_empty() {
+            fast.collect(&self.conn, &mut self.done, None, &mut self.direct);
+            if !self.direct.is_empty() {
                 continue;
             }
             if !block {
-                return Next::Empty;
+                return r;
             }
-            // Sleep until a read completes or a sender pokes: announce it,
-            // then look once more at what a poke would be about.
+            // Announces the sleep, then looks once more at what a poke would be about.
             fast.sleep();
-            match rx.try_recv() {
-                Ok(m) => {
-                    fast.awake();
-                    return Next::Msg(m);
-                }
-                Err(TryRecvError::Disconnected) if fast.jobs() == 0 => {
-                    fast.awake();
-                    return Next::Closed;
-                }
-                Err(_) => {}
-            }
-            if !fast.has_posted() {
-                self.collect(&fast, Some(None));
+            let r = received();
+            let idle = matches!(r, Err(TryRecvError::Empty));
+            if idle && !fast.has_posted() {
+                fast.collect(&self.conn, &mut self.done, Some(None), &mut self.direct);
             }
             fast.awake();
+            if !idle {
+                return r;
+            }
         }
     }
 
-    /// Ends the direct reads whose last piece has completed, waiting for a
-    /// completion first with `block`; their responses join `pending`.
-    fn collect(&mut self, fast: &Arc<Fast>, block: Option<Option<Duration>>) {
-        let pending = &mut self.pending;
-        fast.collect(&mut self.done, block, &self.books, &mut |out| pending.push_back(out));
-    }
-
-    /// Adds to the batch being sent the messages that are ready. With
-    /// `coalesce`, also waits for the responses of the commands still
-    /// running, up to that long, spinning: the wait is microseconds,
-    /// shorter than the system's timers. Returns true when the connection
-    /// should close.
-    fn gather(&mut self, rx: &Receiver<Out>, ready: &mut Vec<Instant>, start: Instant) -> io::Result<bool> {
-        let wait_for = match self.target.config.coalesce {
-            Some(c) => {
-                let busy = lock(&self.flow).busy as usize;
-                (busy > ready.len()).then_some((start + c, busy))
-            }
-            None => None,
-        };
+    /// Adds what is ready to the batch. With `coalesce`, also waits that long for the responses of the
+    /// commands still running, spinning, as the system's timers are too coarse for it. Returns whether the
+    /// connection closes after the batch, as `hold` and `take` do.
+    fn gather(&mut self, start: Instant) -> bool {
+        let coalesce = self.conn.target.config.coalesce;
+        let wait = coalesce.map(|c| (start + c, lock(&self.conn.flow).busy as usize));
+        let wait = wait.filter(|&(_, busy)| busy > self.ready.len());
         loop {
-            match self.next(rx, false) {
-                Next::Msg(m) => {
-                    if self.take(m, ready)? {
-                        return Ok(true);
+            match self.next(false) {
+                Ok(out) => {
+                    if self.take(out) {
+                        return true;
                     }
                     continue;
                 }
-                Next::Closed => return Ok(false),
-                Next::Empty => {}
+                Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Empty) => {}
             }
-            let Some((until, n)) = wait_for else {
-                return Ok(false);
-            };
-            if ready.len() >= n || Instant::now() >= until || self.w.len() >= COALESCE_MAX_BYTES {
-                return Ok(false);
+            let Some((until, busy)) = wait else { return false };
+            if self.ready.len() >= busy || Instant::now() >= until || self.w.len() >= COALESCE_MAX_BYTES {
+                return false;
             }
             std::hint::spin_loop();
         }
     }
 
-    /// Keeps the batch until `until`, spinning, while the messages that are
-    /// ready join it: the send gap. A batch that holds 256 KiB, or grows to
-    /// it, goes at once. Returns true when the connection should close.
-    fn hold(&mut self, rx: &Receiver<Out>, ready: &mut Vec<Instant>, until: Instant) -> io::Result<bool> {
+    /// The send gap: keeps the batch until `until`, spinning, while what is ready joins it.
+    fn hold(&mut self, until: Instant) -> bool {
         let began = Instant::now();
         if began >= until || self.w.len() >= COALESCE_MAX_BYTES {
-            return Ok(false);
+            return false;
         }
         let mut close = false;
-        while Instant::now() < until && self.w.len() < COALESCE_MAX_BYTES {
-            match self.next(rx, false) {
-                Next::Msg(m) => {
-                    if self.take(m, ready)? {
-                        close = true;
-                        break;
-                    }
-                }
-                // What is in the batch still goes; the next call finds
-                // the channel closed.
-                Next::Closed => break,
-                Next::Empty => std::hint::spin_loop(),
+        while !close && Instant::now() < until && self.w.len() < COALESCE_MAX_BYTES {
+            match self.next(false) {
+                Ok(out) => close = self.take(out),
+                Err(TryRecvError::Empty) => std::hint::spin_loop(),
+                Err(TryRecvError::Disconnected) => break,
             }
         }
-        self.target.counters.wire.gap.record(began.elapsed());
-        Ok(close)
+        self.conn.target.counters.wire.gap.record(began.elapsed());
+        close
     }
 
-    /// Takes a message from the reader or a worker into the batch, timing
-    /// how long a SCSI response waited for the writer. Returns true when
-    /// the connection should close.
-    fn take(&mut self, msg: Out, ready: &mut Vec<Instant>) -> io::Result<bool> {
-        if let Out::Scsi { times, .. } = &msg {
-            self.target.counters.wire.writer_wait.record(times.queued.elapsed());
-            ready.push(times.ready);
-        }
-        self.send(msg)
-    }
-
-    fn next_stat_sn(&mut self) -> u32 {
-        let s = self.stat_sn;
-        self.stat_sn = self.stat_sn.wrapping_add(1);
-        s
-    }
-
-    fn header(&mut self, opcode: u8, flags: u8, itt: u32, advance: bool) -> Bhs {
-        let mut h = Bhs::new(opcode);
-        h.set_flags(flags);
-        h.set_itt(itt);
-        let sn = if advance { self.next_stat_sn() } else { self.stat_sn };
-        h.set_u32(24, sn);
-        h.set_u32(28, self.seq.exp());
-        h.set_u32(32, self.seq.max());
-        h
-    }
-
-    /// Sends one message. Returns true when the connection should close.
-    fn send(&mut self, msg: Out) -> io::Result<bool> {
-        match msg {
-            Out::Scsi { itt, lun, status, sense, data, is_read, edtl, residual, times: _ } => {
-                self.scsi(itt, lun, status, sense, data, is_read, edtl, residual)?;
+    /// Adds to the batch.
+    fn take(&mut self, out: Out) -> bool {
+        match out {
+            Out::Scsi(r) => {
+                self.conn.target.counters.wire.writer_wait.record(r.queued.elapsed());
+                self.ready.push(r.task.ready);
+                self.scsi(r);
+                false
             }
-            Out::R2t { itt, lun, ttt, r2tsn, offset, len } => {
-                let mut h = self.header(op::R2T, 0x80, itt, false);
-                h.set_lun(lun);
-                h.set_u32(20, ttt);
-                h.set_u32(36, r2tsn);
-                h.set_u32(40, offset);
-                h.set_u32(44, len);
-                self.w.pdu(&h, &[]);
-            }
-            Out::NopIn { itt, lun, data } => {
-                let mut h = self.header(op::NOP_IN, 0x80, itt, true);
-                h.set_lun(lun);
-                h.set_u32(20, RESERVED_TAG);
-                let n = data.len().min(self.mrdsl);
-                h.set_data_len(n);
-                self.w.pdu(&h, &data[..n]);
-            }
-            Out::Tmf { itt, response, close } => {
-                let mut h = self.header(op::TMF_RSP, 0x80, itt, true);
-                h.set_u8(2, response);
-                self.w.pdu(&h, &[]);
-                return Ok(close);
-            }
-            Out::Text { itt, ttt, fin, data } => {
-                let mut h = self.header(op::TEXT_RSP, if fin { 0x80 } else { 0 }, itt, true);
-                h.set_u32(20, ttt);
-                h.set_data_len(data.len());
-                self.w.pdu(&h, &data);
-            }
-            Out::Logout { itt, response, close } => {
-                let mut h = self.header(op::LOGOUT_RSP, 0x80, itt, true);
-                h.set_u8(2, response);
-                self.w.pdu(&h, &[]);
-                return Ok(close);
-            }
-            Out::Reject { reason, header } => {
-                let mut h = self.header(op::REJECT, 0x80, RESERVED_TAG, true);
-                h.set_u8(2, reason);
-                h.set_data_len(header.len());
-                self.w.pdu(&h, &header);
+            Out::Pdu { mut header, data, close } => {
+                header.set_data_len(data.len());
+                // An R2T carries the next StatSN without using it up.
+                let advance = header.opcode() != op::R2T;
+                self.number(&mut header, advance);
+                self.w.pdu(&header, &data);
+                close
             }
         }
-        Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn scsi(
-        &mut self,
-        itt: u32,
-        lun: u64,
-        status: u8,
-        sense: Option<Sense>,
-        data: AlignedBuf,
-        is_read: bool,
-        edtl: u32,
-        residual: (u8, u32),
-    ) -> io::Result<()> {
-        let (mut res_flags, mut res_count) = residual;
-        let mut send_len = 0usize;
-        if is_read {
-            let have = data.len() as u64;
-            let want = edtl as u64;
-            if status != status::GOOD {
-                if want > 0 {
-                    res_flags = 0x02;
-                    res_count = want as u32;
-                }
-            } else if have < want {
-                res_flags = 0x02;
-                res_count = (want - have) as u32;
-                send_len = have as usize;
-            } else if have > want {
-                res_flags = 0x04;
-                res_count = (have - want) as u32;
-                send_len = want as usize;
+    fn number(&mut self, h: &mut Bhs, advance: bool) {
+        h.set_u32(24, self.stat_sn);
+        h.set_u32(28, self.conn.seq.exp());
+        h.set_u32(32, self.conn.seq.max());
+        self.stat_sn = self.stat_sn.wrapping_add(advance.into());
+    }
+
+    fn scsi(&mut self, r: Response) {
+        let Response { task, outcome, data, residual: (residual_flag, residual), .. } = r;
+        let send = task.is_read && outcome.status == status::GOOD;
+        let len = if send { data.len().min(task.edtl as usize) } else { 0 };
+        if len == 0 {
+            self.conn.pool.put(data);
+            let mut h = final_pdu(op::SCSI_RSP, task.itt);
+            h.set_flags(0x80 | residual_flag);
+            h.set_u8(3, outcome.status);
+            h.set_u32(44, residual);
+            let mut body = Vec::new();
+            if let Some(sense) = outcome.sense {
+                let sense = sense.fixed();
+                body.extend_from_slice(&(sense.len() as u16).to_be_bytes());
+                body.extend_from_slice(&sense);
+            }
+            h.set_data_len(body.len());
+            self.number(&mut h, true);
+            self.w.pdu(&h, &body);
+            return;
+        }
+        // A large read goes out from its own buffer, a small one is copied.
+        let (kept, copied) =
+            if len >= sendq::DIRECT_MIN { (self.w.keep(data), None) } else { (0, Some(data)) };
+        let (mut offset, mut data_sn, mut burst_left) = (0, 0, self.max_burst);
+        while offset < len {
+            let chunk = self.mrdsl.min(len - offset).min(burst_left);
+            let end = offset + chunk;
+            let last = end == len;
+            burst_left -= chunk;
+            let mut h = Bhs::new(op::DATA_IN);
+            h.set_lun(task.lun);
+            h.set_itt(task.itt);
+            h.set_u32(20, RESERVED_TAG);
+            self.number(&mut h, last);
+            if last {
+                h.set_flags(0x81 | residual_flag);
+                h.set_u8(3, outcome.status);
+                h.set_u32(44, residual);
             } else {
-                res_flags = 0;
-                res_count = 0;
-                send_len = have as usize;
+                h.set_flags(if burst_left == 0 { 0x80 } else { 0 });
+                h.set_u32(24, 0);
+            }
+            h.set_u32(36, data_sn);
+            h.set_u32(40, offset as u32);
+            h.set_data_len(chunk);
+            match &copied {
+                Some(data) => self.w.pdu(&h, &data[offset..end]),
+                None => self.w.pdu_kept(&h, kept, offset, end),
+            }
+            data_sn += 1;
+            offset = end;
+            if burst_left == 0 {
+                burst_left = self.max_burst;
             }
         }
-
-        if status == status::GOOD && send_len > 0 {
-            // Data-In PDUs; the last one carries the status. A large read
-            // goes out from its own buffer, which the queue keeps until it
-            // has been sent; a small one is copied.
-            let (mut copy, kept) =
-                if send_len >= sendq::DIRECT_MIN { (None, Some(self.w.keep(data))) } else { (Some(data), None) };
-            let mut offset = 0usize;
-            let mut data_sn = 0u32;
-            let mut burst_left = self.max_burst;
-            while offset < send_len {
-                let chunk = self.mrdsl.min(send_len - offset).min(burst_left);
-                let last = offset + chunk == send_len;
-                let end_of_burst = last || chunk == burst_left;
-                let mut flags = 0u8;
-                if end_of_burst {
-                    flags |= 0x80;
-                }
-                if last {
-                    flags |= 0x01 | res_flags;
-                }
-                let mut h = self.header(op::DATA_IN, flags, itt, last);
-                if !last {
-                    h.set_u32(24, 0);
-                }
-                h.set_lun(lun);
-                h.set_u32(20, RESERVED_TAG);
-                if last {
-                    h.set_u8(3, status);
-                    h.set_u32(44, res_count);
-                }
-                h.set_u32(36, data_sn);
-                h.set_u32(40, offset as u32);
-                h.set_data_len(chunk);
-                match (&copy, kept) {
-                    (Some(data), _) => self.w.pdu(&h, &data[offset..offset + chunk]),
-                    (None, Some(k)) => self.w.pdu_kept(&h, k, offset, offset + chunk),
-                    (None, None) => unreachable!("the data is copied or kept"),
-                }
-                data_sn += 1;
-                offset += chunk;
-                burst_left -= chunk;
-                if burst_left == 0 {
-                    burst_left = self.max_burst;
-                }
-            }
-            if let Some(data) = copy.take() {
-                self.pool.put(data);
-            }
-            return Ok(());
+        if let Some(data) = copied {
+            self.conn.pool.put(data);
         }
-        self.pool.put(data);
-
-        let mut h = self.header(op::SCSI_RSP, 0x80 | res_flags, itt, true);
-        h.set_u8(2, 0x00); // command completed at target
-        h.set_u8(3, status);
-        h.set_u32(44, res_count);
-        let mut body = Vec::new();
-        if let Some(s) = sense {
-            let sb = s.fixed();
-            body.extend_from_slice(&(sb.len() as u16).to_be_bytes());
-            body.extend_from_slice(&sb);
-        }
-        h.set_data_len(body.len());
-        self.w.pdu(&h, &body);
-        Ok(())
     }
-}
-
-/// The initiator's name for log messages.
-fn who(initiator: &Option<String>) -> &str {
-    initiator.as_deref().unwrap_or("an initiator that sent no name")
 }

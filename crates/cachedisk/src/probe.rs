@@ -1,20 +1,10 @@
-//! `cachedisk probe-flush`: times plain writes, writes followed by a cache
-//! flush, write-through (FUA) writes, and writes followed by a SYNCHRONIZE
-//! CACHE command sent straight to the disk, on a raw disk.
+//! `cachedisk probe-flush`: whether a flush really reaches a raw disk. It times plain writes, writes with a
+//! flush, write-through (FUA) writes, and writes with a SYNCHRONIZE CACHE sent straight to the disk: a
+//! flush as fast as a plain write went nowhere.
 //!
-//! Write-back frees space in the SSD write log only after the NAS has made the
-//! data durable, so it has to know that a flush really reaches the NAS's
-//! disks. A flush that returns as fast as a plain write did not.
-//!
-//! Windows decides by itself whether a flush or a write-through request
-//! becomes a SCSI command: it sends none to a disk that reports no volatile
-//! write cache, or that the user marked as power protected. So the probe
-//! first prints what Windows believes about the disk's cache and what the
-//! disk's caching mode page says, and the `scsi-sync` mode bypasses Windows'
-//! decision by sending SYNCHRONIZE CACHE(10) itself.
-//!
-//! Windows only. It writes 4 KiB blocks, 64 KiB apart, starting at
-//! `--offset`, and so destroys whatever is there.
+//! Windows sends neither flushes nor FUA to a disk without a volatile cache, or one the user marked as
+//! power protected. So the probe prints what Windows and the disk say about the cache, and `scsi-sync`
+//! bypasses Windows' decision. Windows only, and it destroys what the disk holds from `--offset` on.
 
 use crate::{parse_size, value};
 
@@ -29,24 +19,23 @@ pub enum Mode {
 pub struct Opts {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub disk: u32,
+    /// Bytes, as is `offset`.
     pub expect_size: u64,
     pub mode: Mode,
     pub count: usize,
     pub offset: u64,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-const BLOCK: usize = 4096;
+/// Bytes from the start of one write to the next.
 const STRIDE: u64 = 64 * 1024;
 
 pub fn probe_flush(args: &[String]) -> Result<(), String> {
     let (mut disk, mut expect_size, mut mode) = (None, None, None);
-    let mut count = 200usize;
-    let mut offset = 1u64 << 30;
+    let (mut count, mut offset) = (200usize, 1 << 30);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--disk" => disk = Some(value(&mut it, a)?.parse::<u32>().map_err(|_| "--disk needs a number")?),
+            "--disk" => disk = Some(value(&mut it, a)?.parse().map_err(|_| "--disk needs a number")?),
             "--expect-size" => expect_size = Some(parse_size(value(&mut it, a)?)?),
             "--mode" => {
                 mode = Some(match value(&mut it, a)? {
@@ -78,15 +67,14 @@ pub fn probe_flush(args: &[String]) -> Result<(), String> {
     let mut lat = imp::run(&opts)?;
     lat.sort_by(f64::total_cmp);
     let pct = |p: f64| lat[((lat.len() - 1) as f64 * p).round() as usize];
-    let avg = lat.iter().sum::<f64>() / lat.len() as f64;
     println!(
         "probe-flush mode={:?} count={} avg_us={:.0} p50_us={:.0} p99_us={:.0} max_us={:.0}",
         opts.mode,
         lat.len(),
-        avg,
+        lat.iter().sum::<f64>() / lat.len() as f64,
         pct(0.5),
         pct(0.99),
-        lat[lat.len() - 1]
+        pct(1.0)
     );
     Ok(())
 }
@@ -100,15 +88,18 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use super::{Mode, Opts, BLOCK, STRIDE};
-    use std::alloc::{alloc_zeroed, dealloc, Layout};
+    use super::{Mode, Opts, STRIDE};
+    use cachedisk_engine::align::AlignedBuf;
     use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
+    use std::io;
     use std::mem::{offset_of, size_of};
     use std::os::windows::fs::{FileExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use std::ptr::{null, null_mut};
     use std::time::Instant;
+
+    const BLOCK: usize = 4096;
 
     const FILE_SHARE_READ: u32 = 0x1;
     const FILE_SHARE_WRITE: u32 = 0x2;
@@ -136,40 +127,23 @@ mod imp {
         ) -> i32;
     }
 
-    /// DeviceIoControl with buffered input and output.
+    /// Returns the bytes written to `out`.
     ///
     /// # Safety
-    /// `inp` and `out` must point to `in_len` and `out_len` valid bytes (or
-    /// be null with a zero length), as the control code expects.
-    unsafe fn ioctl(
-        f: &File,
-        code: u32,
-        inp: *const c_void,
-        in_len: usize,
-        out: *mut c_void,
-        out_len: usize,
-    ) -> std::io::Result<u32> {
-        let mut returned: u32 = 0;
-        let ok = DeviceIoControl(
-            f.as_raw_handle(),
-            code,
-            inp,
-            in_len as u32,
-            out,
-            out_len as u32,
-            &mut returned,
-            null_mut(),
-        );
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error());
+    /// `inp` must point to `in_len` valid bytes, or be null with a length of 0. `out` must point to what the
+    /// control code writes, valid for any bytes.
+    unsafe fn ioctl<T>(f: &File, code: u32, inp: *const c_void, in_len: usize, out: *mut T) -> io::Result<usize> {
+        let (handle, out_len, mut returned) = (f.as_raw_handle(), size_of::<T>() as u32, 0);
+        if DeviceIoControl(handle, code, inp, in_len as u32, out.cast(), out_len, &mut returned, null_mut()) == 0 {
+            return Err(io::Error::last_os_error());
         }
-        Ok(returned)
+        Ok(returned as usize)
     }
 
-    fn disk_length(f: &File) -> std::io::Result<u64> {
-        let mut len: i64 = 0;
+    fn disk_length(f: &File) -> io::Result<u64> {
+        let mut len = 0i64;
         // SAFETY: GET_LENGTH_INFORMATION is one LARGE_INTEGER; no input.
-        unsafe { ioctl(f, IOCTL_DISK_GET_LENGTH_INFO, null(), 0, &mut len as *mut i64 as *mut c_void, 8)? };
+        unsafe { ioctl(f, IOCTL_DISK_GET_LENGTH_INFO, null(), 0, &mut len)? };
         Ok(len as u64)
     }
 
@@ -180,7 +154,7 @@ mod imp {
         additional: [u8; 4],
     }
 
-    /// STORAGE_WRITE_CACHE_PROPERTY: what Windows believes about the cache.
+    /// STORAGE_WRITE_CACHE_PROPERTY.
     #[repr(C)]
     #[derive(Default)]
     struct WriteCacheProperty {
@@ -195,26 +169,19 @@ mod imp {
         nv_cache_enabled: u8,
     }
 
+    /// What Windows believes about the disk's cache.
     fn windows_cache_view(f: &File) -> Result<String, String> {
         let q = StoragePropertyQuery {
             property_id: STORAGE_DEVICE_WRITE_CACHE_PROPERTY,
             query_type: PROPERTY_STANDARD_QUERY,
             additional: [0; 4],
         };
+        let inp: *const StoragePropertyQuery = &q;
         let mut p = WriteCacheProperty::default();
-        // SAFETY: both buffers are the structures the control code expects.
-        let n = unsafe {
-            ioctl(
-                f,
-                IOCTL_STORAGE_QUERY_PROPERTY,
-                &q as *const StoragePropertyQuery as *const c_void,
-                size_of::<StoragePropertyQuery>(),
-                &mut p as *mut WriteCacheProperty as *mut c_void,
-                size_of::<WriteCacheProperty>(),
-            )
-        }
-        .map_err(|e| e.to_string())?;
-        if (n as usize) < size_of::<WriteCacheProperty>() - 1 {
+        // SAFETY: both are the structures the control code expects.
+        let n = unsafe { ioctl(f, IOCTL_STORAGE_QUERY_PROPERTY, inp.cast(), size_of::<StoragePropertyQuery>(), &mut p) }
+            .map_err(|e| e.to_string())?;
+        if n < size_of::<WriteCacheProperty>() - 1 {
             return Err(format!("short answer ({n} bytes)"));
         }
         let tri = |v: u32| match v {
@@ -230,8 +197,8 @@ mod imp {
         };
         let _ = (p.version, p.size);
         Ok(format!(
-            "type {kind}, enabled {}, changeable {}, FUA supported {}, flush supported {}, \
-             user says power protected {}, NV cache {}",
+            "type {kind}, enabled {}, changeable {}, FUA supported {}, flush supported {}, user says power \
+             protected {}, NV cache {}",
             tri(p.enabled),
             tri(p.changeable),
             tri(p.write_through_supported),
@@ -241,7 +208,7 @@ mod imp {
         ))
     }
 
-    /// SCSI_PASS_THROUGH_DIRECT, followed by room for sense data.
+    /// SCSI_PASS_THROUGH_DIRECT.
     #[repr(C)]
     struct PassThrough {
         length: u16,
@@ -277,15 +244,11 @@ mod imp {
         assert!(offset_of!(WriteCacheProperty, flush_supported) == 24);
     };
 
-    /// Sends `cdb` to the disk, bypassing the disk driver's own handling.
-    /// `data` must be sector aligned. Returns the bytes transferred.
-    fn scsi(f: &File, cdb: &[u8], data: Option<&mut [u8]>, direction: u8) -> Result<usize, String> {
-        let (buf, len) = match data {
-            Some(d) => (d.as_mut_ptr() as *mut c_void, d.len() as u32),
-            None => (null_mut(), 0),
-        };
-        let mut c = [0u8; 16];
-        c[..cdb.len()].copy_from_slice(cdb);
+    /// Sends `command` to the disk past the disk driver's own handling. `data`, which may be empty, must be
+    /// sector aligned. Returns the bytes transferred.
+    fn scsi(f: &File, command: &[u8], data: &mut [u8], direction: u8) -> Result<usize, String> {
+        let mut cdb = [0; 16];
+        cdb[..command.len()].copy_from_slice(command);
         let mut s = PassThroughWithSense {
             spt: PassThrough {
                 length: size_of::<PassThrough>() as u16,
@@ -293,31 +256,30 @@ mod imp {
                 path_id: 0,
                 target_id: 0,
                 lun: 0,
-                cdb_length: cdb.len() as u8,
+                cdb_length: command.len() as u8,
                 sense_info_length: 32,
                 data_in: direction,
-                data_transfer_length: len,
+                data_transfer_length: data.len() as u32,
+                // Seconds.
                 timeout_value: 60,
-                data_buffer: buf,
+                data_buffer: if data.is_empty() { null_mut() } else { data.as_mut_ptr().cast() },
                 sense_info_offset: offset_of!(PassThroughWithSense, sense) as u32,
-                cdb: c,
+                cdb,
             },
             sense: [0; 32],
         };
-        let size = size_of::<PassThroughWithSense>();
-        let p = &mut s as *mut PassThroughWithSense as *mut c_void;
-        // SAFETY: `s` is a SCSI_PASS_THROUGH_DIRECT with its sense buffer,
-        // used as both input and output; `buf` (if any) stays valid and
-        // unaliased for the call.
-        unsafe { ioctl(f, IOCTL_SCSI_PASS_THROUGH_DIRECT, p, size, p, size) }
-            .map_err(|e| format!("SCSI pass-through of opcode {:#04x} failed: {e}", cdb[0]))?;
-        if s.spt.scsi_status != 0 {
-            let k = &s.sense;
+        let p: *mut PassThroughWithSense = &mut s;
+        let opcode = command[0];
+        // SAFETY: `s` is a SCSI_PASS_THROUGH_DIRECT with its sense buffer, used as both input and output;
+        // `data` stays valid and unaliased for the call.
+        unsafe { ioctl(f, IOCTL_SCSI_PASS_THROUGH_DIRECT, p.cast(), size_of::<PassThroughWithSense>(), p) }
+            .map_err(|e| format!("SCSI pass-through of opcode {opcode:#04x} failed: {e}"))?;
+        let (status, k) = (s.spt.scsi_status, &s.sense);
+        if status != 0 {
+            // Descriptor format sense data, or fixed format.
             let (key, asc, ascq) = if k[0] & 0x7f >= 0x72 { (k[1], k[2], k[3]) } else { (k[2], k[12], k[13]) };
             return Err(format!(
-                "opcode {:#04x}: SCSI status {:#04x}, sense key {:#x}, ASC/ASCQ {asc:#04x}/{ascq:#04x}",
-                cdb[0],
-                s.spt.scsi_status,
+                "opcode {opcode:#04x}: SCSI status {status:#04x}, sense key {:#x}, ASC/ASCQ {asc:#04x}/{ascq:#04x}",
                 key & 0x0f
             ));
         }
@@ -326,92 +288,58 @@ mod imp {
 
     /// The disk's own answer: the caching mode page and the DPOFUA bit.
     fn device_cache_view(f: &File) -> Result<String, String> {
-        let mut buf = Aligned::new(4096);
-        let alloc = 252usize;
+        const LEN: u8 = 252;
+        let mut buf = AlignedBuf::zeroed(4096);
         // MODE SENSE(10), DBD, current values of page 0x08 (caching).
-        let cdb = [0x5a, 0x08, 0x08, 0, 0, 0, 0, 0, alloc as u8, 0];
-        let n = scsi(f, &cdb, Some(&mut buf.as_mut_slice()[..alloc]), SCSI_IOCTL_DATA_IN)?;
-        let d = &buf.as_mut_slice()[..n];
-        if d.len() < 8 {
+        let command = [0x5a, 0x08, 0x08, 0, 0, 0, 0, 0, LEN, 0];
+        let n = scsi(f, &command, &mut buf[..LEN.into()], SCSI_IOCTL_DATA_IN)?;
+        let d = &buf[..n];
+        if n < 8 {
             return Err(format!("short MODE SENSE answer ({n} bytes)"));
         }
-        let dpofua = d[3] & 0x10 != 0;
         let page = 8 + u16::from_be_bytes([d[6], d[7]]) as usize;
-        if d.len() < page + 3 || d[page] & 0x3f != 0x08 {
+        if n < page + 3 || d[page] & 0x3f != 0x08 {
             return Err(format!("no caching page in the MODE SENSE answer ({n} bytes)"));
         }
-        let wce = d[page + 2] & 0x04 != 0;
-        let rcd = d[page + 2] & 0x01 != 0;
-        Ok(format!("WCE {}, RCD {}, DPOFUA {}", wce as u8, rcd as u8, dpofua as u8))
+        let bit = |byte: u8, mask: u8| u8::from(byte & mask != 0);
+        Ok(format!("WCE {}, RCD {}, DPOFUA {}", bit(d[page + 2], 0x04), bit(d[page + 2], 0x01), bit(d[3], 0x10)))
     }
 
-    /// A sector-aligned buffer, as unbuffered I/O requires.
-    struct Aligned {
-        ptr: *mut u8,
-        layout: Layout,
-    }
-
-    impl Aligned {
-        fn new(size: usize) -> Aligned {
-            let layout = Layout::from_size_align(size, 4096).unwrap();
-            // SAFETY: the layout has a nonzero size.
-            let ptr = unsafe { alloc_zeroed(layout) };
-            assert!(!ptr.is_null(), "out of memory");
-            Aligned { ptr, layout }
-        }
-
-        fn as_mut_slice(&mut self) -> &mut [u8] {
-            // SAFETY: ptr points to layout.size() initialized bytes we own.
-            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.layout.size()) }
-        }
-    }
-
-    impl Drop for Aligned {
-        fn drop(&mut self) {
-            // SAFETY: allocated in `new` with the same layout.
-            unsafe { dealloc(self.ptr, self.layout) }
-        }
-    }
-
+    /// Each write's time in microseconds, with its flush if the mode has one.
     pub fn run(o: &Opts) -> Result<Vec<f64>, String> {
         let path = format!(r"\\.\PhysicalDrive{}", o.disk);
-        let mut flags = FILE_FLAG_NO_BUFFERING;
-        if o.mode == Mode::WriteThrough {
-            flags |= FILE_FLAG_WRITE_THROUGH;
-        }
+        let through = if o.mode == Mode::WriteThrough { FILE_FLAG_WRITE_THROUGH } else { 0 };
         let f = OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(flags)
+            .custom_flags(FILE_FLAG_NO_BUFFERING | through)
             .open(&path)
             .map_err(|e| format!("cannot open {path}: {e}"))?;
         let len = disk_length(&f).map_err(|e| format!("cannot read the size of {path}: {e}"))?;
         if len != o.expect_size {
             return Err(format!("refusing: {path} has {len} bytes, expected {}", o.expect_size));
         }
-        match windows_cache_view(&f) {
-            Ok(v) => println!("windows-cache {v}"),
-            Err(e) => println!("windows-cache unavailable: {e}"),
+        for (name, view) in [("windows-cache", windows_cache_view(&f)), ("device-cache", device_cache_view(&f))] {
+            match view {
+                Ok(v) => println!("{name} {v}"),
+                Err(e) => println!("{name} unavailable: {e}"),
+            }
         }
-        match device_cache_view(&f) {
-            Ok(v) => println!("device-cache {v}"),
-            Err(e) => println!("device-cache unavailable: {e}"),
-        }
-        let mut buf = Aligned::new(BLOCK);
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(o.disk);
+        let mut buf = AlignedBuf::zeroed(BLOCK);
+        let mut seed = 0x9e37_79b9_7f4a_7c15 ^ u64::from(o.disk);
         let mut lat = Vec::with_capacity(o.count);
-        for i in 0..o.count {
+        for i in 0..o.count as u64 {
             // Fresh, incompressible content for every write.
-            for word in buf.as_mut_slice().chunks_exact_mut(8) {
+            for word in buf.chunks_exact_mut(8) {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
                 seed ^= seed << 17;
                 word.copy_from_slice(&seed.to_le_bytes());
             }
-            let off = o.offset + i as u64 * STRIDE;
+            let off = o.offset + i * STRIDE;
             let t = Instant::now();
-            let n = f.seek_write(buf.as_mut_slice(), off).map_err(|e| format!("write at {off} failed: {e}"))?;
+            let n = f.seek_write(&buf, off).map_err(|e| format!("write at {off} failed: {e}"))?;
             if n != BLOCK {
                 return Err(format!("short write at {off}: {n} bytes"));
             }
@@ -419,7 +347,7 @@ mod imp {
                 Mode::Flush => f.sync_all().map_err(|e| format!("flush failed: {e}"))?,
                 Mode::ScsiSync => {
                     // SYNCHRONIZE CACHE(10) for the whole disk, not immediate.
-                    scsi(&f, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], None, SCSI_IOCTL_DATA_UNSPECIFIED)?;
+                    scsi(&f, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], &mut [], SCSI_IOCTL_DATA_UNSPECIFIED)?;
                 }
                 Mode::Write | Mode::WriteThrough => {}
             }

@@ -1,19 +1,4 @@
 //! The configuration file: one `key = value` per line; `#` starts a comment.
-//!
-//! ```text
-//! # The NAS volume: the iSCSI disk with this SCSI serial number (Windows),
-//! # or a file (for tests).
-//! nas_serial = 0123456789abcdef
-//! cache_path = C:\ProgramData\cachedisk\cache.bin
-//! cache_size = 48G
-//! name = steam
-//! chap_secret_file = C:\ProgramData\cachedisk\loopback-chap.txt
-//! ```
-//!
-//! Where the drive's data lives is its backend's: `backend = NAME` and that
-//! backend's own keys (see [`crate::backend`]). Without a `backend` line,
-//! `nas_serial` makes an iSCSI drive and `nas_path` a file one, as before
-//! there were backends.
 
 use crate::backend::{self, Backend, BackendKind, Settings};
 use crate::names::Names;
@@ -21,24 +6,22 @@ use crate::parse_size;
 use cachedisk_engine::IoMode;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// How the served disk reaches this computer's programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frontend {
-    /// An iSCSI target on the loopback address, which the operating
-    /// system's initiator logs in to (Windows).
+    /// An iSCSI target on the loopback address (Windows).
     Iscsi,
-    /// /dev/nbdN through the kernel's NBD driver (Linux).
+    /// /dev/nbdN (Linux).
     Nbd,
-    /// /dev/diskN: a disk image that macOS attaches from serve's own NFS
-    /// server (macOS).
+    /// A disk image on serve's own NFS server (macOS).
     Nfs,
 }
 
 impl Frontend {
-    /// The frontend of this operating system.
     pub fn native() -> Frontend {
         if cfg!(target_os = "linux") {
             Frontend::Nbd
@@ -50,156 +33,89 @@ impl Frontend {
     }
 }
 
-/// The loopback connection's send buffer on Windows unless the
-/// configuration says otherwise (`tcp_send_buffer`).
+/// `tcp_send_buffer` on Windows unless set.
 pub(crate) const DEFAULT_SEND_BUFFER: usize = 8 << 20;
-/// The least time between two sends of responses on Windows unless the
-/// configuration says otherwise (`tcp_send_gap_us`).
+/// `tcp_send_gap_us` on Windows unless set.
 pub(crate) const DEFAULT_SEND_GAP_US: u32 = 60;
-/// How long the writer waits to send responses together on Windows when
-/// the send gap is off and the configuration says nothing
-/// (`tcp_coalesce_us`).
+/// `tcp_coalesce_us` on Windows unless set, when the send gap is off.
 pub(crate) const COALESCE_WITHOUT_GAP_US: u32 = 100;
+/// `nbd_send_buffer` unless set.
+pub const DEFAULT_NBD_SEND_BUFFER: usize = 4 << 20;
 
+/// The settings; `cachedisk --help` describes each.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub file: PathBuf,
-    /// Where the drive's data lives: its backend's volume.
     pub backend: Arc<dyn Backend>,
     pub cache_path: PathBuf,
-    /// How the served disk reaches this computer's programs.
     pub frontend: Frontend,
-    /// Size for `cache-create`.
     pub cache_size: Option<u64>,
-    /// Write log size for `cache-create`: 0 makes a write-through cache.
+    /// 0: a write-through cache.
     pub log_size: u64,
     pub listen: SocketAddr,
-    /// Short name of the disk: the target alias and the end of its IQN.
     pub name: String,
-    /// The names the drive gives itself where other systems keep them
-    /// (`names`; see names.rs).
     pub names: Names,
     pub iqn: String,
     pub chap_user: String,
     pub chap_secret_file: Option<PathBuf>,
-    /// Processes allowed to own the initiator end of a connection; `None`
-    /// allows any.
+    /// `None`: any process may connect.
     pub allowed_pids: Option<Vec<u32>>,
-    /// Windows services whose process may also own it (when
-    /// `allowed_pids` is set).
+    /// Checked only when `allowed_pids` is set.
     pub allowed_services: Vec<String>,
-    /// Threads that execute reads, and as many again for the other disk
-    /// commands.
+    /// Threads for reads, and as many again for the other disk commands.
     pub workers: usize,
-    /// How the NAS disk and the cache file are read and written (Windows;
-    /// one file descriptor serves any number of threads elsewhere).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub io: IoMode,
-    /// Bytes fetched for a read the cache misses; `None`: what suits the
-    /// volume (its backend says, once it is open).
+    /// `None`: what suits the volume, as its backend says.
     pub fetch_unit: Option<u32>,
-    /// Seconds between statistics lines; 0 turns them off.
+    /// Seconds; 0: no statistics.
     pub stats_interval: u64,
     pub warm_start: bool,
-    /// Write-back: data written back to the NAS is also kept in the read
-    /// cache.
+    /// Whether data written back stays in the read cache.
     pub cache_writes: bool,
-    /// How long a request that needs the volume may wait for it before
-    /// Windows is told to try again (seconds; kept under Windows' 25 s
-    /// command timeout): `nas_wait`, or `volume_wait`.
+    /// Seconds, as is `nas_fail_fast`.
     pub nas_wait: u64,
-    /// After this many seconds without the volume, such requests fail at
-    /// once: `nas_fail_fast`, or `volume_fail_fast`.
     pub nas_fail_fast: u64,
-    /// The status file `serve` and the service rewrite every second.
     pub status_path: PathBuf,
-    /// The service's log file.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub log_path: PathBuf,
-    /// The socket send buffer of the loopback connection (`None`: the
-    /// system sizes it). 8 MiB on Windows by default: with the size Windows
-    /// picks, a send of a large read waits for the initiator's
-    /// acknowledgements, which halved the speed of 1 MiB reads.
+    /// `None`: the system sizes it. With the size Windows picks, large reads wait for the initiator's
+    /// acknowledgements at half the speed.
     pub tcp_send_buffer: Option<usize>,
-    /// Wait up to this many microseconds for the responses of the commands
-    /// running and send them together; 0: send what is ready at once. 0 by
-    /// default, but 100 on Windows when the send gap is off: Windows'
-    /// iSCSI initiator stops reading the connection for one or two 15.6 ms
-    /// timer ticks when responses arrive microseconds apart, which made
-    /// parallel reads 2 to 6 times slower. The send gap does better.
+    /// Windows' initiator stops reading for a timer tick or two when responses arrive microseconds apart.
     pub tcp_coalesce_us: u32,
-    /// The most one send call to the initiator carries, in whole PDUs.
-    /// 256 KiB by default: Windows' initiator held its window shut most of
-    /// the time when a send carried megabytes, which made 1 MiB reads 3
-    /// times slower.
+    /// Bytes. Windows' initiator holds its window shut when one send carries megabytes.
     pub tcp_send_chunk: usize,
-    /// The least time in microseconds from the end of one send of
-    /// responses to the start of the next, waited for while more responses
-    /// join the batch; 0: none. With Windows' loopback, responses that land
-    /// while the initiator sends its next commands can hold the connection
-    /// up for a timer tick. 60 on Windows by default (0 elsewhere): with
-    /// no coalescing, 32 workers and direct reads, it doubled 4 KiB reads
-    /// at QD8 on G:.
+    /// The least time between two sends; it helps Windows' initiator more than coalescing does.
     pub tcp_send_gap_us: u32,
-    /// Replies that wait for the same connection go out together (NBD and
-    /// NFS).
     #[cfg_attr(not(unix), allow(dead_code))]
     pub reply_batching: bool,
-    /// Our end's send buffer on each NBD connection; `None`: the system's
-    /// (208 KiB on most), which a 1 MiB reply crosses in about 7 rounds.
+    /// `None`: the system's.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub nbd_send_buffer: Option<usize>,
-    /// Connections between the kernel and serve (NBD). More than one help
-    /// only programs that read with several threads at once; the request
-    /// timer then has to outlast the longest wait for the NAS.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub nbd_connections: usize,
-    /// What the CPUs are asked while requests are in flight (Linux PM QoS,
-    /// /dev/cpu_dma_latency).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub cpu_latency_us: CpuWake,
-    /// Connections per iSCSI session (MC/S): how many the target allows,
-    /// and on Windows how many the service opens for the drive. 1, the
-    /// default, keeps the one connection Windows makes.
     pub iscsi_connections: u32,
-    /// iSCSI and NBD: reads that are wholly in the read cache are read from
-    /// the cache file by the connection's own threads, with asynchronous
-    /// I/O, instead of by a worker. On by default on Windows and Linux
-    /// (macOS's NFS server has none): with the send gap, 12% more 4 KiB
-    /// reads at QD1 on G:, 32% more at QD8 and 26% more at QD32.
     pub direct_reads: bool,
-    /// The most direct reads in flight on one connection; more reads go
-    /// to the read workers, which read in parallel (0: no limit). One
-    /// thread starts every direct read of a connection, which capped 4
-    /// threads x QD32 at about 164k reads/s on G:; 16, the default, gave
-    /// 211k and never acts at QD16 or less. On Linux (20 Arm cores, NVMe)
-    /// 4 jobs x QD32 went from 306k reads/s without direct reads to 331k
-    /// with no limit and 391k with 16.
+    /// Per connection; 0: no limit. One thread starts all of a connection's direct reads, so that at
+    /// high queue depths the workers have to take some.
     pub direct_reads_max: usize,
-    /// Linux and macOS: the accounts that may mount and unmount the drive,
-    /// and prefetch into it, without a password (`cachedisk service
-    /// install` writes the permission rule for them on Linux; `cachedisk
-    /// allow-mount` adds one). The service's own permissions say who may
-    /// on Windows.
     #[cfg_attr(windows, allow(dead_code))]
     pub mount_users: Vec<String>,
 }
 
-/// How soon the CPUs are asked to wake from idle while the drive is busy.
+/// How soon the CPUs are asked to wake from idle while requests are in flight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CpuWake {
-    /// No request: they sleep as usual.
     Off,
-    /// As soon as their shallowest idle state that is not a busy loop
-    /// allows: they stay out of the deeper states, and do not spin.
+    /// As soon as their shallowest idle state that is not a busy loop allows.
     Auto,
-    /// Within this many microseconds.
+    /// Microseconds.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Within(u32),
 }
-
-/// The NBD connections' send buffer unless set.
-pub const DEFAULT_NBD_SEND_BUFFER: usize = 4 << 20;
 
 fn yes_no(key: &str, v: &str) -> Result<bool, String> {
     match v.to_ascii_lowercase().as_str() {
@@ -213,251 +129,200 @@ fn number<T: std::str::FromStr>(key: &str, v: &str) -> Result<T, String> {
     v.parse().map_err(|_| format!("{key} must be a number"))
 }
 
+fn within<T: PartialOrd>(key: &str, v: T, range: RangeInclusive<T>, must_be: &str) -> Result<T, String> {
+    if range.contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!("{key} must be {must_be}"))
+    }
+}
+
+/// `None` for `auto`.
+fn send_buffer(key: &str, v: &str) -> Result<Option<usize>, String> {
+    if v.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    within(key, parse_size(v)?, 64 << 10..=64 << 20, "auto, or 64K to 64M").map(|b| Some(b as usize))
+}
+
+/// The parts of a list between commas, without the empty ones.
+fn parts(v: &str) -> impl Iterator<Item = &str> {
+    v.split(',').map(str::trim).filter(|s| !s.is_empty())
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let text = read(path)?;
         Self::parse(&text, path).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn parse(text: &str, file: &Path) -> Result<Config, String> {
-        // `backend`, and the lines of the backends' own keys: line number,
-        // the backend whose key it is, the key, the value.
-        let mut kind: Option<&'static dyn BackendKind> = None;
+        // Relative paths start at the file's folder: the service runs in System32.
+        let dir = file.parent().unwrap_or(Path::new(""));
+        let mut kind = None;
+        // The lines of the backends' own keys: number, the backend whose key it is, key, value.
         let mut volume: Vec<(usize, &'static dyn BackendKind, &'static str, String)> = Vec::new();
         let mut cache_path = None;
+        let mut frontend = Frontend::native();
         let mut cache_size = None;
-        let mut log_size = 0u64;
-        let mut listen: SocketAddr = "127.0.0.1:3260".parse().unwrap();
+        let mut log_size = 0;
+        let mut listen: SocketAddr = ([127, 0, 0, 1], 3260).into();
+        let mut listen_anywhere = false;
         let mut name = None;
         let mut names = Names::default();
         let mut iqn = None;
         let mut chap_user = None;
         let mut chap_secret_file = None;
-        let mut allowed_pids = if cfg!(windows) { Some(vec![4]) } else { None };
+        let mut allowed_pids = cfg!(windows).then(|| vec![4]);
         let mut allowed_services = if cfg!(windows) { vec!["MSiSCSI".to_string()] } else { Vec::new() };
         let mut workers = None;
+        let mut overlapped = true;
         let mut handles = None;
-        let mut overlapped = None;
         let mut fetch_unit = None;
-        let mut stats_interval = 60u64;
+        let mut stats_interval = 60;
         let mut warm_start = true;
         let mut cache_writes = true;
-        let mut listen_anywhere = false;
-        let mut nas_wait = 15u64;
-        let mut nas_fail_fast = 120u64;
-        let mut frontend = Frontend::native();
+        let mut nas_wait = 15;
+        let mut nas_fail_fast = 120;
         let mut status_path = None;
         let mut log_path = None;
         let mut tcp_send_buffer = cfg!(windows).then_some(DEFAULT_SEND_BUFFER);
         let mut tcp_coalesce_us = None;
-        let mut tcp_send_chunk = 256usize << 10;
+        let mut tcp_send_chunk = 256 << 10;
         let mut tcp_send_gap_us = if cfg!(windows) { DEFAULT_SEND_GAP_US } else { 0 };
         let mut reply_batching = true;
         let mut nbd_send_buffer = Some(DEFAULT_NBD_SEND_BUFFER);
-        let mut nbd_connections = 1usize;
-        // Waking from the deeper idle states took most of a read's time on
-        // the test machine: without them 4 KiB reads at queue depth 4 were
-        // 2.6 times as fast, 1 MiB reads 1.9 times.
+        let mut nbd_connections = 1;
+        // Waking from the deeper idle states takes most of a small read's time.
         let mut cpu_latency_us = CpuWake::Auto;
-        let mut iscsi_connections = 1u32;
-        // Direct reads need asynchronous reads of the cache file: Windows'
-        // overlapped I/O, Linux's io_uring. macOS's NFS server has none.
+        let mut iscsi_connections = 1;
+        // They need asynchronous reads of the cache file, which macOS's NFS server has not.
         let mut direct_reads = cfg!(any(windows, target_os = "linux"));
-        let mut direct_reads_max = 16usize;
+        let mut direct_reads_max = 16;
         let mut mount_users = Vec::new();
 
-        for (n, raw) in text.lines().enumerate() {
+        for (n, raw) in (1..).zip(text.lines()) {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
             }
-            let (k, v) = line.split_once('=').ok_or_else(|| format!("line {}: expected key = value", n + 1))?;
-            let (k, v) = (k.trim(), v.trim());
-            let at = |e: String| format!("line {}: {e}", n + 1);
-            match k {
-                "backend" => {
-                    kind = Some(
-                        backend::kind(v)
-                            .ok_or_else(|| at(format!("backend must be {}, not {v:?}", backend::kind_names())))?,
-                    )
-                }
-                "cache_path" => cache_path = Some(PathBuf::from(v)),
-                "cache_size" => cache_size = Some(parse_size(v).map_err(at)?),
-                "log_size" => log_size = parse_size(v).map_err(at)?,
-                "listen" => listen = v.parse().map_err(|_| at(format!("{v:?} is not an address:port")))?,
-                "listen_anywhere" => listen_anywhere = yes_no(k, v).map_err(at)?,
-                "name" => {
-                    if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
-                        return Err(at("name may contain letters, digits, '-' and '.'".into()));
+            let mut set = || -> Result<(), String> {
+                let (k, v) = line.split_once('=').ok_or("expected key = value")?;
+                let (k, v) = (k.trim(), v.trim());
+                match k {
+                    "backend" => {
+                        let unknown = || format!("backend must be {}, not {v:?}", backend::kind_names());
+                        kind = Some(backend::kind(v).ok_or_else(unknown)?);
                     }
-                    name = Some(v.to_ascii_lowercase());
-                }
-                "names" => names = Names::parse(v).map_err(at)?,
-                "iqn" => iqn = Some(v.to_string()),
-                "chap_user" => chap_user = Some(v.to_string()),
-                "chap_secret_file" => chap_secret_file = Some(PathBuf::from(v)),
-                "allowed_pids" => {
-                    allowed_pids = if v.eq_ignore_ascii_case("any") {
-                        None
-                    } else {
-                        Some(v.split(',').map(|p| number(k, p.trim())).collect::<Result<_, _>>().map_err(at)?)
-                    }
-                }
-                "allowed_services" => {
-                    allowed_services = v
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
-                        .map(str::to_string)
-                        .collect()
-                }
-                "workers" => workers = Some(number(k, v).map_err(at)?),
-                "handles" => handles = Some(number(k, v).map_err(at)?),
-                "io" => {
-                    overlapped = Some(match v.to_ascii_lowercase().as_str() {
-                        "overlapped" => true,
-                        "handles" => false,
-                        _ => return Err(at("io must be overlapped or handles".into())),
-                    })
-                }
-                "fetch_unit" => {
-                    let u = parse_size(v).map_err(at)?;
-                    if u == 0 || u % 4096 != 0 || (256 << 10) % u != 0 {
-                        return Err(at("fetch_unit must be 4K, 8K, 16K, 32K, 64K, 128K or 256K".into()));
-                    }
-                    fetch_unit = Some(u as u32);
-                }
-                "stats_interval" => stats_interval = number(k, v).map_err(at)?,
-                "warm_start" => warm_start = yes_no(k, v).map_err(at)?,
-                "cache_writes" => cache_writes = yes_no(k, v).map_err(at)?,
-                "nas_wait" | "volume_wait" => {
-                    nas_wait = number(k, v).map_err(at)?;
-                    if !(1..=20).contains(&nas_wait) {
-                        return Err(at(format!(
-                            "{k} must be 1 to 20 seconds (Windows gives up on a command after 25)"
-                        )));
-                    }
-                }
-                "nas_fail_fast" | "volume_fail_fast" => nas_fail_fast = number(k, v).map_err(at)?,
-                "frontend" => {
-                    frontend = match v.to_ascii_lowercase().as_str() {
-                        "iscsi" => Frontend::Iscsi,
-                        "nbd" if cfg!(target_os = "linux") => Frontend::Nbd,
-                        "nbd" => return Err(at("frontend nbd works on Linux only".into())),
-                        "nfs" if cfg!(target_os = "macos") => Frontend::Nfs,
-                        "nfs" => return Err(at("frontend nfs works on macOS only".into())),
-                        _ => return Err(at("frontend must be iscsi, nbd or nfs".into())),
-                    }
-                }
-                "status_path" => status_path = Some(PathBuf::from(v)),
-                "log_path" => log_path = Some(PathBuf::from(v)),
-                "tcp_coalesce_us" => {
-                    let us = number(k, v).map_err(at)?;
-                    tcp_coalesce_us = Some(us);
-                    if us > 10_000 {
-                        return Err(at("tcp_coalesce_us must be 0 (off) to 10000 microseconds".into()));
-                    }
-                }
-                "tcp_send_chunk" => {
-                    let b = parse_size(v).map_err(at)?;
-                    if !(4 << 10..=64 << 20).contains(&b) {
-                        return Err(at("tcp_send_chunk must be 4K to 64M".into()));
-                    }
-                    tcp_send_chunk = b as usize;
-                }
-                "tcp_send_gap_us" => {
-                    tcp_send_gap_us = number(k, v).map_err(at)?;
-                    if tcp_send_gap_us > 1000 {
-                        return Err(at("tcp_send_gap_us must be 0 (off) to 1000 microseconds".into()));
-                    }
-                }
-                "reply_batching" => reply_batching = yes_no(k, v).map_err(at)?,
-                "nbd_send_buffer" => {
-                    nbd_send_buffer = if v.eq_ignore_ascii_case("auto") {
-                        None
-                    } else {
-                        let b = parse_size(v).map_err(at)?;
-                        if !(64 << 10..=64 << 20).contains(&b) {
-                            return Err(at("nbd_send_buffer must be auto, or 64K to 64M".into()));
+                    "cache_path" => cache_path = Some(dir.join(v)),
+                    "cache_size" => cache_size = Some(parse_size(v)?),
+                    "log_size" => log_size = parse_size(v)?,
+                    "listen" => listen = v.parse().map_err(|_| format!("{v:?} is not an address:port"))?,
+                    "listen_anywhere" => listen_anywhere = yes_no(k, v)?,
+                    "name" => {
+                        if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') {
+                            return Err("name may contain letters, digits, '-' and '.'".into());
                         }
-                        Some(b as usize)
+                        name = Some(v.to_ascii_lowercase());
                     }
-                }
-                "nbd_connections" => {
-                    nbd_connections = number(k, v).map_err(at)?;
-                    if !(1..=16).contains(&nbd_connections) {
-                        return Err(at("nbd_connections must be 1 to 16".into()));
+                    "names" => names = Names::parse(v)?,
+                    "iqn" => iqn = Some(v.to_string()),
+                    "chap_user" => chap_user = Some(v.to_string()),
+                    "chap_secret_file" => chap_secret_file = Some(dir.join(v)),
+                    "allowed_pids" if v.eq_ignore_ascii_case("any") => allowed_pids = None,
+                    "allowed_pids" => {
+                        allowed_pids = Some(v.split(',').map(|p| number(k, p.trim())).collect::<Result<_, _>>()?);
                     }
-                }
-                "cpu_latency_us" => {
-                    cpu_latency_us = if v.eq_ignore_ascii_case("off") {
-                        CpuWake::Off
-                    } else if v.eq_ignore_ascii_case("auto") {
-                        CpuWake::Auto
-                    } else {
-                        let us: u32 = number(k, v)
-                            .map_err(|_| at("cpu_latency_us must be auto, off, or 0 to 10000 microseconds".into()))?;
-                        if us > 10_000 {
-                            return Err(at("cpu_latency_us must be auto, off, or 0 to 10000 microseconds".into()));
-                        }
-                        CpuWake::Within(us)
+                    "allowed_services" => {
+                        let named = parts(v).filter(|s| !s.eq_ignore_ascii_case("none"));
+                        allowed_services = named.map(str::to_string).collect();
                     }
-                }
-                "tcp_send_buffer" => {
-                    tcp_send_buffer = if v.eq_ignore_ascii_case("auto") {
-                        None
-                    } else {
-                        let b = parse_size(v).map_err(at)?;
-                        if !(64 << 10..=64 << 20).contains(&b) {
-                            return Err(at("tcp_send_buffer must be auto, or 64K to 64M".into()));
-                        }
-                        Some(b as usize)
-                    }
-                }
-                "iscsi_connections" => {
-                    iscsi_connections = number(k, v).map_err(at)?;
-                    if !(1..=8).contains(&iscsi_connections) {
-                        return Err(at("iscsi_connections must be 1 to 8".into()));
-                    }
-                }
-                "direct_reads" => direct_reads = yes_no(k, v).map_err(at)?,
-                "direct_reads_max" => {
-                    direct_reads_max = number(k, v).map_err(at)?;
-                    if direct_reads_max > 4096 {
-                        return Err(at("direct_reads_max must be 0 (no limit) to 4096".into()));
-                    }
-                }
-                "mount_users" => {
-                    mount_users = Vec::new();
-                    for u in v.split(',').map(str::trim).filter(|u| !u.is_empty()) {
-                        let u = account_name(u).map_err(at)?;
-                        if !mount_users.contains(&u) {
-                            mount_users.push(u);
+                    "workers" => workers = Some(number(k, v)?),
+                    "handles" => handles = Some(number(k, v)?),
+                    "io" => {
+                        overlapped = match v.to_ascii_lowercase().as_str() {
+                            "overlapped" => true,
+                            "handles" => false,
+                            _ => return Err("io must be overlapped or handles".into()),
                         }
                     }
-                }
-                _ => match backend::setting(k) {
-                    Some((owner, s)) => {
-                        (s.check)(v).map_err(at)?;
-                        volume.push((n + 1, owner, s.key, v.to_string()));
+                    "fetch_unit" => {
+                        let u = parse_size(v)?;
+                        if !u.is_power_of_two() || !(4 << 10..=256 << 10).contains(&u) {
+                            return Err("fetch_unit must be 4K, 8K, 16K, 32K, 64K, 128K or 256K".into());
+                        }
+                        fetch_unit = Some(u as u32);
                     }
-                    None => return Err(at(format!("unknown setting {k:?}"))),
-                },
-            }
+                    "stats_interval" => stats_interval = number(k, v)?,
+                    "warm_start" => warm_start = yes_no(k, v)?,
+                    "cache_writes" => cache_writes = yes_no(k, v)?,
+                    "nas_wait" | "volume_wait" => {
+                        let must_be = "1 to 20 seconds (Windows gives up on a command after 25)";
+                        nas_wait = within(k, number(k, v)?, 1..=20, must_be)?;
+                    }
+                    "nas_fail_fast" | "volume_fail_fast" => nas_fail_fast = number(k, v)?,
+                    "frontend" => {
+                        frontend = match v.to_ascii_lowercase().as_str() {
+                            "iscsi" => Frontend::Iscsi,
+                            "nbd" if cfg!(target_os = "linux") => Frontend::Nbd,
+                            "nbd" => return Err("frontend nbd works on Linux only".into()),
+                            "nfs" if cfg!(target_os = "macos") => Frontend::Nfs,
+                            "nfs" => return Err("frontend nfs works on macOS only".into()),
+                            _ => return Err("frontend must be iscsi, nbd or nfs".into()),
+                        }
+                    }
+                    "status_path" => status_path = Some(dir.join(v)),
+                    "log_path" => log_path = Some(dir.join(v)),
+                    "tcp_coalesce_us" => {
+                        let us = within(k, number(k, v)?, 0..=10_000, "0 (off) to 10000 microseconds")?;
+                        tcp_coalesce_us = Some(us);
+                    }
+                    "tcp_send_chunk" => {
+                        tcp_send_chunk = within(k, parse_size(v)?, 4 << 10..=64 << 20, "4K to 64M")? as usize;
+                    }
+                    "tcp_send_gap_us" => {
+                        tcp_send_gap_us = within(k, number(k, v)?, 0..=1000, "0 (off) to 1000 microseconds")?;
+                    }
+                    "tcp_send_buffer" => tcp_send_buffer = send_buffer(k, v)?,
+                    "reply_batching" => reply_batching = yes_no(k, v)?,
+                    "nbd_send_buffer" => nbd_send_buffer = send_buffer(k, v)?,
+                    "nbd_connections" => nbd_connections = within(k, number(k, v)?, 1..=16, "1 to 16")?,
+                    "cpu_latency_us" => {
+                        let must_be = "auto, off, or 0 to 10000 microseconds";
+                        cpu_latency_us = match v.to_ascii_lowercase().as_str() {
+                            "off" => CpuWake::Off,
+                            "auto" => CpuWake::Auto,
+                            us => CpuWake::Within(within(k, us.parse().unwrap_or(u32::MAX), 0..=10_000, must_be)?),
+                        }
+                    }
+                    "iscsi_connections" => iscsi_connections = within(k, number(k, v)?, 1..=8, "1 to 8")?,
+                    "direct_reads" => direct_reads = yes_no(k, v)?,
+                    "direct_reads_max" => {
+                        direct_reads_max = within(k, number(k, v)?, 0..=4096, "0 (no limit) to 4096")?;
+                    }
+                    "mount_users" => {
+                        mount_users.clear();
+                        for u in parts(v) {
+                            let u = account_name(u)?;
+                            if !mount_users.contains(&u) {
+                                mount_users.push(u);
+                            }
+                        }
+                    }
+                    _ => {
+                        let (owner, s) = backend::setting(k).ok_or_else(|| format!("unknown setting {k:?}"))?;
+                        (s.check)(v)?;
+                        volume.push((n, owner, s.key, v.to_string()));
+                    }
+                }
+                Ok(())
+            };
+            set().map_err(|e| format!("line {n}: {e}"))?;
         }
 
-        // Relative paths are relative to the configuration file's folder,
-        // not to where the program runs (the service runs in System32).
-        let dir = file.parent().unwrap_or(Path::new(""));
-        let resolve = |p: PathBuf| if p.is_relative() { dir.join(p) } else { p };
-        let (cache_path, chap_secret_file) = (cache_path.map(resolve), chap_secret_file.map(resolve));
-        let (status_path, log_path) = (status_path.map(resolve), log_path.map(resolve));
-        // The backend: as the settings name it, else as the keys say
-        // (settings files from before there were backends).
         let kind = match kind {
             Some(k) => {
-                // A key of another backend is a mistake.
-                if let Some((n, owner, key, _)) = volume.iter().find(|(_, owner, ..)| owner.name() != k.name()) {
+                if let Some((n, owner, key, _)) = volume.iter().find(|l| l.1.name() != k.name()) {
                     return Err(format!(
                         "line {n}: {key} belongs to the {} backend, and this drive's backend is {}",
                         owner.name(),
@@ -467,76 +332,53 @@ impl Config {
                 k
             }
             None => {
-                // Backends newer than the line are always named by it.
-                if let Some((n, owner, key, _)) = volume.iter().find(|(_, owner, ..)| !backend::is_legacy(*owner)) {
+                if let Some((n, owner, key, _)) = volume.iter().find(|l| !backend::is_legacy(l.1)) {
                     return Err(format!(
                         "line {n}: {key} belongs to the {0} backend: name it with backend = {0}",
                         owner.name()
                     ));
                 }
-                let k = backend::legacy_kind(|key| volume.iter().any(|(_, _, k, _)| *k == key))?;
-                // Such files were read the same way: a key of the other kind
-                // (nas_sector beside nas_serial) was checked, then not used.
-                volume.retain(|(_, owner, ..)| owner.name() == k.name());
+                let k = backend::legacy_kind(|key| volume.iter().any(|l| l.2 == key))?;
+                // Files without a backend line could always hold keys of the other kind, unused.
+                volume.retain(|l| l.1.name() == k.name());
                 k
             }
         };
-        if let Some(s) = kind.settings().iter().find(|s| s.needed && !volume.iter().any(|(_, _, k, _)| *k == s.key)) {
+        // The last line of a key wins.
+        let values: BTreeMap<_, _> = volume.into_iter().map(|(_, _, k, v)| (k, v)).collect();
+        if let Some(s) = kind.settings().iter().find(|s| s.needed && !values.contains_key(s.key)) {
             return Err(format!("set {} (the {} backend needs it)", s.key, kind.name()));
         }
         if !listen.ip().is_loopback() && !listen_anywhere {
             return Err(format!(
-                "listen = {listen} is not a loopback address; the target must only be reachable from this \
-                 computer (set listen_anywhere = yes to override)"
+                "listen = {listen} is not a loopback address; the target must only be reachable from this computer \
+                 (set listen_anywhere = yes to override)"
             ));
         }
-        // 32 for the kernel's NBD driver: on the test machine 4 KiB reads at
-        // queue depth 32 were 1.5 times as fast as with 8 (2 with batched
-        // replies). 32 on Windows too, since the send gap: on G:, 4 KiB
-        // reads from 4 threads at QD32 went from about 104k/s (8 workers,
-        // responses held) to 241k (32, with the gap).
+        // The kernel's NBD driver, and Windows' initiator with the send gap, keep 32 busy.
         let workers = workers.unwrap_or(if frontend == Frontend::Nbd || cfg!(windows) { 32 } else { 8 });
-        // With the send gap on, the responses that become ready meanwhile
-        // go out together already; without it, Windows' initiator needs
-        // them held.
-        let tcp_coalesce_us =
-            tcp_coalesce_us.unwrap_or(if cfg!(windows) && tcp_send_gap_us == 0 { COALESCE_WITHOUT_GAP_US } else { 0 });
-        if !(1..=256).contains(&workers) {
-            return Err("workers must be between 1 and 256".into());
-        }
-        // Overlapped I/O is the default: on the test PC it doubled cached reads
-        // (1.3 to 2.8 GB/s sequential, 18K to 28K IOPS for 4 KiB at QD32).
-        let overlapped = overlapped.unwrap_or(true);
+        let workers = within("workers", workers, 1..=256, "between 1 and 256")?;
+        let gap_off = cfg!(windows) && tcp_send_gap_us == 0;
+        let tcp_coalesce_us = tcp_coalesce_us.unwrap_or(if gap_off { COALESCE_WITHOUT_GAP_US } else { 0 });
         if overlapped && handles.is_some() {
             return Err("handles applies only with io = handles".into());
         }
-        let handles = handles.unwrap_or(16);
-        if !(1..=64).contains(&handles) {
-            return Err("handles must be between 1 and 64".into());
-        }
-        let name = name.unwrap_or_else(|| names.word().to_string());
-        let iqn = iqn.unwrap_or_else(|| names.target_iqn(&name));
-        let chap_user = chap_user.unwrap_or_else(|| names.word().to_string());
+        let handles = within("handles", handles.unwrap_or(16), 1..=64, "between 1 and 64")?;
         let io = if overlapped { IoMode::Overlapped } else { IoMode::Handles(handles) };
-        // The last line of a key wins, as for every setting.
-        let values: BTreeMap<&'static str, String> = volume.into_iter().map(|(_, _, k, v)| (k, v)).collect();
+        let name = name.unwrap_or_else(|| names.word().into());
         let backend = kind.configure(&Settings::new(values, dir, names, io))?;
-        // Beside the configuration file by default.
         let beside = |ext: &str| file.with_file_name(format!("{name}.{ext}"));
-        let status_path = status_path.unwrap_or_else(|| beside("status"));
-        let log_path = log_path.unwrap_or_else(|| beside("log"));
         Ok(Config {
-            file: file.to_path_buf(),
+            file: file.into(),
             backend,
             cache_path: cache_path.ok_or("set cache_path")?,
             frontend,
             cache_size,
             log_size,
             listen,
-            name,
             names,
-            iqn,
-            chap_user,
+            iqn: iqn.unwrap_or_else(|| names.target_iqn(&name)),
+            chap_user: chap_user.unwrap_or_else(|| names.word().into()),
             chap_secret_file,
             allowed_pids,
             allowed_services,
@@ -548,8 +390,9 @@ impl Config {
             cache_writes,
             nas_wait,
             nas_fail_fast,
-            status_path,
-            log_path,
+            status_path: status_path.unwrap_or_else(|| beside("status")),
+            log_path: log_path.unwrap_or_else(|| beside("log")),
+            name,
             tcp_send_buffer,
             tcp_coalesce_us,
             tcp_send_chunk,
@@ -566,33 +409,34 @@ impl Config {
     }
 }
 
-/// An account's name as `mount_users` takes it: letters, digits, `_`, `.`
-/// and `-`, 1 to 32 of them, not starting with `-` or `.` and not all
-/// digits, and perhaps a `$` at the end (as useradd and systemd take
-/// them). Nothing else can reach the permission rule written from it.
+/// Checks an account's name as useradd and systemd take it. It goes into a permission rule, so nothing
+/// else may pass.
 pub(crate) fn account_name(v: &str) -> Result<String, String> {
     let body = v.strip_suffix('$').unwrap_or(v);
     let ok = !body.is_empty()
         && v.len() <= 32
-        && body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && body.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
         && !body.starts_with(['-', '.'])
         && !body.bytes().all(|b| b.is_ascii_digit());
     if ok {
-        Ok(v.to_string())
+        Ok(v.into())
     } else {
         Err(format!("{v:?} is not an account's name (letters, digits, '_', '.' and '-', up to 32)"))
     }
 }
 
-/// Reads a CHAP secret: the file's text without surrounding whitespace,
-/// 12 to 16 characters as the Microsoft initiator requires.
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+/// 12 to 16 characters, as the Microsoft initiator requires, without the whitespace around them.
 pub fn read_chap_secret(path: &Path) -> Result<Vec<u8>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let secret = text.trim().as_bytes().to_vec();
+    let text = read(path)?;
+    let secret = text.trim().as_bytes();
     if !(12..=16).contains(&secret.len()) {
         return Err(format!("the CHAP secret in {} must be 12 to 16 characters", path.display()));
     }
-    Ok(secret)
+    Ok(secret.into())
 }
 
 #[cfg(test)]

@@ -1,28 +1,22 @@
-//! `cachedisk prefetch`: loads folders and files of a served drive into its
-//! SSD cache ahead of use, so that a game, say, starts and loads at SSD
-//! speed the first time.
+//! `cachedisk prefetch`: loads folders and files of a served drive into its SSD cache ahead of use.
 //!
-//! The command runs as the user. It walks the paths (without following
-//! links), finds where each file's data lies on the drive's disk (see
-//! [`crate::fsmap`]), and hands the ranges to the drive's serve or service
-//! over its control channel (see [`crate::control`]), which fetches the
-//! missing blocks from the NAS in the background, in disk order, at the
-//! NAS's lowest priority, and keeps them in the cache's main queue. Files
-//! whose blocks cannot be found are read through the file system while the
-//! serve keeps what those reads bring in.
-//!
-//! Without `--background` it shows progress until the job is done; Ctrl+C
-//! cancels the job.
+//! It finds where the files' data lies on the drive's disk ([`crate::fsmap`]) and hands those ranges to the
+//! drive's serve over its control channel ([`crate::control`]), which fetches what is missing. Files whose
+//! blocks cannot be found are read through the file system, while the serve keeps what those reads bring in.
 
 use crate::config::Config;
-use crate::control::{self, decode, encode, field, num, Client};
-use crate::fsmap::{volume_of, Disk, Mapped, Volume};
+use crate::control::{self, decode, duration, encode, field, human, num, Client};
+use crate::fsmap::{volume_of, Mapped, Volume};
 use crate::shutdown;
 use crate::value;
-use std::io::{BufRead, IsTerminal, Write};
+use cachedisk_engine::align::AlignedBuf;
+use std::fmt::Display;
+use std::fs::{self, File, Metadata};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
@@ -58,127 +52,129 @@ Options:
   --cancel JOB|all    Cancel a job, or every job
 ";
 
+#[derive(Default)]
 struct Opts {
     paths: Vec<PathBuf>,
-    config: Option<PathBuf>,
     drive: Option<String>,
-    games: Vec<String>,
     label: Option<String>,
     plan: bool,
     background: bool,
+    /// 0: the serve's default.
     parallel: u32,
     threads: usize,
     json: bool,
 }
 
 pub fn prefetch(args: &[String]) -> Result<(), String> {
-    let mut o = Opts {
-        paths: Vec::new(),
-        config: None,
-        drive: None,
-        games: Vec::new(),
-        label: None,
-        plan: false,
-        background: false,
-        parallel: 0,
-        threads: 4,
-        json: false,
-    };
-    let mut status = false;
-    let mut cancel = None;
+    let mut o = Opts { threads: 4, ..Opts::default() };
+    let (mut config, mut games) = (None, Vec::new());
+    let (mut status, mut cancel) = (false, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "-c" | "--config" => o.config = Some(PathBuf::from(value(&mut it, a)?)),
-            "--drive" => o.drive = Some(value(&mut it, a)?.to_string()),
-            "--game" => o.games.push(value(&mut it, a)?.to_string()),
-            "--files-from" => {
-                let f = value(&mut it, a)?;
-                o.paths.extend(read_list(f)?);
-            }
-            "--label" => o.label = Some(value(&mut it, a)?.to_string()),
+            "-c" | "--config" => config = Some(Path::new(value(&mut it, a)?)),
+            "--drive" => o.drive = Some(value(&mut it, a)?.into()),
+            "--game" => games.push(value(&mut it, a)?.to_string()),
+            "--files-from" => o.paths.extend(read_list(value(&mut it, a)?)?),
+            "--label" => o.label = Some(value(&mut it, a)?.into()),
             "--plan" => o.plan = true,
             "--background" => o.background = true,
-            "--parallel" => {
-                o.parallel = value(&mut it, a)?.parse().map_err(|_| format!("{a} needs a number"))?;
-                if !(1..=8).contains(&o.parallel) {
-                    return Err("--parallel must be 1 to 8".into());
-                }
-            }
-            "--threads" => {
-                o.threads = value(&mut it, a)?.parse().map_err(|_| format!("{a} needs a number"))?;
-                if !(1..=64).contains(&o.threads) {
-                    return Err("--threads must be 1 to 64".into());
-                }
-            }
+            "--parallel" => o.parallel = up_to(8, a, value(&mut it, a)?)?,
+            "--threads" => o.threads = up_to(64, a, value(&mut it, a)?)?,
             "--json" => o.json = true,
             "--status" => status = true,
-            "--cancel" => cancel = Some(value(&mut it, a)?.to_string()),
+            "--cancel" => cancel = Some(value(&mut it, a)?),
             "-h" | "--help" => {
                 print!("{HELP}");
                 return Ok(());
             }
-            s if s.starts_with('-') && s.len() > 1 => return Err(format!("unknown option {s:?}\n\n{HELP}")),
-            s => o.paths.push(PathBuf::from(s)),
+            _ if a.starts_with('-') && a.len() > 1 => return Err(format!("unknown option {a:?}\n\n{HELP}")),
+            _ => o.paths.push(a.into()),
         }
     }
-    let cfg = match &o.config {
-        Some(p) => Some(Config::load(p)?),
-        None => None,
-    };
-    let drive = o.drive.as_deref();
+    let cfg = config.map(Config::load).transpose()?;
+    let (cfg, drive) = (cfg.as_ref(), o.drive.as_deref());
     if status {
-        return show_jobs(cfg.as_ref(), drive, o.json);
+        return show_jobs(cfg, drive, o.json);
     }
     if let Some(which) = cancel {
-        return cancel_jobs(cfg.as_ref(), drive, &which);
+        return cancel_jobs(cfg, drive, which);
     }
-    if !o.games.is_empty() {
-        let found = crate::games::find_games(cfg.as_ref(), drive, &o.games)?;
-        for g in &found {
-            o.paths.extend(g.folders.iter().cloned());
-        }
-        if o.label.is_none() {
-            o.label = Some(match found.as_slice() {
-                [one] => one.name.clone(),
-                [first, rest @ ..] => format!("{} and {} more", first.name, rest.len()),
-                [] => String::new(),
-            });
+    if !games.is_empty() {
+        let found = crate::games::find_games(cfg, drive, &games)?;
+        o.paths.extend(found.iter().flat_map(|g| g.folders.iter().cloned()));
+        if let (None, [first, rest @ ..]) = (&o.label, &found[..]) {
+            o.label = Some(and_more(&first.name, rest.len()));
         }
     }
     if o.paths.is_empty() {
         return Err(format!("prefetch needs a folder, file or game\n\n{HELP}"));
     }
-    run(&o, cfg.as_ref())
+    run(&o, cfg)
 }
 
-/// Paths listed in a file, one per line (`-`: the standard input).
-fn read_list(f: &str) -> Result<Vec<PathBuf>, String> {
-    let lines: Vec<String> = if f == "-" {
-        std::io::stdin().lock().lines().collect::<Result<_, _>>().map_err(|e| format!("reading the paths: {e}"))?
+fn up_to<T>(max: T, option: &str, v: &str) -> Result<T, String>
+where
+    T: std::str::FromStr + PartialOrd + From<u8> + Display,
+{
+    let n = v.parse().map_err(|_| format!("{option} needs a number"))?;
+    if n < T::from(1) || n > max {
+        return Err(format!("{option} must be 1 to {max}"));
+    }
+    Ok(n)
+}
+
+fn and_more(first: &str, others: usize) -> String {
+    match others {
+        0 => first.into(),
+        n => format!("{first} and {n} more"),
+    }
+}
+
+/// The paths a file (`-`: standard input) lists, one per line.
+fn read_list(file: &str) -> Result<Vec<PathBuf>, String> {
+    let text = if file == "-" {
+        let lines: io::Result<Vec<String>> = io::stdin().lock().lines().collect();
+        lines.map_err(|e| format!("reading the paths: {e}"))?.join("\n")
     } else {
-        std::fs::read_to_string(f).map_err(|e| format!("cannot read {f}: {e}"))?.lines().map(String::from).collect()
+        fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?
     };
-    Ok(lines.iter().map(|l| l.trim_end_matches('\r')).filter(|l| !l.trim().is_empty()).map(PathBuf::from).collect())
+    let lines = text.lines().map(|l| l.trim_end_matches('\r'));
+    Ok(lines.filter(|l| !l.trim().is_empty()).map(PathBuf::from).collect())
 }
 
-/// Connects to the drive's channel: the configuration's, or (without one)
-/// the drive called `drive`, or the drive whose disk has `serial`, or the
-/// only drive being served.
+/// A number in a line from the serve; 0 if it is missing.
+fn count_in(line: &str, key: &str) -> u64 {
+    num(line, key).unwrap_or(0)
+}
+
+fn text_in(line: &str, key: &str) -> String {
+    field(line, key).map(decode).unwrap_or_default()
+}
+
+/// Of a job: the bytes it is through with.
+fn done_of(line: &str) -> u64 {
+    ["fetched", "skipped", "missed"].map(|key| count_in(line, key)).iter().sum()
+}
+
+/// Connects to the channel of the configuration's drive, or else of the served drive called `drive`, or
+/// whose disk has `serial`, or the only one. Gives the channel's name too.
 pub(crate) fn connect(
     cfg: Option<&Config>,
     drive: Option<&str>,
     serial: Option<&str>,
 ) -> Result<(String, Client), String> {
-    if let Some(cfg) = cfg {
-        let name = control::channel_name(cfg);
-        let c = control::connect(&name)?;
-        if let (Some(want), Some(got)) = (serial, field(&c.hello, "serial").map(decode)) {
-            if want != got {
-                return Err(format!("the paths are not on the drive {} (its disk is {got}, theirs {want})", cfg.name));
-            }
+    let check_disk = |name: &str, c: &Client| match (serial, field(&c.hello, "serial").map(decode)) {
+        (Some(want), Some(got)) if want != got => {
+            Err(format!("the paths are not on the drive {name} (its disk is {got}, theirs {want})"))
         }
-        return Ok((name, c));
+        _ => Ok(()),
+    };
+    if let Some(cfg) = cfg {
+        let channel = control::channel_name(cfg);
+        let c = control::connect(&channel)?;
+        check_disk(&cfg.name, &c)?;
+        return Ok((channel, c));
     }
     let channels = control::list_channels();
     if channels.is_empty() {
@@ -188,167 +184,140 @@ pub(crate) fn connect(
             "no drive's control channel was found: name the drive with -c FILE".into()
         });
     }
-    if let Some(want) = drive {
-        let mut last_err = None;
-        for ch in &channels {
-            match control::connect(ch) {
-                Ok(c) if field(&c.hello, "name").map(decode).as_deref() == Some(want) => {
-                    if let (Some(s), Some(got)) = (serial, field(&c.hello, "serial").map(decode)) {
-                        if s != got {
-                            return Err(format!(
-                                "the paths are not on the drive {want} (its disk is {got}, theirs {s})"
-                            ));
-                        }
-                    }
-                    return Ok((ch.clone(), c));
-                }
-                Ok(_) => {}
-                Err(e) => last_err = Some(e),
+    let several = channels.len() > 1;
+    let (mut others, mut last_err) = (Vec::new(), None);
+    for channel in channels {
+        let c = match control::connect(&channel) {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
             }
+        };
+        let name = text_in(&c.hello, "name");
+        let found = match (drive, serial) {
+            (Some(want), _) => want == name,
+            (None, Some(want)) => want == text_in(&c.hello, "serial"),
+            (None, None) if several => return Err("several drives are being served: name one with -c FILE".into()),
+            (None, None) => true,
+        };
+        if found {
+            check_disk(&name, &c)?;
+            return Ok((channel, c));
         }
-        return Err(match last_err {
-            Some(e) => format!("the drive {want}'s control channel cannot be reached: {e}"),
-            None => format!("no drive called {want} is being served"),
-        });
+        others.push(name);
     }
-    let mut seen = Vec::new();
-    let mut last_err = None;
-    for ch in &channels {
-        match control::connect(ch) {
-            Ok(c) => {
-                let s = field(&c.hello, "serial").map(decode).unwrap_or_default();
-                if serial.map_or(true, |w| w == s) {
-                    if serial.is_none() && channels.len() > 1 {
-                        return Err("several drives are being served: name one with -c FILE".into());
-                    }
-                    return Ok((ch.clone(), c));
-                }
-                seen.push(field(&c.hello, "name").map(decode).unwrap_or_default());
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    match (last_err, seen.is_empty()) {
-        (Some(e), true) => Err(e),
-        _ => Err(format!(
-            "the paths are not on a drive being served (drives being served: {})",
-            if seen.is_empty() { "none".to_string() } else { seen.join(", ") }
-        )),
-    }
-}
-
-/// Every channel to look at for --status and --cancel.
-fn all_channels(cfg: Option<&Config>, drive: Option<&str>) -> Result<Vec<String>, String> {
-    Ok(match (cfg, drive) {
-        (Some(cfg), _) => vec![control::channel_name(cfg)],
-        (None, Some(name)) => vec![connect(None, Some(name), None)?.0],
-        (None, None) => control::list_channels(),
+    Err(match (drive, last_err) {
+        (Some(want), Some(e)) => format!("the drive {want}'s control channel cannot be reached: {e}"),
+        (Some(want), None) => format!("no drive called {want} is being served"),
+        (None, Some(e)) if others.is_empty() => e,
+        _ => format!("the paths are not on a drive being served (drives being served: {})", others.join(", ")),
     })
 }
 
+fn channels(cfg: Option<&Config>, drive: Option<&str>) -> Result<Vec<String>, String> {
+    match (cfg, drive) {
+        (Some(cfg), _) => Ok(vec![control::channel_name(cfg)]),
+        (None, Some(_)) => Ok(vec![connect(None, drive, None)?.0]),
+        (None, None) => Ok(control::list_channels()),
+    }
+}
+
 fn show_jobs(cfg: Option<&Config>, drive: Option<&str>, json: bool) -> Result<(), String> {
-    let channels = all_channels(cfg, drive)?;
+    let channels = channels(cfg, drive)?;
     if channels.is_empty() && !json {
         println!("no drive is being served");
     }
-    for ch in channels {
-        let mut c = control::connect(&ch)?;
-        let name = field(&c.hello, "name").map(decode).unwrap_or_default();
+    for channel in channels {
+        let mut c = control::connect(&channel)?;
+        let name = text_in(&c.hello, "name");
         c.send("jobs")?;
-        let mut lines = Vec::new();
+        let mut jobs = Vec::new();
         loop {
-            let l = c.recv()?;
-            if l.starts_with("ok") {
-                break;
-            }
-            if let Some(e) = l.strip_prefix("error ") {
+            let line = c.recv()?;
+            if let Some(e) = line.strip_prefix("error ") {
                 return Err(decode(e));
             }
-            lines.push(l);
-        }
-        if json {
-            for l in &lines {
-                println!("{}", job_json(&name, l));
+            if line.starts_with("ok") {
+                break;
             }
-            continue;
+            jobs.push(line);
         }
-        if lines.is_empty() {
+        if jobs.is_empty() && !json {
             println!("{name}: no prefetch jobs");
         }
-        for l in &lines {
-            let (done, total) = (done_of(l), num(l, "total").unwrap_or(0));
-            let mut t = format!(
-                "{name}: job {} {}: {} ({} of {}",
-                num(l, "id").unwrap_or(0),
-                field(l, "state").unwrap_or("?"),
-                field(l, "label").map(decode).unwrap_or_default(),
-                control::human(done),
-                control::human(total)
-            );
-            if let Some(r) = num(l, "rate").filter(|&r| r > 0) {
-                t += &format!(", {}/s", control::human(r));
-            }
-            t.push(')');
-            if let Some(e) = field(l, "error") {
-                t += &format!(": {}", decode(e));
-            }
-            println!("{t}");
+        for job in &jobs {
+            println!("{}", if json { job_json(&name, job) } else { job_text(&name, job) });
         }
     }
     Ok(())
 }
 
-fn done_of(l: &str) -> u64 {
-    num(l, "fetched").unwrap_or(0) + num(l, "skipped").unwrap_or(0) + num(l, "missed").unwrap_or(0)
+fn job_text(drive: &str, job: &str) -> String {
+    let rate = match count_in(job, "rate") {
+        0 => String::new(),
+        rate => format!(", {}/s", human(rate)),
+    };
+    format!(
+        "{drive}: job {} {}: {} ({} of {}{rate}){}",
+        count_in(job, "id"),
+        field(job, "state").unwrap_or("?"),
+        text_in(job, "label"),
+        human(done_of(job)),
+        human(count_in(job, "total")),
+        field(job, "error").map(|e| format!(": {}", decode(e))).unwrap_or_default()
+    )
+}
+
+fn job_json(drive: &str, job: &str) -> String {
+    let e = Event::new("job").text("drive", drive).add("job", count_in(job, "id"));
+    let e = e.text("state", &text_in(job, "state")).text("label", &text_in(job, "label"));
+    e.amounts(job).add("rate", count_in(job, "rate")).error(job).end()
 }
 
 fn cancel_jobs(cfg: Option<&Config>, drive: Option<&str>, which: &str) -> Result<(), String> {
-    let req = if which == "all" {
-        "cancel all".to_string()
-    } else {
-        let id: u64 = which.parse().map_err(|_| format!("--cancel needs a job number or all, not {which:?}"))?;
-        format!("cancel job={id}")
+    let request = match which.parse::<u64>() {
+        _ if which == "all" => "cancel all".into(),
+        Ok(id) => format!("cancel job={id}"),
+        Err(_) => return Err(format!("--cancel needs a job number or all, not {which:?}")),
     };
     let mut n = 0;
-    for ch in all_channels(cfg, drive)? {
-        let mut c = control::connect(&ch)?;
-        n += num(&c.ask(&req)?, "cancelled").unwrap_or(0);
+    for channel in channels(cfg, drive)? {
+        n += count_in(&control::connect(&channel)?.ask(&request)?, "cancelled");
     }
-    println!("cancelled {n} job{}", if n == 1 { "" } else { "s" });
+    println!("cancelled {}", plural(n, "job"));
     Ok(())
 }
 
-/// What the walk found.
+/// What [`walk`] found.
 #[derive(Default)]
 pub(crate) struct Walk {
-    /// Disk ranges of the files' and folders' data.
+    /// Of the files' and folders' data on the disk, as byte offsets and lengths.
     pub ranges: Vec<(u64, u64)>,
     /// Files to read through the file system, with their sizes.
     pub read: Vec<(PathBuf, u64)>,
     pub files: u64,
     pub folders: u64,
-    /// The files' sizes.
+    /// The files' sizes together.
     pub bytes: u64,
     links: u64,
-    /// Folders on other file systems, not entered.
+    /// Folders where other file systems are mounted, which are not entered.
     mounts: u64,
     pub errors: u64,
     first_error: Option<String>,
-    /// Files with more than one name, by (device, inode): counted once.
+    /// Device and inode of files with several names, to count them once.
     #[cfg(unix)]
     seen: std::collections::HashSet<(u64, u64)>,
 }
 
 impl Walk {
-    fn error(&mut self, path: &Path, e: impl std::fmt::Display) {
+    fn error(&mut self, path: &Path, e: impl Display) {
         self.errors += 1;
-        if self.first_error.is_none() {
-            self.first_error = Some(format!("{}: {e}", path.display()));
-        }
+        self.first_error.get_or_insert_with(|| format!("{}: {e}", path.display()));
     }
 
-    fn file(&mut self, vol: &Volume, path: &Path, m: &std::fs::Metadata) {
-        // Not pipes, sockets or devices.
+    /// Leaves out pipes, sockets and devices.
+    fn file(&mut self, vol: &Volume, path: &Path, m: &Metadata) {
         if !m.is_file() {
             return;
         }
@@ -359,164 +328,185 @@ impl Walk {
                 return;
             }
         }
-        let size = m.len();
         self.files += 1;
-        self.bytes += size;
+        self.bytes += m.len();
+        self.map(vol, path, m.len());
+    }
+
+    fn map(&mut self, vol: &Volume, path: &Path, size: u64) {
         match vol.map(path, size, &mut self.ranges) {
-            Ok(Mapped::ReadThrough) => self.read.push((path.to_path_buf(), size)),
             Ok(Mapped::Ranges(_)) => {}
+            Ok(Mapped::ReadThrough) => self.read.push((path.into(), size)),
             Err(e) => self.error(path, e),
         }
     }
 
-    fn folder(&mut self, vol: &Volume, path: &Path) {
-        self.folders += 1;
-        if let Err(e) = vol.map(path, 0, &mut self.ranges) {
-            self.error(path, e);
+    /// Whether the folder is on the volume.
+    #[cfg(unix)]
+    fn enters(&mut self, vol: &Volume, dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match fs::symlink_metadata(dir) {
+            Ok(m) if m.dev() == vol.dev => return true,
+            Ok(_) => self.mounts += 1,
+            Err(e) => self.error(dir, e),
         }
+        false
+    }
+
+    #[cfg(not(unix))]
+    fn enters(&mut self, _vol: &Volume, _dir: &Path) -> bool {
+        true
     }
 }
 
-/// Walks the paths without following links or entering other file
-/// systems, mapping what it finds.
+/// Finds and maps what is under the paths, without following links or leaving the volume. Calls `tick`
+/// every half second.
 pub(crate) fn walk(vol: &Volume, roots: &[PathBuf], tick: &mut dyn FnMut(&Walk)) -> Walk {
     let mut w = Walk::default();
     let mut last = Instant::now();
-    let mut stack: Vec<PathBuf> = Vec::new();
     for root in roots {
-        match std::fs::symlink_metadata(root) {
-            Ok(m) if m.file_type().is_symlink() => w.links += 1,
-            Ok(m) if m.is_dir() => stack.push(root.clone()),
+        let mut dirs = Vec::new();
+        match fs::symlink_metadata(root) {
+            Ok(m) if m.is_symlink() => w.links += 1,
+            Ok(m) if m.is_dir() => dirs.push(root.clone()),
             Ok(m) => w.file(vol, root, &m),
             Err(e) => w.error(root, e),
         }
-        while let Some(dir) = stack.pop() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                match std::fs::symlink_metadata(&dir) {
-                    Ok(m) if m.dev() != vol.dev => {
-                        w.mounts += 1;
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        w.error(&dir, e);
-                        continue;
-                    }
-                }
+        while let Some(dir) = dirs.pop() {
+            if !w.enters(vol, &dir) {
+                continue;
             }
-            w.folder(vol, &dir);
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(d) => d,
+            w.folders += 1;
+            w.map(vol, &dir, 0);
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
                 Err(e) => {
                     w.error(&dir, e);
                     continue;
                 }
             };
-            let mut subdirs = Vec::new();
-            for e in entries {
-                let e = match e {
-                    Ok(e) => e,
+            let above = dirs.len();
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
                     Err(e) => {
                         w.error(&dir, e);
                         continue;
                     }
                 };
-                let path = e.path();
-                match e.file_type() {
+                let path = entry.path();
+                match entry.file_type() {
                     Ok(t) if t.is_symlink() => w.links += 1,
-                    Ok(t) if t.is_dir() => subdirs.push(path),
-                    Ok(t) if t.is_file() => match e.metadata() {
+                    Ok(t) if t.is_dir() => dirs.push(path),
+                    // Asks nothing of pipes, sockets and devices.
+                    Ok(t) if !t.is_file() => {}
+                    Ok(_) => match entry.metadata() {
                         Ok(m) => w.file(vol, &path, &m),
-                        Err(err) => w.error(&path, err),
+                        Err(e) => w.error(&path, e),
                     },
-                    // Pipes, sockets and devices.
-                    Ok(_) => {}
-                    Err(err) => w.error(&path, err),
+                    Err(e) => w.error(&path, e),
                 }
                 if last.elapsed() >= Duration::from_millis(500) {
                     tick(&w);
                     last = Instant::now();
                 }
             }
-            subdirs.sort();
-            stack.extend(subdirs.into_iter().rev());
+            dirs[above..].sort_by(|a, b| b.cmp(a));
         }
     }
     w
 }
 
-/// Widens ranges to whole units, sorts and merges them; if there are too
-/// many for one request, also joins those less than `gap` apart, with a
-/// growing gap.
+/// Widens ranges to whole units of a disk of `size` bytes, sorts and merges them. If they are too many for
+/// one request, it also joins those that are close, by a gap that grows until they are few enough.
 pub(crate) fn prepare(mut ranges: Vec<(u64, u64)>, unit: u64, size: u64) -> Vec<(u64, u64)> {
     let unit = unit.max(4096);
-    for r in ranges.iter_mut() {
-        let s = r.0 / unit * unit;
-        let e = (r.0 + r.1).div_ceil(unit) * unit;
-        *r = (s, e.min(size).saturating_sub(s));
+    for (off, len) in &mut ranges {
+        let end = (*off + *len).div_ceil(unit) * unit;
+        *off = *off / unit * unit;
+        *len = end.min(size).saturating_sub(*off);
     }
-    ranges.retain(|r| r.1 > 0 && r.0 < size);
     ranges.sort_unstable();
-    let mut out = control::merge(ranges);
-    let mut gap = 1u64 << 20;
-    while out.len() > control::MAX_RANGES {
-        let mut joined: Vec<(u64, u64)> = Vec::with_capacity(out.len());
-        for (off, len) in out {
-            match joined.last_mut() {
-                Some(last) if off <= last.0 + last.1 + gap => last.1 = off + len - last.0,
-                _ => joined.push((off, len)),
+    let mut ranges = control::merge(ranges);
+    let mut gap = 1 << 20;
+    while ranges.len() > control::MAX_RANGES {
+        ranges.dedup_by(|next, last| {
+            let near = next.0 <= last.0 + last.1 + gap;
+            if near {
+                last.1 = next.0 + next.1 - last.0;
             }
-        }
-        out = joined;
+            near
+        });
         gap *= 4;
     }
-    out
+    ranges
 }
 
-/// A string as a JSON string.
+/// The ranges as the drive takes them, and its answer on how much of them it has.
+pub(crate) fn count(c: &mut Client, ranges: Vec<(u64, u64)>) -> Result<(Vec<(u64, u64)>, String), String> {
+    let unit = num(&c.hello, "unit").unwrap_or(64 << 10);
+    let ranges = prepare(ranges, unit, num(&c.hello, "size").unwrap_or(u64::MAX));
+    let answer = c.ask_ranges("count", &ranges)?;
+    Ok((ranges, answer))
+}
+
 pub(crate) fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
+    let mut out = String::from('"');
     for c in s.chars() {
         match c {
-            '"' => out += "\\\"",
-            '\\' => out += "\\\\",
+            '"' | '\\' => out.extend(['\\', c]),
             '\n' => out += "\\n",
             '\r' => out += "\\r",
             '\t' => out += "\\t",
-            c if (c as u32) < 0x20 => out += &format!("\\u{:04x}", c as u32),
-            c => out.push(c),
+            '\0'..='\x1f' => out += &format!("\\u{:04x}", c as u32),
+            _ => out.push(c),
         }
     }
-    out.push('"');
-    out
+    out + "\""
 }
 
-fn job_json(drive: &str, l: &str) -> String {
-    format!(
-        "{{\"event\":\"job\",\"drive\":{},\"job\":{},\"state\":{},\"label\":{},\"fetched\":{},\"skipped\":{},\
-         \"missed\":{},\"total\":{},\"rate\":{}{}}}",
-        json_str(drive),
-        num(l, "id").unwrap_or(0),
-        json_str(field(l, "state").unwrap_or("")),
-        json_str(&field(l, "label").map(decode).unwrap_or_default()),
-        num(l, "fetched").unwrap_or(0),
-        num(l, "skipped").unwrap_or(0),
-        num(l, "missed").unwrap_or(0),
-        num(l, "total").unwrap_or(0),
-        num(l, "rate").unwrap_or(0),
-        field(l, "error").map_or(String::new(), |e| format!(",\"error\":{}", json_str(&decode(e))))
-    )
+/// A line of `--json` output: an object that starts with its `event`.
+pub(crate) struct Event(String);
+
+impl Event {
+    pub(crate) fn new(name: &str) -> Event {
+        Event(format!("{{\"event\":\"{name}\""))
+    }
+
+    /// `v` must be JSON as it prints.
+    pub(crate) fn add(mut self, key: &str, v: impl Display) -> Event {
+        self.0 += &format!(",\"{key}\":{v}");
+        self
+    }
+
+    pub(crate) fn text(self, key: &str, v: &str) -> Event {
+        self.add(key, json_str(v))
+    }
+
+    /// A job's bytes, from the serve's line on it.
+    fn amounts(self, job: &str) -> Event {
+        ["fetched", "skipped", "missed", "total"].iter().fold(self, |e, key| e.add(key, count_in(job, key)))
+    }
+
+    fn error(self, job: &str) -> Event {
+        match field(job, "error") {
+            Some(e) => self.text("error", &decode(e)),
+            None => self,
+        }
+    }
+
+    pub(crate) fn end(self) -> String {
+        self.0 + "}"
+    }
 }
 
-/// Prints progress on one line that rewrites itself on a terminal, and
-/// every 10 s otherwise; nothing in JSON mode.
+/// Text for people, or events with `--json`. Progress goes to standard error: on a terminal one line that
+/// rewrites itself, elsewhere a line every 10 s.
 struct Out {
     json: bool,
     tty: bool,
     last: Option<Instant>,
+    /// Of the progress line on the terminal, in characters.
     width: usize,
 }
 
@@ -525,11 +515,10 @@ impl Out {
         if self.json {
             return;
         }
-        let mut e = std::io::stderr().lock();
+        let mut e = io::stderr().lock();
         if self.tty {
-            let pad = self.width.saturating_sub(line.chars().count());
-            let _ = write!(e, "\r{line}{}", " ".repeat(pad));
-            self.width = line.chars().count();
+            let old = std::mem::replace(&mut self.width, line.chars().count());
+            let _ = write!(e, "\r{line}{}", " ".repeat(old.saturating_sub(self.width)));
             let _ = e.flush();
         } else if self.last.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
             let _ = writeln!(e, "{line}");
@@ -537,9 +526,8 @@ impl Out {
         }
     }
 
-    /// Ends a progress line before other output.
     fn end_line(&mut self) {
-        if !self.json && self.tty && self.width > 0 {
+        if self.width > 0 {
             eprintln!();
             self.width = 0;
         }
@@ -552,470 +540,371 @@ impl Out {
         }
     }
 
-    fn event(&self, json: String) {
+    fn event(&self, e: Event) {
         if self.json {
-            println!("{json}");
+            println!("{}", e.end());
         }
     }
 }
 
-/// Files read through the file system by a few threads.
+/// Reads files through the file system with a few threads.
 struct Reader {
-    done: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-    errors: Arc<Mutex<(u64, Option<String>)>>,
-    threads: Vec<std::thread::JoinHandle<()>>,
+    shared: Arc<Reading>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+struct Reading {
+    files: Vec<(PathBuf, u64)>,
+    next: AtomicUsize,
+    /// Bytes read.
+    done: AtomicU64,
+    stop: AtomicBool,
+    /// How many files failed, and why the first did.
+    errors: Mutex<(u64, Option<String>)>,
 }
 
 impl Reader {
     fn start(files: Vec<(PathBuf, u64)>, threads: usize) -> Reader {
-        let files = Arc::new(files);
-        let next = Arc::new(AtomicUsize::new(0));
-        let done = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let errors = Arc::new(Mutex::new((0u64, None::<String>)));
         let n = threads.min(files.len());
-        let threads = (0..n)
-            .map(|_| {
-                let (files, next, done, stop, errors) =
-                    (files.clone(), next.clone(), done.clone(), stop.clone(), errors.clone());
-                std::thread::spawn(move || {
-                    let mut buf = cachedisk_engine::align::AlignedBuf::zeroed(1 << 20);
-                    while !stop.load(Relaxed) {
-                        let i = next.fetch_add(1, Relaxed);
-                        let Some((path, _)) = files.get(i) else { break };
-                        if let Err(e) = read_through(path, &mut buf, &done, &stop) {
-                            let mut g = errors.lock().unwrap_or_else(|e| e.into_inner());
-                            g.0 += 1;
-                            if g.1.is_none() {
-                                g.1 = Some(format!("{}: {e}", path.display()));
-                            }
-                        }
-                    }
-                })
-            })
-            .collect();
-        Reader { done, stop, errors, threads }
+        let shared = Arc::new(Reading {
+            files,
+            next: AtomicUsize::new(0),
+            done: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
+            errors: Mutex::default(),
+        });
+        let read = |_| {
+            let r = shared.clone();
+            thread::spawn(move || r.run())
+        };
+        Reader { threads: (0..n).map(read).collect(), shared }
     }
 
     fn finished(&self) -> bool {
         self.threads.iter().all(|t| t.is_finished())
     }
 
-    fn finish(self) -> (u64, Option<String>) {
-        for t in self.threads {
+    fn done(&self) -> u64 {
+        self.shared.done.load(Relaxed)
+    }
+
+    fn stop(&self) {
+        self.shared.stop.store(true, Relaxed);
+    }
+
+    /// Waits for the threads.
+    fn finish(&mut self) -> Result<(), String> {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
-        let g = self.errors.lock().unwrap_or_else(|e| e.into_inner());
-        (g.0, g.1.clone())
+        match &*self.shared.errors.lock().unwrap_or_else(|e| e.into_inner()) {
+            (n, Some(e)) => Err(format!("{} could not be read; the first: {e}", plural(*n, "file"))),
+            _ => Ok(()),
+        }
     }
 }
 
-/// Reads a file to its end past the system's file cache, so that the
-/// reads reach the drive (and its cache keeps what they bring in).
-fn read_through(path: &Path, buf: &mut [u8], done: &AtomicU64, stop: &AtomicBool) -> std::io::Result<()> {
-    use std::io::Read;
-    let mut f = open_uncached(path)?;
-    loop {
-        if stop.load(Relaxed) {
-            return Ok(());
+impl Reading {
+    fn run(&self) {
+        let mut buf = AlignedBuf::zeroed(1 << 20);
+        while !self.stop.load(Relaxed) {
+            let Some((path, _)) = self.files.get(self.next.fetch_add(1, Relaxed)) else { break };
+            if let Err(e) = read_through(path, &mut buf, &self.done, &self.stop) {
+                let mut errors = self.errors.lock().unwrap_or_else(|e| e.into_inner());
+                errors.0 += 1;
+                errors.1.get_or_insert_with(|| format!("{}: {e}", path.display()));
+            }
         }
-        let n = f.read(buf)?;
-        if n == 0 {
-            return Ok(());
-        }
-        done.fetch_add(n as u64, Relaxed);
     }
+}
+
+/// Reads a file to its end past the system's file cache, so that the reads reach the drive.
+fn read_through(path: &Path, buf: &mut [u8], done: &AtomicU64, stop: &AtomicBool) -> io::Result<()> {
+    let mut f = open_uncached(path)?;
+    while !stop.load(Relaxed) {
+        match f.read(buf)? {
+            0 => break,
+            n => done.fetch_add(n as u64, Relaxed),
+        };
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
-fn open_uncached(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_uncached(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
-    std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(path)
+    fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING).open(path)
 }
 
-#[cfg(target_os = "linux")]
-fn open_uncached(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::io::AsRawFd;
-    extern "C" {
-        fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+#[cfg(not(windows))]
+fn open_uncached(path: &Path) -> io::Result<File> {
+    let f = File::open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+        }
+        const POSIX_FADV_DONTNEED: i32 = 4;
+        // It drops the file's clean pages from the page cache.
+        // SAFETY: an open descriptor.
+        unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
     }
-    const POSIX_FADV_DONTNEED: i32 = 4;
-    let f = std::fs::File::open(path)?;
-    // Drops the file's clean pages from the page cache, so the reads that
-    // follow reach the drive.
-    // SAFETY: an open descriptor.
-    unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_NOCACHE: i32 = 48;
+        // SAFETY: an open descriptor.
+        unsafe { fcntl(f.as_raw_fd(), F_NOCACHE, 1) };
+    }
     Ok(f)
 }
 
-#[cfg(target_os = "macos")]
-fn open_uncached(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::io::AsRawFd;
-    extern "C" {
-        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-    }
-    const F_NOCACHE: i32 = 48;
-    let f = std::fs::File::open(path)?;
-    // SAFETY: an open descriptor.
-    unsafe { fcntl(f.as_raw_fd(), F_NOCACHE, 1) };
-    Ok(f)
-}
-
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn open_uncached(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(path)
-}
-
-fn plural(n: u64, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
+fn plural(n: u64, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
 fn run(o: &Opts, cfg: Option<&Config>) -> Result<(), String> {
-    let mut out = Out { json: o.json, tty: std::io::stderr().is_terminal(), last: None, width: 0 };
-    let roots: Vec<PathBuf> = o
-        .paths
-        .iter()
-        .map(|p| std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display())))
-        .collect::<Result<_, _>>()?;
+    let mut out = Out { json: o.json, tty: io::stderr().is_terminal(), last: None, width: 0 };
+    let first = o.paths[0].display();
+    let real = |p: &PathBuf| fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()));
+    let roots = o.paths.iter().map(real).collect::<Result<Vec<_>, _>>()?;
     let vol = volume_of(&roots[0])?;
     for r in &roots[1..] {
-        let v = volume_of(r)?;
-        if v.name != vol.name {
-            return Err(format!("{} and {} are on different volumes", o.paths[0].display(), r.display()));
+        if volume_of(r)?.name != vol.name {
+            return Err(format!("{first} and {} are on different volumes", r.display()));
         }
     }
-    let serial = match &vol.disk {
-        Disk::Serial(s) => Some(s.as_str()),
-        Disk::Other(what) => {
-            return Err(format!("{} is on {what}, not on a drive cachedisk serves", o.paths[0].display()));
-        }
-        Disk::Unknown => None,
-    };
-    // On Linux a drive is found from the path whenever the path is on one:
-    // without -c or --drive, an unknown disk is not taken to be the only
-    // drive served.
-    if serial.is_none() && cfg.is_none() && o.drive.is_none() && cfg!(target_os = "linux") {
+    let serial = vol.serial().map_err(|e| format!("{first} is {e}"))?;
+    // Linux can tell which drive a path is on: an unknown disk is not taken to be the only drive's.
+    if cfg!(target_os = "linux") && serial.is_none() && cfg.is_none() && o.drive.is_none() {
         return Err(format!(
             "{}: name the drive with -c FILE to prefetch these files anyway",
             vol.unmappable.as_deref().unwrap_or("cannot tell which drive the paths are on")
         ));
     }
-    let (_, mut c) = connect(cfg, o.drive.as_deref(), serial)?;
-    let drive = field(&c.hello, "name").map(decode).unwrap_or_default();
-    let unit = num(&c.hello, "unit").unwrap_or(64 << 10);
-    let size = num(&c.hello, "size").unwrap_or(u64::MAX);
-    let line = num(&c.hello, "line").unwrap_or(256 << 10);
+    let (channel, mut c) = connect(cfg, o.drive.as_deref(), serial)?;
     if let Some(why) = &vol.unmappable {
         out.say(&format!("note: {why}; the files are read through the file system instead"));
     }
-
-    // While the walk reads the file system's records, and while files are
-    // read through, the serve keeps what those reads bring in.
+    // The walk's own reads of the file system's records are worth keeping too.
     if !o.plan {
         c.ask("keep on")?;
     }
-    out.progress(&format!("looking at {} ...", o.paths[0].display()));
-    let w = walk(&vol, &roots, &mut |w| {
-        let mut p = Out { json: o.json, tty: out.tty, last: None, width: out.width };
-        p.progress(&format!("looking at files: {}, {}", plural(w.files, "file", "files"), control::human(w.bytes)));
-        out.width = p.width;
+    out.progress(&format!("looking at {first} ..."));
+    let mut w = walk(&vol, &roots, &mut |w| {
+        // Each of these is shown, also where progress is a line every 10 s.
+        let last = out.last.take();
+        out.progress(&format!("looking at files: {}, {}", plural(w.files, "file"), human(w.bytes)));
+        out.last = last;
     });
-    let ranges = prepare(w.ranges.clone(), unit, size);
-    let count = c.ask_ranges("count", &ranges)?;
-    let (on_ssd, mapped) = (num(&count, "on_ssd").unwrap_or(0), num(&count, "bytes").unwrap_or(0));
-    let (new_lines, free_lines, slots) = (
-        num(&count, "new_lines").unwrap_or(0),
-        num(&count, "free_lines").unwrap_or(0),
-        num(&count, "slots").unwrap_or(0),
-    );
-    let read_bytes: u64 = w.read.iter().map(|r| r.1).sum();
-    let fetch = mapped.saturating_sub(on_ssd);
+    let (ranges, counted) = count(&mut c, std::mem::take(&mut w.ranges))?;
     let label = o.label.clone().unwrap_or_else(|| {
-        let p = &o.paths[0];
-        let name = p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned());
-        if o.paths.len() > 1 {
-            format!("{name} and {} more", o.paths.len() - 1)
-        } else {
-            name
-        }
+        let name = o.paths[0].file_name().map_or(first.to_string(), |n| n.to_string_lossy().into());
+        and_more(&name, o.paths.len() - 1)
     });
+    let on_ssd = count_in(&counted, "on_ssd");
+    let read_bytes = w.read.iter().map(|r| r.1).sum();
     out.end_line();
-    out.event(format!(
-        "{{\"event\":\"plan\",\"drive\":{},\"label\":{},\"files\":{},\"folders\":{},\"bytes\":{},\"on_disk\":{},\
-         \"on_ssd\":{},\"to_fetch\":{},\"read_files\":{},\"read_bytes\":{},\"cache\":{},\"cache_free\":{},\
-         \"cache_needed\":{},\"links\":{},\"errors\":{}}}",
-        json_str(&drive),
-        json_str(&label),
-        w.files,
-        w.folders,
-        w.bytes,
-        mapped,
-        on_ssd,
-        fetch,
-        w.read.len(),
-        read_bytes,
-        slots * line,
-        free_lines * line,
-        new_lines * line,
-        w.links,
-        w.errors
-    ));
-    out.say(&format!(
-        "{label} on {drive}: {} in {}, {}",
-        plural(w.files, "file", "files"),
-        plural(w.folders, "folder", "folders"),
-        control::human(w.bytes)
-    ));
-    if mapped > 0 {
-        out.say(&format!(
-            "  {} on the SSD already, {} to fetch from the NAS",
-            control::human(on_ssd),
-            control::human(fetch)
-        ));
-    }
-    if !w.read.is_empty() {
-        out.say(&format!(
-            "  {} ({}) to read through the file system: their blocks cannot be found on the disk",
-            plural(w.read.len() as u64, "file", "files"),
-            control::human(read_bytes)
-        ));
-    }
-    out.say(&format!(
-        "  cache: {}, {} free; this needs {} more of it{}",
-        control::human(slots * line),
-        control::human(free_lines * line),
-        control::human(new_lines * line),
-        if new_lines > free_lines { " (less often used data makes room)" } else { "" }
-    ));
-    if w.links > 0 {
-        out.say(&format!("  {} not followed", plural(w.links, "link", "links")));
-    }
-    if w.mounts > 0 {
-        out.say(&format!(
-            "  {} not entered: other file systems are mounted there",
-            plural(w.mounts, "folder", "folders")
-        ));
-    }
-    if let Some(e) = &w.first_error {
-        out.say(&format!("  {} could not be looked at; the first: {e}", plural(w.errors, "path", "paths")));
-    }
-    if new_lines > slots {
-        return Err(format!(
-            "this needs {} of cache, but the cache holds {}",
-            control::human(new_lines * line),
-            control::human(slots * line)
-        ));
-    }
+    show_plan(&mut out, &c.hello, &label, &w, &counted, read_bytes)?;
     if o.plan {
         return Ok(());
     }
 
     shutdown::install(shutdown::Mode::Console);
-    let (job, total) = if ranges.is_empty() {
-        (None, 0)
-    } else {
-        let a = c.ask_ranges(&format!("prefetch label={} parallel={}", encode(&label), o.parallel), &ranges)?;
-        let (id, total) = (num(&a, "job").unwrap_or(0), num(&a, "total").unwrap_or(0));
-        out.event(format!("{{\"event\":\"queued\",\"job\":{id},\"total\":{total}}}"));
-        (Some(id), total)
-    };
-    let reader = Reader::start(w.read.clone(), o.threads);
-    if o.background {
-        if let Some(id) = job {
-            out.say(&format!(
-                "job {id} queued: {} to fetch; see cachedisk prefetch --status",
-                control::human(total.saturating_sub(on_ssd))
-            ));
+    let mut job = None;
+    if !ranges.is_empty() {
+        let request = format!("prefetch label={} parallel={}", encode(&label), o.parallel);
+        let a = c.ask_ranges(&request, &ranges)?;
+        let (id, total) = (count_in(&a, "job"), count_in(&a, "total"));
+        out.event(Event::new("queued").add("job", id).add("total", total));
+        job = Some(id);
+        if o.background {
+            let left = human(total.saturating_sub(on_ssd));
+            out.say(&format!("job {id} queued: {left} to fetch; see cachedisk prefetch --status"));
         }
-        if read_bytes > 0 {
-            while !reader.finished() {
-                if shutdown::requested() {
-                    reader.stop.store(true, Relaxed);
-                    break;
-                }
-                out.progress(&format!(
-                    "reading through the file system: {} of {}",
-                    control::human(reader.done.load(Relaxed)),
-                    control::human(read_bytes)
-                ));
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        }
-        let (errors, first) = reader.finish();
-        out.end_line();
-        shutdown::finished();
-        if let Some(e) = first {
-            return Err(format!("{} could not be read; the first: {e}", plural(errors, "file", "files")));
-        }
-        return Ok(());
     }
-
-    // Watch the job on a second connection while this one stays free for a
-    // cancel.
-    let mut watch = match job {
-        Some(id) => {
-            let mut wc = control::connect(&control_name(cfg, &c)?)?;
-            wc.send(&format!("watch job={id}"))?;
-            Some(wc)
-        }
-        None => None,
-    };
-    let t0 = Instant::now();
-    let mut result: Option<String> = None;
-    let mut cancelled = false;
-    loop {
-        if shutdown::requested() && !cancelled {
-            cancelled = true;
-            reader.stop.store(true, Relaxed);
-            if let Some(id) = job {
-                let _ = c.ask(&format!("cancel job={id}"));
-            }
-            if job.is_none() {
+    let mut reader = Reader::start(w.read, o.threads);
+    if o.background {
+        while read_bytes > 0 && !reader.finished() {
+            if shutdown::requested() {
+                reader.stop();
                 break;
             }
+            let done = human(reader.done());
+            out.progress(&format!("reading through the file system: {done} of {}", human(read_bytes)));
+            thread::sleep(Duration::from_millis(250));
         }
-        let read = reader.done.load(Relaxed);
-        let reading = if read_bytes > 0 && !reader.finished() {
-            format!("; read {} of {} through the file system", control::human(read), control::human(read_bytes))
-        } else {
-            String::new()
-        };
-        match watch.as_mut() {
-            Some(wc) => {
-                let l = wc.recv()?;
-                if let Some(e) = l.strip_prefix("error ") {
-                    return Err(decode(e));
-                }
-                let (done, total) = (done_of(&l), num(&l, "total").unwrap_or(0));
-                let state = field(&l, "state").unwrap_or("");
-                if l.starts_with("done ") {
-                    out.event(format!(
-                        "{{\"event\":\"done\",\"job\":{},\"state\":{},\"fetched\":{},\"skipped\":{},\"missed\":{},\
-                         \"total\":{},\"seconds\":{}{}}}",
-                        num(&l, "job").unwrap_or(0),
-                        json_str(state),
-                        num(&l, "fetched").unwrap_or(0),
-                        num(&l, "skipped").unwrap_or(0),
-                        num(&l, "missed").unwrap_or(0),
-                        total,
-                        field(&l, "seconds").unwrap_or("0"),
-                        field(&l, "error").map_or(String::new(), |e| format!(",\"error\":{}", json_str(&decode(e))))
-                    ));
-                    result = Some(l);
-                    watch = None;
-                    continue;
-                }
-                out.event(format!(
-                    "{{\"event\":\"progress\",\"job\":{},\"state\":{},\"fetched\":{},\"skipped\":{},\"missed\":{},\
-                     \"total\":{},\"rate\":{},\"read\":{read},\"read_total\":{read_bytes}}}",
-                    num(&l, "job").unwrap_or(0),
-                    json_str(state),
-                    num(&l, "fetched").unwrap_or(0),
-                    num(&l, "skipped").unwrap_or(0),
-                    num(&l, "missed").unwrap_or(0),
-                    total,
-                    num(&l, "rate").unwrap_or(0)
-                ));
-                let pct = (done * 100).checked_div(total).unwrap_or(100);
-                let rate = num(&l, "rate").unwrap_or(0);
-                let what = match state {
-                    "queued" => "waiting for the jobs before it".to_string(),
-                    "waiting-for-nas" => "waiting for the NAS".to_string(),
-                    _ if rate > 0 => format!(
-                        "{}/s, about {} left",
-                        control::human(rate),
-                        control::duration(total.saturating_sub(done) as f64 / rate as f64)
-                    ),
-                    _ => "starting".to_string(),
-                };
-                out.progress(&format!(
-                    "prefetch: {} of {} ({pct}%), {what}{reading}",
-                    control::human(done),
-                    control::human(total)
-                ));
-            }
-            None => {
-                if reader.finished() {
-                    break;
-                }
-                out.progress(&format!("prefetch: the NAS part is done{reading}"));
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        }
+        let read = reader.finish();
+        out.end_line();
+        shutdown::finished();
+        return read;
     }
-    reader.stop.store(cancelled, Relaxed);
-    let read_count = reader.done.clone();
-    let (read_errors, first_read_error) = reader.finish();
-    let read = read_count.load(Relaxed);
+
+    let start = Instant::now();
+    let (end, cancelled) = follow(&mut out, &mut c, &channel, job, &reader, read_bytes)?;
+    let all_read = reader.finish();
+    let read = human(reader.done());
     let _ = c.ask("keep off");
     out.end_line();
     shutdown::finished();
-    let secs = t0.elapsed().as_secs_f64();
-    let Some(l) = result else {
+    let secs = start.elapsed().as_secs_f64();
+    let Some(end) = end else {
         if cancelled {
             return Err("cancelled".into());
         }
-        if let Some(e) = first_read_error {
-            return Err(format!("{} could not be read; the first: {e}", plural(read_errors, "file", "files")));
-        }
-        out.say(&format!("done: read {} through the file system in {}", control::human(read), control::duration(secs)));
+        all_read?;
+        out.say(&format!("done: read {read} through the file system in {}", duration(secs)));
         return Ok(());
     };
-    let (fetched, skipped, missed) =
-        (num(&l, "fetched").unwrap_or(0), num(&l, "skipped").unwrap_or(0), num(&l, "missed").unwrap_or(0));
-    let state = field(&l, "state").unwrap_or("");
-    let error = field(&l, "error").map(decode);
-    match state {
-        "done" => {
-            let mut t = format!(
-                "done: {} fetched from the NAS in {}{}",
-                control::human(fetched),
-                control::duration(secs),
-                if secs > 0.5 && fetched > 0 {
-                    format!(" ({}/s)", control::human((fetched as f64 / secs) as u64))
-                } else {
-                    String::new()
-                }
-            );
-            if skipped > 0 {
-                t += &format!("; {} was on the SSD already", control::human(skipped));
-            }
-            if read_bytes > 0 {
-                t += &format!("; {} read through the file system", control::human(read));
-            }
-            out.say(&t);
-            if missed > 0 {
-                out.say(&format!(
-                    "{} could not be fetched (written meanwhile, the NAS failed, or no room); run again to retry",
-                    control::human(missed)
-                ));
-            }
-            if let Some(e) = first_read_error {
-                return Err(format!("{} could not be read; the first: {e}", plural(read_errors, "file", "files")));
-            }
-            Ok(())
+    let error = field(&end, "error").map(decode);
+    match field(&end, "state") {
+        Some("done") => {}
+        Some("cancelled") => {
+            return Err(format!("cancelled{}", error.map(|e| format!(" ({e})")).unwrap_or_default()))
         }
-        "cancelled" => Err(format!("cancelled{}", error.map_or(String::new(), |e| format!(" ({e})")))),
-        _ => Err(format!("the prefetch failed{}", error.map_or(String::new(), |e| format!(": {e}")))),
+        _ => return Err(format!("the prefetch failed{}", error.map(|e| format!(": {e}")).unwrap_or_default())),
     }
+    let [fetched, skipped, missed] = ["fetched", "skipped", "missed"].map(|key| count_in(&end, key));
+    let mut t = format!("done: {} fetched from the NAS in {}", human(fetched), duration(secs));
+    if secs > 0.5 && fetched > 0 {
+        t += &format!(" ({}/s)", human((fetched as f64 / secs) as u64));
+    }
+    if skipped > 0 {
+        t += &format!("; {} was on the SSD already", human(skipped));
+    }
+    if read_bytes > 0 {
+        t += &format!("; {read} read through the file system");
+    }
+    out.say(&t);
+    if missed > 0 {
+        out.say(&format!(
+            "{} could not be fetched (written meanwhile, the NAS failed, or no room); run again to retry",
+            human(missed)
+        ));
+    }
+    all_read
 }
 
-/// The channel the client `c` came from, to open a second connection.
-fn control_name(cfg: Option<&Config>, c: &Client) -> Result<String, String> {
-    if let Some(cfg) = cfg {
-        return Ok(control::channel_name(cfg));
+/// `hello` is the drive's greeting and `counted` its answer on the ranges. Fails if the cache is too small.
+fn show_plan(out: &mut Out, hello: &str, label: &str, w: &Walk, counted: &str, read_bytes: u64) -> Result<(), String> {
+    let drive = text_in(hello, "name");
+    let line = num(hello, "line").unwrap_or(256 << 10);
+    let [mapped, on_ssd] = ["bytes", "on_ssd"].map(|key| count_in(counted, key));
+    let [cache, free, needed] = ["slots", "free_lines", "new_lines"].map(|key| count_in(counted, key) * line);
+    let fetch = mapped.saturating_sub(on_ssd);
+    let e = Event::new("plan").text("drive", &drive).text("label", label);
+    let e = e.add("files", w.files).add("folders", w.folders).add("bytes", w.bytes);
+    let e = e.add("on_disk", mapped).add("on_ssd", on_ssd).add("to_fetch", fetch);
+    let e = e.add("read_files", w.read.len()).add("read_bytes", read_bytes);
+    let e = e.add("cache", cache).add("cache_free", free).add("cache_needed", needed);
+    out.event(e.add("links", w.links).add("errors", w.errors));
+
+    let (files, folders) = (plural(w.files, "file"), plural(w.folders, "folder"));
+    out.say(&format!("{label} on {drive}: {files} in {folders}, {}", human(w.bytes)));
+    if mapped > 0 {
+        out.say(&format!("  {} on the SSD already, {} to fetch from the NAS", human(on_ssd), human(fetch)));
     }
-    let serial = field(&c.hello, "serial").map(decode).unwrap_or_default();
-    for ch in control::list_channels() {
-        if let Ok(other) = control::connect(&ch) {
-            if field(&other.hello, "serial").map(decode).as_deref() == Some(serial.as_str()) {
-                return Ok(ch);
+    if !w.read.is_empty() {
+        out.say(&format!(
+            "  {} ({}) to read through the file system: their blocks cannot be found on the disk",
+            plural(w.read.len() as u64, "file"),
+            human(read_bytes)
+        ));
+    }
+    out.say(&format!(
+        "  cache: {}, {} free; this needs {} more of it{}",
+        human(cache),
+        human(free),
+        human(needed),
+        if needed > free { " (less often used data makes room)" } else { "" }
+    ));
+    if w.links > 0 {
+        out.say(&format!("  {} not followed", plural(w.links, "link")));
+    }
+    if w.mounts > 0 {
+        out.say(&format!("  {} not entered: other file systems are mounted there", plural(w.mounts, "folder")));
+    }
+    if let Some(e) = &w.first_error {
+        out.say(&format!("  {} could not be looked at; the first: {e}", plural(w.errors, "path")));
+    }
+    if needed > cache {
+        return Err(format!("this needs {} of cache, but the cache holds {}", human(needed), human(cache)));
+    }
+    Ok(())
+}
+
+/// Shows progress until the job and the reader are done, and cancels them on Ctrl+C. Returns the serve's
+/// last line on the job, and whether they were cancelled.
+fn follow(
+    out: &mut Out,
+    c: &mut Client,
+    channel: &str,
+    job: Option<u64>,
+    reader: &Reader,
+    read_bytes: u64,
+) -> Result<(Option<String>, bool), String> {
+    // A connection of its own: `c` stays free for a cancel.
+    let mut watch = None;
+    if let Some(id) = job {
+        let w = watch.insert(control::connect(channel)?);
+        w.send(&format!("watch job={id}"))?;
+    }
+    let (mut end, mut cancelled) = (None, false);
+    loop {
+        if shutdown::requested() && !cancelled {
+            cancelled = true;
+            reader.stop();
+            match job {
+                Some(id) => drop(c.ask(&format!("cancel job={id}"))),
+                None => break,
             }
         }
+        let read = reader.done();
+        let reading = if read_bytes > 0 && !reader.finished() {
+            format!("; read {} of {} through the file system", human(read), human(read_bytes))
+        } else {
+            String::new()
+        };
+        let Some(w) = &mut watch else {
+            if reader.finished() {
+                break;
+            }
+            out.progress(&format!("prefetch: the NAS part is done{reading}"));
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+        let l = w.recv()?;
+        if let Some(e) = l.strip_prefix("error ") {
+            return Err(decode(e));
+        }
+        let state = field(&l, "state").unwrap_or("");
+        let event = |name| Event::new(name).add("job", count_in(&l, "job")).text("state", state).amounts(&l);
+        if l.starts_with("done ") {
+            out.event(event("done").add("seconds", field(&l, "seconds").unwrap_or("0")).error(&l));
+            end = Some(l);
+            watch = None;
+            continue;
+        }
+        let (done, total, rate) = (done_of(&l), count_in(&l, "total"), count_in(&l, "rate"));
+        out.event(event("progress").add("rate", rate).add("read", read).add("read_total", read_bytes));
+        let what = match state {
+            "queued" => "waiting for the jobs before it".into(),
+            "waiting-for-nas" => "waiting for the NAS".into(),
+            _ if rate > 0 => {
+                let left = duration(total.saturating_sub(done) as f64 / rate as f64);
+                format!("{}/s, about {left} left", human(rate))
+            }
+            _ => "starting".into(),
+        };
+        let percent = (done * 100).checked_div(total).unwrap_or(100);
+        out.progress(&format!("prefetch: {} of {} ({percent}%), {what}{reading}", human(done), human(total)));
     }
-    Err("the drive's control channel went away".into())
+    Ok((end, cancelled))
 }
 
 #[cfg(test)]

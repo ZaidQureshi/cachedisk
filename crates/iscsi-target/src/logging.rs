@@ -1,21 +1,11 @@
-//! Minimal leveled logging to stderr, or to a sink the program sets (a
-//! service writes its log to a file), so the crate needs no dependencies.
+//! Leveled log lines, to stderr or to the sink a program sets.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-/// Where log lines go instead of stderr: the level and the line, without
-/// its newline.
+/// Takes the level and the line, without a newline.
 pub type Sink = Box<dyn Fn(u8, &str) + Send + Sync>;
-
-static SINK: OnceLock<Sink> = OnceLock::new();
-
-/// Sends every later log line to `sink` instead of stderr. Only the first
-/// call has an effect.
-pub fn set_sink(sink: Sink) {
-    let _ = SINK.set(sink);
-}
 
 pub const ERROR: u8 = 0;
 pub const WARN: u8 = 1;
@@ -23,33 +13,34 @@ pub const INFO: u8 = 2;
 pub const DEBUG: u8 = 3;
 pub const TRACE: u8 = 4;
 
+static SINK: OnceLock<Sink> = OnceLock::new();
 static LEVEL: AtomicU8 = AtomicU8::new(INFO);
+/// Lines show the seconds since then: the first `set_level` or line.
 static START: OnceLock<Instant> = OnceLock::new();
+
+/// Only the first call has an effect.
+pub fn set_sink(sink: Sink) {
+    let _ = SINK.set(sink);
+}
 
 /// Sets the most verbose level that is printed.
 pub fn set_level(level: u8) {
     START.get_or_init(Instant::now);
-    LEVEL.store(level.min(TRACE), Ordering::Relaxed);
+    LEVEL.store(level.min(TRACE), Relaxed);
 }
 
 #[inline]
 pub fn enabled(level: u8) -> bool {
-    level <= LEVEL.load(Ordering::Relaxed)
+    level <= LEVEL.load(Relaxed)
 }
 
 #[doc(hidden)]
 pub fn emit(level: u8, args: std::fmt::Arguments<'_>) {
-    let tag = match level {
-        ERROR => "ERROR",
-        WARN => "WARN ",
-        INFO => "INFO ",
-        DEBUG => "DEBUG",
-        _ => "TRACE",
-    };
-    let t = START.get_or_init(Instant::now).elapsed();
+    let tag = ["ERROR", "WARN ", "INFO ", "DEBUG", "TRACE"][level.min(TRACE) as usize];
+    let line = format!("{:>9.3} {tag} {args}", START.get_or_init(Instant::now).elapsed().as_secs_f64());
     match SINK.get() {
-        Some(sink) => sink(level, &format!("{:>9.3} {} {}", t.as_secs_f64(), tag, args)),
-        None => eprintln!("{:>9.3} {} {}", t.as_secs_f64(), tag, args),
+        Some(sink) => sink(level, &line),
+        None => eprintln!("{line}"),
     }
 }
 
