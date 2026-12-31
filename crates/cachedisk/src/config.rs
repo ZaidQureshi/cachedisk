@@ -1,4 +1,19 @@
 //! The configuration file: one `key = value` per line; `#` starts a comment.
+//!
+//! ```text
+//! # The NAS volume: the iSCSI disk with this SCSI serial number (Windows),
+//! # or a file (for tests).
+//! nas_serial = 0123456789abcdef
+//! cache_path = C:\ProgramData\cachedisk\cache.bin
+//! cache_size = 48G
+//! name = steam
+//! chap_secret_file = C:\ProgramData\cachedisk\loopback-chap.txt
+//! ```
+//!
+//! Where the drive's data lives is its backend's: `backend = NAME` and that
+//! backend's own keys (see [`crate::backend`]). Without a `backend` line,
+//! `nas_serial` makes an iSCSI drive and `nas_path` a file one, as before
+//! there were backends.
 
 use crate::backend::{self, Backend, BackendKind, Settings};
 use crate::names::Names;
@@ -60,10 +75,12 @@ pub struct Config {
     pub chap_secret_file: Option<PathBuf>,
     /// `None`: any process may connect.
     pub allowed_pids: Option<Vec<u32>>,
-    /// Checked only when `allowed_pids` is set.
+    /// Windows services whose process may also own it (when `allowed_pids` is set).
     pub allowed_services: Vec<String>,
     /// Threads for reads, and as many again for the other disk commands.
     pub workers: usize,
+    /// How the NAS disk and the cache file are read and written (Windows; one file descriptor serves any
+    /// number of threads elsewhere).
     #[cfg_attr(not(windows), allow(dead_code))]
     pub io: IoMode,
     /// `None`: what suits the volume, as its backend says.
@@ -73,7 +90,8 @@ pub struct Config {
     pub warm_start: bool,
     /// Whether data written back stays in the read cache.
     pub cache_writes: bool,
-    /// Seconds, as is `nas_fail_fast`.
+    /// How long a request that needs the volume may wait for it before Windows is told to try again (seconds;
+    /// kept under Windows' 25 s command timeout): `nas_wait`, or `volume_wait`.
     pub nas_wait: u64,
     pub nas_fail_fast: u64,
     pub status_path: PathBuf,
@@ -82,26 +100,49 @@ pub struct Config {
     /// `None`: the system sizes it. With the size Windows picks, large reads wait for the initiator's
     /// acknowledgements at half the speed.
     pub tcp_send_buffer: Option<usize>,
-    /// Windows' initiator stops reading for a timer tick or two when responses arrive microseconds apart.
+    /// Wait up to this many microseconds for the responses of the commands running and send them together; 0:
+    /// send what is ready at once. 0 by default, but 100 on Windows when the send gap is off: Windows' iSCSI
+    /// initiator stops reading the connection for one or two 15.6 ms timer ticks when responses arrive
+    /// microseconds apart, which made parallel reads 2 to 6 times slower. The send gap does better.
     pub tcp_coalesce_us: u32,
-    /// Bytes. Windows' initiator holds its window shut when one send carries megabytes.
+    /// The most one send call to the initiator carries, in whole PDUs. 256 KiB by default: Windows' initiator
+    /// held its window shut most of the time when a send carried megabytes, which made 1 MiB reads 3 times
+    /// slower.
     pub tcp_send_chunk: usize,
-    /// The least time between two sends; it helps Windows' initiator more than coalescing does.
+    /// The least time in microseconds from the end of one send of responses to the start of the next, waited
+    /// for while more responses join the batch; 0: none. With Windows' loopback, responses that land while
+    /// the initiator sends its next commands can hold the connection up for a timer tick. 60 on Windows by
+    /// default (0 elsewhere): with no coalescing, 32 workers and direct reads, it doubled 4 KiB reads at QD8
+    /// on G:.
     pub tcp_send_gap_us: u32,
     #[cfg_attr(not(unix), allow(dead_code))]
     pub reply_batching: bool,
     /// `None`: the system's.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub nbd_send_buffer: Option<usize>,
+    /// Connections between the kernel and serve (NBD). More than one help only programs that read with
+    /// several threads at once; the request timer then has to outlast the longest wait for the NAS.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub nbd_connections: usize,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub cpu_latency_us: CpuWake,
+    /// Connections per iSCSI session (MC/S): how many the target allows, and on Windows how many the service
+    /// opens for the drive. 1, the default, keeps the one connection Windows makes.
     pub iscsi_connections: u32,
+    /// iSCSI and NBD: reads that are wholly in the read cache are read from the cache file by the
+    /// connection's own threads, with asynchronous I/O, instead of by a worker. On by default on Windows and
+    /// Linux (macOS's NFS server has none): with the send gap, 12% more 4 KiB reads at QD1 on G:, 32% more at
+    /// QD8 and 26% more at QD32.
     pub direct_reads: bool,
-    /// Per connection; 0: no limit. One thread starts all of a connection's direct reads, so that at
-    /// high queue depths the workers have to take some.
+    /// The most direct reads in flight on one connection; more reads go to the read workers, which read in
+    /// parallel (0: no limit). One thread starts every direct read of a connection, which capped 4 threads x
+    /// QD32 at about 164k reads/s on G:; 16, the default, gave 211k and never acts at QD16 or less. On Linux
+    /// (20 Arm cores, NVMe) 4 jobs x QD32 went from 306k reads/s without direct reads to 331k with no limit
+    /// and 391k with 16.
     pub direct_reads_max: usize,
+    /// Linux and macOS: the accounts that may mount and unmount the drive, and prefetch into it, without a
+    /// password (`cachedisk service install` writes the permission rule for them on Linux; `cachedisk
+    /// allow-mount` adds one). The service's own permissions say who may on Windows.
     #[cfg_attr(windows, allow(dead_code))]
     pub mount_users: Vec<String>,
 }
@@ -356,9 +397,14 @@ impl Config {
             ));
         }
         // The kernel's NBD driver, and Windows' initiator with the send gap, keep 32 busy.
+        // 32 for the kernel's NBD driver: on the test machine 4 KiB reads at queue depth 32 were 1.5 times as fast
+        // as with 8 (2 with batched replies). 32 on Windows too, since the send gap: on G:, 4 KiB reads from 4
+        // threads at QD32 went from about 104k/s (8 workers, responses held) to 241k (32, with the gap).
         let workers = workers.unwrap_or(if frontend == Frontend::Nbd || cfg!(windows) { 32 } else { 8 });
         let workers = within("workers", workers, 1..=256, "between 1 and 256")?;
         let gap_off = cfg!(windows) && tcp_send_gap_us == 0;
+        // With the send gap on, the responses that become ready meanwhile go out together already; without it,
+        // Windows' initiator needs them held.
         let tcp_coalesce_us = tcp_coalesce_us.unwrap_or(if gap_off { COALESCE_WITHOUT_GAP_US } else { 0 });
         if overlapped && handles.is_some() {
             return Err("handles applies only with io = handles".into());

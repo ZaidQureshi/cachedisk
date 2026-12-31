@@ -17,9 +17,8 @@ pub(crate) fn backends(args: &[String]) -> Result<(), String> {
 }
 
 fn backends_json() -> Json {
-    let setting = |s: &super::Setting| {
-        obj().add("key", s.key).add("about", s.about).add("needed", s.needed).add("path", s.path)
-    };
+    let setting =
+        |s: &super::Setting| obj().add("key", s.key).add("about", s.about).add("needed", s.needed).add("path", s.path);
     let question = |q: &super::Question| {
         obj()
             .add("key", q.key)

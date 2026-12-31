@@ -1,8 +1,23 @@
-//! The `disk` backend: a drive's data in a GPT partition of cachedisk's own type, which operating
-//! systems leave alone, on a disk of this computer.
+//! The `disk` backend: a drive's data in a partition on a disk of this
+//! computer. A big, slow disk and a small, fast SSD become one big, fast
+//! drive; nothing goes over a network.
 //!
-//! Every open looks for the partition by its unique GUID, as a disk's number and name change. A disk that
-//! goes away is an outage, as with a NAS: the engine opens the device again.
+//! ```text
+//! backend = disk
+//! disk_partition = 3F2504E0-4F89-41D3-9A0C-0305E82C3301   # its unique GUID
+//! ```
+//!
+//! The partition is a GPT partition of cachedisk's own type
+//! ([`PARTITION_TYPE`]), named "cachedisk NAME", and holds the same image as
+//! a NAS volume. Operating systems leave a partition of a type they do not
+//! know alone: Windows gives it no drive letter and no volume, Linux and
+//! macOS mount nothing from it.
+//!
+//! At every open the partition is looked for by its unique GUID (never by
+//! a disk's number or name, which change), refused unless its type is
+//! cachedisk's, and opened for direct I/O with every request kept inside
+//! it. A disk that goes away is an outage, as a NAS that goes down is: the
+//! engine opens the device again, and the partition is looked for afresh.
 
 // Windows reads partition tables through its own calls.
 #[cfg_attr(windows, allow(dead_code))]

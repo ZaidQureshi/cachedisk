@@ -1,6 +1,17 @@
-//! Keeps the CPUs from sleeping deeply while requests come in: each request wakes several threads, and leaving a
-//! deep idle state takes up to hundreds of microseconds. The PM QoS request that does it is the whole system's:
-//! every CPU stays shallower while it is held.
+//! Keeps the CPUs from sleeping deeply while the drive is busy.
+//!
+//! Each request passes through several threads, and each hand-off wakes a
+//! thread whose CPU may have dropped into an idle state that takes tens to
+//! hundreds of microseconds to leave. While requests come in, serve holds a
+//! request on Linux's PM QoS interface (/dev/cpu_dma_latency) that the
+//! CPUs wake within the configured time, which keeps them out of the deeper
+//! states; a second after the last request it lets go, and the CPUs sleep as
+//! usual. The interface is the whole system's: every CPU stays shallower
+//! while it is held.
+//!
+//! By default the time is that of the shallowest idle state that is not a
+//! busy loop (WFI on Arm, C1 on x86): asking for less would keep x86 CPUs
+//! spinning in their POLL state.
 
 use iscsi_target::{info, warn};
 use std::fs::{self, File, OpenOptions};

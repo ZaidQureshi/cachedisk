@@ -1,4 +1,10 @@
-//! Where a connection's time goes between the initiator and the disk, and what the TCP stack reports.
+//! Where a connection's time goes between the initiator and the disk:
+//! pauses while the target has nothing to do, waits for the writer
+//! thread, sends, and what the TCP stack reports (Windows). Also the TCP
+//! test switches: quick acknowledgements and the send buffer size.
+//!
+//! The counters are cheap enough to stay on: a few clock reads and one
+//! uncontended lock per command.
 
 use std::io;
 use std::net::TcpStream;

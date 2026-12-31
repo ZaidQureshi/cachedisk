@@ -1,4 +1,12 @@
-//! The smallest backend: the volume is a file, or on Linux and macOS a device's path.
+//! The `file` backend: the volume is a file, or on Linux and macOS a
+//! device's path. The tests use it, and it is the smallest backend there
+//! is: a worked example for writing another.
+//!
+//! ```text
+//! backend = file              # optional: nas_path says so
+//! nas_path = /srv/cachedisk/volume.img
+//! nas_sector = 4096           # its sector size (default 4096)
+//! ```
 
 use super::{any_value, Backend, BackendKind, OpenOptions, Setting, Settings, VolumeId};
 use crate::admin::fmt_size;

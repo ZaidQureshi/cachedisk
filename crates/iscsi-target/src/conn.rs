@@ -1,6 +1,11 @@
-//! One connection: login, then the full feature phase, in which this thread reads PDUs and runs the
-//! commands that only touch memory, and a writer thread sends. Only the writer assigns StatSN, so status
-//! numbers go out in order.
+//! One iSCSI connection: login, then the full feature phase.
+//!
+//! The reading thread parses PDUs, collects Data-Out, executes SCSI commands
+//! and hands everything it wants to send to a writer thread. Only the writer
+//! assigns StatSN, so status numbers always go out in order. A connection
+//! may share its session with others (see the `session` module). Reads the
+//! device can serve straight from a file skip the worker pools (see the
+//! `fast` module).
 
 mod fast;
 
@@ -115,7 +120,11 @@ impl Task {
 enum Out {
     Scsi(Response),
     /// Any other PDU, but for its sequence numbers and data length. `close` ends the connection after it.
-    Pdu { header: Bhs, data: Vec<u8>, close: bool },
+    Pdu {
+        header: Bhs,
+        data: Vec<u8>,
+        close: bool,
+    },
 }
 
 fn final_pdu(opcode: u8, itt: u32) -> Bhs {
@@ -467,7 +476,10 @@ enum Auth {
     Pending,
     /// We chose CHAP, and the initiator has to offer its algorithms.
     Chosen,
-    Challenged { id: u8, challenge: [u8; 16] },
+    Challenged {
+        id: u8,
+        challenge: [u8; 16],
+    },
     /// Also when none is needed.
     Done,
 }
@@ -913,7 +925,9 @@ impl Reader<'_> {
         self.tx.pdu(h, bhs.0.to_vec());
     }
 
-    /// Requests out of the CmdSN window are silently ignored (RFC 7143, 4.2.2.1); immediate ones never are.
+    /// Checks the CmdSN of a request and advances ExpCmdSN for a non-immediate one. The request must be
+    /// silently ignored when its CmdSN lies outside [ExpCmdSN, MaxCmdSN] (RFC 7143, 4.2.2.1) or, in a session
+    /// of several connections, has arrived already. Immediate requests are always taken.
     fn cmd_sn(&self, bhs: &Bhs) -> Sn {
         if bhs.is_immediate() {
             return Sn::Take;
@@ -999,8 +1013,7 @@ impl Reader<'_> {
         // Not zeroed: the command runs only once its data has filled the buffer.
         let mut buf = self.conn.pool.take(edtl);
         pdu::read_data(rd, &mut buf[..imm])?;
-        let mut p =
-            Pending { task, buf, received: imm, sequences: Vec::new(), requested: imm, r2tsn: 0, failed: None };
+        let mut p = Pending { task, buf, received: imm, sequences: Vec::new(), requested: imm, r2tsn: 0, failed: None };
         let burst_end = (self.params.first_burst_length as usize).min(edtl);
         if !fin && !self.params.initial_r2t && imm < burst_end {
             p.sequences.push(DataSequence { ttt: RESERVED_TAG, next_offset: imm, end: burst_end, next_data_sn: 0 });
@@ -1214,8 +1227,10 @@ impl Reader<'_> {
         }
     }
 
-    /// ABORT TASK (RFC 7143, 11.5.1). A running command cannot be stopped, but its response can be dropped:
-    /// `None` means that `fence` waits for that. Else returns the response.
+    /// ABORT TASK (RFC 7143, 11.5.1). Commands run to completion as they arrive, so only writes still waiting
+    /// for Data-Out can be stopped; an aborted task gets no SCSI Response. In a session of several
+    /// connections the task may be on any of them. Returns the response, or `None` if `fence` waits for the
+    /// task to finish.
     fn abort_task(&mut self, bhs: &Bhs, fence: &Arc<Fence>) -> Option<u8> {
         let rtt = bhs.u32_at(20);
         if let Some(p) = self.pending.remove(&rtt) {
@@ -1423,7 +1438,8 @@ impl Writer {
         }
     }
 
-    /// The send gap: keeps the batch until `until`, spinning, while what is ready joins it.
+    /// Keeps the batch until `until`, spinning, while the messages that are ready join it: the send gap. A
+    /// batch that holds 256 KiB, or grows to it, goes at once. Returns true when the connection should close.
     fn hold(&mut self, until: Instant) -> bool {
         let began = Instant::now();
         if began >= until || self.w.len() >= COALESCE_MAX_BYTES {
@@ -1441,7 +1457,8 @@ impl Writer {
         close
     }
 
-    /// Adds to the batch.
+    /// Takes a message from the reader or a worker into the batch, timing how long a SCSI response waited for
+    /// the writer. Returns true when the connection should close.
     fn take(&mut self, out: Out) -> bool {
         match out {
             Out::Scsi(r) => {
@@ -1490,8 +1507,7 @@ impl Writer {
             return;
         }
         // A large read goes out from its own buffer, a small one is copied.
-        let (kept, copied) =
-            if len >= sendq::DIRECT_MIN { (self.w.keep(data), None) } else { (0, Some(data)) };
+        let (kept, copied) = if len >= sendq::DIRECT_MIN { (self.w.keep(data), None) } else { (0, Some(data)) };
         let (mut offset, mut data_sn, mut burst_left) = (0, 0, self.max_burst);
         while offset < len {
             let chunk = self.mrdsl.min(len - offset).min(burst_left);

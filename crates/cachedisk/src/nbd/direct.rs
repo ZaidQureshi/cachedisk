@@ -1,10 +1,27 @@
-//! Direct reads: a read that the read cache holds entirely comes straight from the cache file through an
-//! io_uring. The connection's reader starts it, and the connection's completion thread answers it, without a
-//! worker. The pieces of a large read are read at the same time. Any other read goes to the read workers, as does
-//! one whose cache read fails: the engine then drops those blocks, and the worker reads them from the NAS.
+//! Direct reads: a read that the read cache holds entirely is read from the
+//! cache file through an io_uring, started by the connection's own thread
+//! as it takes the request, and answered by the connection's completion
+//! thread, with no worker in between (the iSCSI target's direct reads, for
+//! the kernel's NBD driver). The pieces of a large read are read at the
+//! same time. Any other read goes to the read workers, as does one past
+//! `direct_reads_max` in flight on the connection, and one whose cache read
+//! fails: the engine then drops those blocks from the cache, and the worker
+//! reads them from the NAS.
 //!
-//! Both ways go in batches, to save system calls: the reader hands the kernel the reads of all requests it has
-//! taken ([`Direct::submit`]), and the completion thread sends the replies of all reads it finds ended.
+//! A large read (more than 64 KiB) is read directly only while at most one
+//! other request is in flight; otherwise the workers read it. The
+//! completion thread copies the reply of every direct read into the socket
+//! itself, and one thread copying every large reply made 1 MiB reads at
+//! queue depth 8 29% slower than the workers, which each copy their own,
+//! on the test machine (20 Arm cores, an NVMe SSD), while sequential reads
+//! through the page cache, one or two requests at a time, were 36% faster
+//! directly.
+//!
+//! The connection's thread hands the kernel the reads of all the requests
+//! it has taken in one go ([`Direct::submit`], once no more are waiting in
+//! its buffer), and the completion thread sends the replies of all the
+//! reads it finds ended in one go: one system call each way for a burst of
+//! reads, rather than one per read.
 
 use super::server::{reply_head, Request, Shared};
 use crate::outbox::{Done as _, Reply, MAX_HANDED_OVER};
@@ -60,8 +77,9 @@ impl Direct {
         Ok(Direct { aio, conn, max, jobs: AtomicUsize::new(0), stop: AtomicBool::new(false) })
     }
 
-    /// Starts reading `r`, which the kernel gets with the next [`Direct::submit`] at the latest; or gives it back,
-    /// for the workers.
+    /// Starts reading `r` directly when the read cache holds all of it, fewer than `max` direct reads are in
+    /// flight and, for a large read, at most one other request; otherwise gives it back, for the workers. The
+    /// kernel gets the read with the next [`Direct::submit`] (or sooner).
     pub(super) fn start(&self, sh: &Shared, r: Request) -> Option<Request> {
         thread_local! {
             static PIECES: RefCell<Vec<HitPiece>> = const { RefCell::new(Vec::new()) };

@@ -1,23 +1,38 @@
-//! The control channel, by which `cachedisk prefetch` and the app talk to a running serve: on Windows the named
-//! pipe `\\.\pipe\cachedisk-control-NAME`, elsewhere a Unix socket beside the status file.
+//! The control channel: how `cachedisk prefetch` (and the app) talk to a
+//! running serve or service. One per drive: on Windows the named pipe
+//! `\\.\pipe\cachedisk-control-NAME`, on Linux and macOS a Unix socket beside
+//! the status file (`NAME.control`).
 //!
-//! It carries lines of text. The client opens with [`HELLO`], and the server checks who it is and answers with
-//! what it knows of the drive. Then each request gets one line, `ok ...` or `error TEXT`; `watch` gets
-//! `progress ...` lines before it, and `jobs` a line for each job:
+//! The channel carries text lines of at most [`MAX_LINE`] bytes. The client
+//! opens with [`HELLO`]; the server checks who it is (see the platform
+//! modules) and answers `ok` with what it knows of the drive:
 //!
 //! ```text
-//! count                              the ranges follow, one a line: hex offset and length
-//! prefetch label=TEXT parallel=N     so here
-//! end                                ends the ranges
-//! watch job=ID
-//! jobs
-//! cancel job=ID | cancel all
-//! keep on | keep off                 reads fill the cache: until off, the connection ends or 30 minutes pass
-//! hello
-//! quit
+//! > cachedisk-control 1
+//! < ok name=steam serial=NASDISK0123456789ABCDEF size=1748... cache=... used=... unit=65536 line=262144 jobs=0
+//! > count
+//! > 1a2b0000 40000          (ranges: hex offset and length on the disk)
+//! > end
+//! < ok bytes=262144 on_ssd=65536 lines=1 new_lines=0 free_lines=12 slots=4000
+//! > prefetch label=Some%20Game parallel=4
+//! > ...ranges...
+//! > end
+//! < ok job=3 total=262144
+//! > watch job=3
+//! < progress job=3 state=running fetched=... skipped=... missed=... total=... rate=...   (about every second)
+//! < done job=3 state=done fetched=... skipped=... missed=... total=... seconds=1.5
+//! > jobs
+//! < job id=3 state=done label=Some%20Game fetched=... skipped=... missed=... total=... rate=0 ahead=0
+//! < ok jobs=1
+//! > cancel job=3            (or: cancel all)
+//! < ok cancelled=0
+//! > keep on                 (keep what reads bring in, until off, the
+//! < ok                       connection closes, or 30 minutes pass)
 //! ```
 //!
-//! Labels and errors are percent-encoded. No disk data passes here.
+//! Errors are `error TEXT`. Labels and error texts are percent-encoded.
+//! Nothing on the channel carries disk data: a client can only name ranges
+//! to fetch into the cache, count what is cached, and see and cancel jobs.
 
 use crate::config::Config;
 use cachedisk_engine::prefetcher::{JobInfo, JobState, Prefetcher, MAX_PARALLEL};
@@ -45,7 +60,8 @@ pub(crate) const MAX_RANGES: usize = 1_000_000;
 pub(crate) const MAX_CONNECTIONS: usize = 8;
 /// How often `watch` reports.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
-/// After it a client that sent nothing loses its place.
+/// How long a new connection may take to send its first line: a client that connects and sends nothing must
+/// not hold a place for ever.
 pub(crate) const FIRST_LINE_WAIT: Duration = Duration::from_secs(10);
 
 /// The pipe's name or the socket's path.

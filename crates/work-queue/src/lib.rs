@@ -1,6 +1,18 @@
-//! Idle workers sleep on a stack and the last to sleep is woken first, so a light load stays on the
-//! few threads whose CPUs are awake. A condition variable wakes the longest-idle thread, whose CPU
-//! may take hundreds of microseconds to leave its sleep state (4 KiB reads were 2.3 times slower).
+//! A queue of work for a fixed group of threads.
+//!
+//! Workers that find nothing to do sleep on a stack, and the worker that
+//! went to sleep last is woken first. A light load then stays on the few
+//! threads whose CPUs are still awake, however many threads there are:
+//! waking the longest-idle thread instead, as a condition variable does,
+//! rotates the work over every thread and CPU, and on a quiet machine each
+//! of those CPUs has dropped into a sleep state that takes tens to hundreds
+//! of microseconds to leave. (On a Linux test machine that made 4 KiB reads
+//! at queue depth 4 2.3 times slower.)
+//!
+//! A push wakes a worker only when the queue holds more items than there are
+//! workers already on their way to it, so a burst does not wake every
+//! thread, and an item that a running worker will take anyway costs no
+//! wake-up.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::*};
@@ -51,10 +63,13 @@ impl<T> WorkQueue<T> {
     }
 
     fn lock(&self) -> MutexGuard<'_, State<T>> {
+        // No code that can panic runs under the lock, but a poisoned lock must not take every worker down.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Also queues after [`close`](Self::close), for workers that have not finished yet.
+    /// Queues an item, waking a worker for it if every worker that will look at the queue already has an item
+    /// waiting for it. After [`close`](Self::close) the item is still queued and taken by workers that have
+    /// not finished yet.
     pub fn push(&self, item: T) {
         let mut st = self.lock();
         st.items.push_back(item);

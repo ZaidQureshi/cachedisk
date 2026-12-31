@@ -1,3 +1,16 @@
+//! The names a drive gives itself where other systems keep them: its
+//! iSCSI names, its disk's vendor, product and serial number, and on Linux
+//! its NBD device's backend name. `names` in the configuration picks them:
+//!
+//! - `names = cachedisk`, which `cachedisk setup` writes for every new drive;
+//! - `names = nasdisk`, the names of cachedisk before it was renamed, and
+//!   the default when the setting is absent: a drive set up then keeps the
+//!   disk Windows, the NAS and its file systems know, with the program
+//!   renamed under it.
+//!
+//! Only the defaults follow `names`: `iqn`, `name`, `chap_user` and
+//! `nas_initiator_name` set in the configuration stay as they are.
+
 use std::fmt;
 
 /// The names a drive gives itself where other systems keep them. Drives set up before the program was
@@ -11,9 +24,8 @@ pub enum Names {
 
 impl Names {
     pub fn parse(v: &str) -> Result<Names, String> {
-        Names::of_word(&v.to_ascii_lowercase()).ok_or_else(|| {
-            "names must be cachedisk (new drives) or nasdisk (drives set up before the rename)".into()
-        })
+        Names::of_word(&v.to_ascii_lowercase())
+            .ok_or_else(|| "names must be cachedisk (new drives) or nasdisk (drives set up before the rename)".into())
     }
 
     fn of_word(word: &str) -> Option<Names> {
@@ -27,6 +39,8 @@ impl Names {
         }
     }
 
+    /// The drive's iSCSI target name, unless `iqn` sets one (Windows logs in to it, and saves it with the
+    /// login).
     pub fn target_iqn(self, drive: &str) -> String {
         format!("iqn.2026-12.local.{self}:{drive}")
     }

@@ -1,16 +1,28 @@
-//! The engine's disk as one file for the operating system's own NFS client: NFSv3 and its MOUNT protocol
-//! (RFC 1813) over ONC RPC (RFC 5531) on a Unix socket.
+//! Serves the engine's disk to the operating system's own NFS client as one
+//! file in one directory: NFSv3 (RFC 1813) and its MOUNT protocol, over ONC
+//! RPC (RFC 5531) on a stream socket, a Unix socket that only root can open.
 //!
-//! Only root may use the file, and nothing can be made, removed or renamed. No attribute ever changes, not even
-//! a time, so that the client keeps its cache across a restart of this server.
+//! The file, `disk.img`, is the disk: its size is the disk's size, and its
+//! bytes are the disk's bytes. Nothing can be made, removed or renamed, and
+//! only root (AUTH_SYS uid 0) may read or write the file. The attributes
+//! never change, not even the times, so the client keeps what it has cached
+//! across a restart of this server.
 //!
-//! Reads have workers of their own, and writes and commits others; the thread that read any other call answers
-//! it at once. While the NAS is away for now, data calls get "try later" (NFS3ERR_JUKEBOX): holding them would
-//! make the client call the server unresponsive, and offer the user to disconnect. Once the engine gives the
-//! NAS up they fail.
+//! Reads go to workers of their own and writes and commits to others, as in
+//! the NBD server; every other request is answered by the thread that read
+//! it, so the client always hears back at once. A request that finds the NAS
+//! away for now (the engine's NasWaiting, after `nas_wait`) is answered "try
+//! later" (NFS3ERR_JUKEBOX): the client sends it again after 4 seconds, then
+//! after up to 30, and with the `mutejukebox` mount option it never calls the
+//! server unresponsive (holding the request instead would, after 30 seconds
+//! without an answer, and could put up a dialog that offers to disconnect).
+//! Once the engine gives up on the NAS (NasDown) the request fails (EIO).
 //!
-//! An unstable write is in the write log when it is answered, which outlives a crash of this program. So the
-//! write verifier lasts as long as the machine runs, and after such a crash the next serve takes the mount over.
+//! Unstable writes are answered once they are in the write log, which keeps
+//! them through a crash of this program: the write verifier stays the same
+//! for as long as the machine runs with the same volume and cache, so a
+//! serve started after a crash takes over the mount, and the client need
+//! not send again the writes it had not committed yet.
 
 use super::xdr::{pad, Dec, Enc, Short};
 use crate::outbox::{self, Outbox, Reply};
@@ -577,8 +589,7 @@ impl Shared {
         let header = parse_head(&rec);
         let reply = match header {
             Ok(Header::Call(h))
-                if (h.prog, h.vers) == (NFS_PROG, 3)
-                    && matches!(h.procedure, PROC_READ | PROC_WRITE | PROC_COMMIT) =>
+                if (h.prog, h.vers) == (NFS_PROG, 3) && matches!(h.procedure, PROC_READ | PROC_WRITE | PROC_COMMIT) =>
             {
                 match self.data_call(&h, &rec) {
                     Ok(op) => {

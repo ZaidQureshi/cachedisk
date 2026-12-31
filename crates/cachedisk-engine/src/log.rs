@@ -1,6 +1,18 @@
-//! The write log: records of a 4 KiB header and the data of its writes, back to back and padded to
-//! 4 KiB. Log positions (LSNs) count bytes from the start of the log's life and never wrap; the byte
-//! at LSN `x` is at `x % size` in the log region.
+//! The write log's record format, and the ring that maps log positions to
+//! the cache device.
+//!
+//! A record is a 4 KiB header followed by the data of its write entries,
+//! back to back and padded to 4 KiB. Positions in the log (LSNs) count bytes
+//! from the start of the log's life and never wrap; the record at LSN `x`
+//! lives at `x % size` within the log region, and may continue at its start.
+//!
+//! Header layout (little-endian): magic 0..16, version 16, entry count 20,
+//! sequence 24, LSN 32, epoch 40, boot 48, cache uuid 56..72, data length
+//! 72, data CRC 76, entries from 80 (16 bytes each: byte offset on the
+//! virtual disk with bit 0 set for a TRIM, then the length in 512-byte
+//! sectors, then 4 reserved bytes), header CRC 4092.
+//!
+//! See `docs/write-back.md` for how records are written and replayed.
 
 use crate::align::AlignedBuf;
 use crate::crc32c::crc32c;

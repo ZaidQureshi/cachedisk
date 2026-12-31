@@ -1,6 +1,15 @@
-//! `nas-find`: the volumes a NAS offers over iSCSI. It only reads, and needs no admin rights: on every
-//! system it uses cachedisk's own initiator, with a random ISID so that it ends no session of a running
-//! drive.
+//! `nas-find`: what a NAS offers over iSCSI, for setting a drive up. It asks
+//! the portal which targets it has (a discovery session), logs in to each
+//! and says what its LUN 0 is: its size and serial number, and whether it
+//! is blank, already a cachedisk volume (with its label), or holds other
+//! data.
+//!
+//! It only reads, and needs no administrator rights: on every system it
+//! uses cachedisk's own initiator, under the iSCSI name this computer logs in
+//! with (on Windows the Windows initiator's name, which a NAS target may be
+//! set to admit; on Linux and macOS cachedisk's own), with a random ISID, so
+//! that it never ends a session of a running drive. The CHAP secret comes
+//! on standard input, never on the command line.
 
 use crate::admin::fmt_size;
 use crate::backend::{contents_of, Contents};
@@ -22,7 +31,8 @@ pub(crate) struct Found {
     pub volume: Result<(DiskInfo, Contents), String>,
 }
 
-/// On Windows the name of the Windows initiator, which a NAS target may be set to admit.
+/// The iSCSI name to log in with: on Windows the Windows initiator's (or its usual form, if the initiator
+/// cannot say), else the one a new drive logs in with.
 pub(crate) fn initiator_name() -> String {
     #[cfg(windows)]
     {

@@ -1,13 +1,22 @@
-//! Setting a drive up on a disk partition, on Windows and Linux. Each disk of this computer offers picks:
+//! Setting a drive up on a disk partition, on Windows and Linux (on macOS
+//! the partition is made by hand). `volumes disk` lists what setup can do
+//! with each disk of this computer that could hold a drive:
 //!
-//! - `keep`: a partition of cachedisk's type that is there already; what it holds is kept;
-//! - `free`: free space in a GPT, which becomes a new partition;
-//! - `whole`: the whole disk, with a new GPT and one partition;
-//! - `part`: a partition, replaced by a new one in its place.
+//! - `keep`: a partition of cachedisk's type that is there already (a drive
+//!   removed earlier, or one made by hand): setup keeps what it holds;
+//! - `free`: free space in a GPT partition table, which becomes a new
+//!   partition: nothing is erased;
+//! - `whole`: the whole disk, with a new GPT partition table and one
+//!   partition: everything on it is erased;
+//! - `part`: a partition, replaced by a new one in its place: what it
+//!   holds is erased.
 //!
-//! A pick names the disk as the system names it now, with a fingerprint. Setup lists the disks again with
-//! admin rights and goes on only with the very same candidate, so that a disk that changed in between is
-//! never erased.
+//! A pick names the disk as the system names it now (`sdb`, disk 2), with
+//! a fingerprint of the disk's size, identity and partitions. Setup looks
+//! at the disks again, with administrator rights, and goes on only if it
+//! finds the very same candidate: a disk that changed in between is never
+//! what gets erased. The partition table is changed by the system's own
+//! tools (sfdisk and partx, Windows' Storage cmdlets).
 
 // macOS lists nothing: its tests use the rules all the same.
 #![cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
@@ -81,11 +90,27 @@ pub(super) struct PartView {
 /// What a `disk_pick` names: a disk's `key`, with the fingerprint `fp` it had when listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PickId {
-    Whole { key: String, fp: String },
+    Whole {
+        key: String,
+        fp: String,
+    },
     /// `start` and `len` in bytes.
-    Free { key: String, start: u64, len: u64, fp: String },
-    Part { key: String, number: u32, fp: String },
-    Keep { key: String, number: u32, id: Guid },
+    Free {
+        key: String,
+        start: u64,
+        len: u64,
+        fp: String,
+    },
+    Part {
+        key: String,
+        number: u32,
+        fp: String,
+    },
+    Keep {
+        key: String,
+        number: u32,
+        id: Guid,
+    },
 }
 
 impl fmt::Display for PickId {
@@ -477,7 +502,8 @@ mod imp {
         again_while(until, not_ready, || s.flush())
     }
 
-    /// Windows' ERROR_NOT_READY, which a disk can answer while it takes in a change of its partition table.
+    /// Windows' "the device is not ready" (ERROR_NOT_READY). A disk said it once in CI to the first write
+    /// after setup changed its partition table: it says so for as long as it is taking a change in.
     pub fn not_ready(e: &io::Error) -> bool {
         cfg!(windows) && e.raw_os_error() == Some(21)
     }

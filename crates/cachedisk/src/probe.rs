@@ -1,10 +1,20 @@
-//! `cachedisk probe-flush`: whether a flush really reaches a raw disk. It times plain writes, writes with a
-//! flush, write-through (FUA) writes, and writes with a SYNCHRONIZE CACHE sent straight to the disk: a
-//! flush as fast as a plain write went nowhere.
+//! `cachedisk probe-flush`: times plain writes, writes followed by a cache
+//! flush, write-through (FUA) writes, and writes followed by a SYNCHRONIZE
+//! CACHE command sent straight to the disk, on a raw disk.
 //!
-//! Windows sends neither flushes nor FUA to a disk without a volatile cache, or one the user marked as
-//! power protected. So the probe prints what Windows and the disk say about the cache, and `scsi-sync`
-//! bypasses Windows' decision. Windows only, and it destroys what the disk holds from `--offset` on.
+//! Write-back frees space in the SSD write log only after the NAS has made the
+//! data durable, so it has to know that a flush really reaches the NAS's
+//! disks. A flush that returns as fast as a plain write did not.
+//!
+//! Windows decides by itself whether a flush or a write-through request
+//! becomes a SCSI command: it sends none to a disk that reports no volatile
+//! write cache, or that the user marked as power protected. So the probe
+//! first prints what Windows believes about the disk's cache and what the
+//! disk's caching mode page says, and the `scsi-sync` mode bypasses Windows'
+//! decision by sending SYNCHRONIZE CACHE(10) itself.
+//!
+//! Windows only. It writes 4 KiB blocks, 64 KiB apart, starting at
+//! `--offset`, and so destroys whatever is there.
 
 use crate::{parse_size, value};
 
@@ -179,8 +189,9 @@ mod imp {
         let inp: *const StoragePropertyQuery = &q;
         let mut p = WriteCacheProperty::default();
         // SAFETY: both are the structures the control code expects.
-        let n = unsafe { ioctl(f, IOCTL_STORAGE_QUERY_PROPERTY, inp.cast(), size_of::<StoragePropertyQuery>(), &mut p) }
-            .map_err(|e| e.to_string())?;
+        let n =
+            unsafe { ioctl(f, IOCTL_STORAGE_QUERY_PROPERTY, inp.cast(), size_of::<StoragePropertyQuery>(), &mut p) }
+                .map_err(|e| e.to_string())?;
         if n < size_of::<WriteCacheProperty>() - 1 {
             return Err(format!("short answer ({n} bytes)"));
         }

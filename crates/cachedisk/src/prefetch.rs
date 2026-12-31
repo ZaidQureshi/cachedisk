@@ -1,8 +1,18 @@
-//! `cachedisk prefetch`: loads folders and files of a served drive into its SSD cache ahead of use.
+//! `cachedisk prefetch`: loads folders and files of a served drive into its
+//! SSD cache ahead of use, so that a game, say, starts and loads at SSD
+//! speed the first time.
 //!
-//! It finds where the files' data lies on the drive's disk ([`crate::fsmap`]) and hands those ranges to the
-//! drive's serve over its control channel ([`crate::control`]), which fetches what is missing. Files whose
-//! blocks cannot be found are read through the file system, while the serve keeps what those reads bring in.
+//! The command runs as the user. It walks the paths (without following
+//! links), finds where each file's data lies on the drive's disk (see
+//! [`crate::fsmap`]), and hands the ranges to the drive's serve or service
+//! over its control channel (see [`crate::control`]), which fetches the
+//! missing blocks from the NAS in the background, in disk order, at the
+//! NAS's lowest priority, and keeps them in the cache's main queue. Files
+//! whose blocks cannot be found are read through the file system while the
+//! serve keeps what those reads bring in.
+//!
+//! Without `--background` it shows progress until the job is done; Ctrl+C
+//! cancels the job.
 
 use crate::config::Config;
 use crate::control::{self, decode, duration, encode, field, human, num, Client};
@@ -764,9 +774,7 @@ fn run(o: &Opts, cfg: Option<&Config>) -> Result<(), String> {
     let error = field(&end, "error").map(decode);
     match field(&end, "state") {
         Some("done") => {}
-        Some("cancelled") => {
-            return Err(format!("cancelled{}", error.map(|e| format!(" ({e})")).unwrap_or_default()))
-        }
+        Some("cancelled") => return Err(format!("cancelled{}", error.map(|e| format!(" ({e})")).unwrap_or_default())),
         _ => return Err(format!("the prefetch failed{}", error.map(|e| format!(": {e}")).unwrap_or_default())),
     }
     let [fetched, skipped, missed] = ["fetched", "skipped", "missed"].map(|key| count_in(&end, key));

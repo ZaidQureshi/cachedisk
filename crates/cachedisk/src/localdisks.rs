@@ -1,5 +1,10 @@
-//! `cachedisk local-disks`: the file systems on this computer's own disks where a cache could go. It needs no
-//! admin rights and sends no disk anything, so a NAS that is away holds nothing up.
+//! `cachedisk local-disks`: the file systems on this computer's own disks
+//! where a cache could go, with their free space and whether each is on an
+//! SSD, for people and (with `--json`) for the cachedisk app. Needs no
+//! administrator rights, and sends no disk anything (Windows answers from
+//! what it read when the disk arrived), so a NAS that is away holds
+//! nothing up. Network disks, cachedisk's own drives and read-only file
+//! systems are left out.
 
 use crate::admin::fmt_size;
 use crate::json::{obj, Json};

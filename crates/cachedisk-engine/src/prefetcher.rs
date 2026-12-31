@@ -1,8 +1,25 @@
-//! Prefetch jobs: ranges of the virtual disk to bring into the read cache in the background, one job at a
-//! time, in disk order. Workers hand them to [`Engine::prefetch`] in chunks, and hold back while the NAS
-//! link is down, a program waits for a NAS read, or writeback has data to send.
+//! Prefetch jobs: lists of ranges of the virtual disk to bring into the read
+//! cache in the background, one job at a time, in disk order, at the NAS's
+//! lowest priority.
 //!
-//! The prefetcher also holds the engine's keep switch for programs that read files to prefetch them.
+//! Worker threads take a job's ranges in chunks (1 MiB) and hand each to
+//! [`Engine::prefetch`]. Before a chunk they look at what else the NAS is
+//! doing:
+//!
+//! - while the NAS link is not up, nothing is sent and the job shows
+//!   "waiting-for-nas" until it is back;
+//! - while a program waits for a NAS read, only one chunk is in flight;
+//! - while writeback has data to send, only one chunk is in flight, and
+//!   none while the write log is more than half full.
+//!
+//! A chunk that fails is tried again after a pause, at most three times;
+//! after that its bytes count as missed. Cancelling a job stops it between
+//! chunks. [`Prefetcher::stop`] cancels everything and waits for the
+//! workers; it must run before the engine closes.
+//!
+//! The prefetcher also holds the engine's keep switch for programs that
+//! read files to prefetch them ([`Prefetcher::hold_keep`]): on while anyone
+//! holds it, and each hold ends by itself after [`KEEP_MAX`].
 
 use crate::engine::{lock_any, merge_ranges, Engine, MAX_PREFETCH};
 use crate::link::{fault_of, Fault, LinkState};

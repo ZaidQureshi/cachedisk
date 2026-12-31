@@ -1,3 +1,9 @@
+//! Heap buffers aligned for unbuffered I/O, and a pool of them.
+//!
+//! Windows requires the buffers of unbuffered file and raw disk I/O to be
+//! aligned to the sector size; Linux O_DIRECT does too. Every buffer here
+//! starts on a 4 KiB boundary.
+
 use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
@@ -7,7 +13,10 @@ use std::sync::{Mutex, MutexGuard};
 /// Unbuffered disk I/O (Windows, Linux O_DIRECT) needs buffers aligned to the sector size, at most 4 KiB.
 pub const ALIGN: usize = 4096;
 
-/// Bytes that start on an [`ALIGN`] boundary. The whole capacity is always initialized.
+/// A byte buffer whose start is aligned to [`ALIGN`] bytes.
+///
+/// The allocation is zeroed when it is made, so every byte of the capacity is always initialized: changing
+/// the length within the capacity is safe and costs nothing.
 pub struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,

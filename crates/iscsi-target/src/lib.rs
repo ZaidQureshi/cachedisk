@@ -1,6 +1,13 @@
-//! A user-mode iSCSI target (RFC 7143) that serves one block device as LUN 0, to the initiators of
-//! Windows and Linux: ErrorRecoveryLevel 0, no digests, immediate and unsolicited data, and one
-//! connection per session unless [`params::Prefs::max_connections`] allows more.
+//! A small user-mode iSCSI target (RFC 7143) that serves one block device as
+//! LUN 0.
+//!
+//! cachedisk listens on 127.0.0.1 so that the Windows inbox iSCSI initiator can
+//! mount a disk whose blocks come from user mode, with no third-party kernel
+//! driver. The target supports what that initiator and Linux use:
+//! ErrorRecoveryLevel 0, no digests, immediate and unsolicited data, and the
+//! SCSI commands in [`scsi`]. Sessions have one connection unless
+//! [`params::Prefs::max_connections`] allows more (several connections per
+//! session, MC/S: see the `session` module).
 
 pub mod logging;
 
@@ -46,7 +53,8 @@ pub struct TargetConfig {
     /// Threads for the reads, and as many again for the other media commands, so that a read never
     /// queues behind writes that wait for the device. 0: the thread that reads the connection runs them.
     pub workers: usize,
-    /// Demands CHAP of normal sessions, not of discovery sessions.
+    /// When set, normal sessions must authenticate with one-way CHAP. Discovery sessions may still log in
+    /// without it.
     pub chap: Option<chap::ChapCredentials>,
     /// Windows: accept only connections from these processes, and those of `allowed_peer_services`.
     pub allowed_peer_pids: Option<Vec<u32>>,
@@ -60,8 +68,11 @@ pub struct TargetConfig {
     /// one send call: Windows' initiator stalls when small responses arrive microseconds apart. A batch
     /// of 256 KiB goes at once.
     pub coalesce: Option<Duration>,
-    /// The least time between two sends of responses, spent spinning; a batch of 256 KiB goes at once. On
-    /// Windows' loopback, responses that land while the initiator sends can hold it up for 8 to 32 ms.
+    /// The least time from the end of one send of responses to the start of the next. The writer waits for
+    /// it, spinning, while more responses join the batch; a batch that already holds 256 KiB goes at once.
+    /// `None`: no gap. On Windows' loopback, which does the initiator's receive work inside our send call,
+    /// responses that land while the initiator is sending its next commands can hold its connection up for 8
+    /// to 32 ms.
     pub send_gap: Option<Duration>,
     /// Serve what [`BlockDevice::direct`] offers with asynchronous I/O and no worker. Needs `workers`.
     pub direct_reads: bool,

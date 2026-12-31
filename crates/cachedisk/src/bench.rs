@@ -1,5 +1,9 @@
-//! `bench-read`, `bench-write` and `bench-nas`: the speed of the SSD, the write log and the NAS, each apart
-//! from the rest of the stack.
+//! `cachedisk bench-read`: random reads from a file, made the way `serve`
+//! reads its cache file, so the SSD's own speed can be told apart from the
+//! rest of the stack (the engine, the iSCSI target and the initiator).
+//!
+//! It only reads. It may run on the cache file itself while `serve` is
+//! stopped (the cache file is readable by administrators only).
 
 use crate::admin::fmt_size;
 use crate::{parse_size, value};

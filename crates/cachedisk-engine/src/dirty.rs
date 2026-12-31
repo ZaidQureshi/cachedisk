@@ -1,3 +1,7 @@
+//! The dirty map: for every range of the virtual disk whose newest data is
+//! not yet verified on the NAS, where that data lives in the write log (or
+//! that a TRIM made it read as zeros). Also a plain set of ranges.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

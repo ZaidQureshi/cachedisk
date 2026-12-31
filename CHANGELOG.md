@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The code in `crates/` was rewritten to be shorter (with NVlabs' nanolize).
+  Commands, settings, messages, on-disk formats and protocols are meant to
+  be exactly as before, and every existing test passes unchanged.
 - Backends: where a drive's data lives is now its backend's, behind one
   interface in the code (`crates/cachedisk/src/backend`), so that other
   kinds of volume can be added. The NAS volume over iSCSI is the `iscsi`

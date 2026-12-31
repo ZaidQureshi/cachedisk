@@ -1,9 +1,17 @@
-//! The read cache's index. Lines are replaced by S3-FIFO (Yang et al., SOSP 2023): new lines enter a
-//! small queue and leave quickly unless they are read again, which moves them to the main queue, so a
-//! one-time scan can't flush out data that is used often. A line that comes back soon after it left the
-//! small queue (a ghost) goes straight to the main queue.
+//! The in-memory index of the read cache: which virtual-disk line each SSD
+//! slot holds, which 4 KiB blocks of it are valid, the S3-FIFO replacement
+//! queues, and the writes and fills in flight on each line.
 //!
-//! Block sets are masks: bit `n` is the line's block `n`.
+//! S3-FIFO (Yang et al., SOSP 2023) keeps a small FIFO queue for new lines
+//! (10% of the slots), a main FIFO queue, and a ghost queue of lines recently
+//! evicted from the small queue. A line read again while in the small queue
+//! moves to the main queue; others leave quickly, so a one-time scan (a game
+//! install, a virus scan, a backup) can't flush out the data that is used
+//! often.
+//!
+//! A read counts as "again" only when it touches blocks that were already
+//! read since they were cached. Several requests reading through one 256 KiB
+//! line in sequence therefore count once, not four times.
 
 use crate::format::{MapEntry, QUEUE_MAIN, QUEUE_SMALL};
 use std::collections::{HashMap, VecDeque};
@@ -155,7 +163,8 @@ impl Index {
         self.allocate_in(line, false)
     }
 
-    /// With `keep` (prefetch) the line goes straight to the main queue, at [`KEEP_FREQ`].
+    /// Like [`Index::allocate`]; with `keep` the line goes straight to the main queue with frequency
+    /// [`KEEP_FREQ`]: data fetched ahead of use (prefetch) must not leave with the next scan.
     pub fn allocate_in(&mut self, line: u64, keep: bool) -> Option<u32> {
         debug_assert!(!self.map.contains_key(&line));
         let s = match self.free.pop() {

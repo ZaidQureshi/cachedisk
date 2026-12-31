@@ -1,9 +1,19 @@
-//! `cachedisk games`: the Steam games on the drives being served, and the lookup that `cachedisk prefetch
-//! --game` uses.
+//! `cachedisk games`: the Steam games on the drives being served, with each
+//! game's size and how much of it is on the SSD cache; and the lookup that
+//! `cachedisk prefetch --game` uses.
 //!
-//! It finds the libraries on the drives themselves, without Steam or the registry: a library is a folder
-//! holding `steamapps` with `appmanifest_<id>.acf` files, each of which names a game, its folder under
-//! `steamapps/common` and its size.
+//! Steam libraries are found on the drives themselves, without Steam, its
+//! sign-in, the registry or the network: a library is a folder holding a
+//! `steamapps` folder with `appmanifest_<id>.acf` files, looked for up to
+//! three folders deep on each mounted file system of a drive (`G:\SteamLibrary`
+//! is two). Each manifest names the game, its folder under
+//! `steamapps/common` and its size. A game's files are that folder, plus its
+//! workshop items, its shader cache and (Linux) its Proton prefix where the
+//! library holds them.
+//!
+//! Sizes come from the manifests, at once. How much of a game is on the SSD
+//! takes a walk of its files and a count by the drive's serve or service
+//! (as `cachedisk prefetch --plan` does), so it follows game by game.
 
 use crate::config::Config;
 use crate::control::{human, num, Client};

@@ -1,6 +1,15 @@
-//! `cachedisk backend-check`: tests a volume, through its backend, against the rules at the top of
-//! [`crate::backend`], as far as a program can. It cannot test that a flushed write survives a power cut:
-//! it only flags flushes too fast to have reached a disk.
+//! `cachedisk backend-check`: tests the volume a drive's settings name,
+//! through its backend, against what the engine relies on (the contract at
+//! the top of [`crate::backend`]), as far as a program can: its sizes, that
+//! reads and writes land where they should (the first and the last sector
+//! too), many threads at once, flushes, opening it again and trims; with
+//! `--outage`, that it fails and comes back when the person cuts it off and
+//! brings it back. Whoever writes a backend runs it until it passes.
+//!
+//! It writes to the volume, so it refuses one that holds anything unless
+//! told that its data may go, and writes zeros where it wrote at the end. What it
+//! cannot test is rule 3 itself, that a flushed write survives a power cut
+//! of the volume: it only flags flushes too fast to have reached a disk.
 
 use super::{contents_of, Contents, OpenOptions};
 use crate::admin::{self, fmt_size};
@@ -34,8 +43,7 @@ const FLUSHES_AT: u64 = 7 * MIB;
 const OUTAGE_AT: u64 = 7 * MIB + 512 * KIB;
 
 pub(crate) fn backend_check(args: &[String]) -> Result<(), String> {
-    let (cfg, [yes, outage, any_bus]) =
-        admin::parse_switches(args, ["--yes-destroy-data", "--outage", "--any-bus"])?;
+    let (cfg, [yes, outage, any_bus]) = admin::parse_switches(args, ["--yes-destroy-data", "--outage", "--any-bus"])?;
     let _lock = lock::lock_volume(&cfg)?;
     let backend = &cfg.backend;
     let vol = admin::open_shown(&cfg, any_bus)?;
@@ -643,6 +651,8 @@ impl<'a> Checker<'a> {
         Ok((Level::Ok, format!("trimmed sectors {how}, and nothing else changed")))
     }
 
+    /// The person cuts the volume off and brings it back: calls fail (or stop answering) while it is away; it
+    /// opens again, as serve opens it, with what was flushed before the cut.
     fn outage(&mut self, dev: &dyn NasDevice, ask: Ask) -> Outcome {
         let old = dev.open().map_err(|e| format!("cannot open the volume as serve does: {e}"))?;
         self.vol = Some(old.clone());
@@ -664,8 +674,7 @@ impl<'a> Checker<'a> {
             stamp(nonce, at, gen, &mut b);
             let mut r = AlignedBuf::zeroed(64 * KIB as usize);
             let outcome = loop {
-                let calls =
-                    vol.write_at(at, &b).and_then(|_| vol.flush()).and_then(|_| vol.read_at(OUTAGE_AT, &mut r));
+                let calls = vol.write_at(at, &b).and_then(|_| vol.flush()).and_then(|_| vol.read_at(OUTAGE_AT, &mut r));
                 if let Err(e) = calls {
                     break Some(e.to_string());
                 }
@@ -701,9 +710,10 @@ impl<'a> Checker<'a> {
         };
         let took = start.elapsed().as_secs_f64();
         stop.store(true, Relaxed);
-        self.vol = Some(new.map_err(|e| {
-            format!("the volume did not open again within {} s of coming back: {e}", back.as_secs())
-        })?);
+        self.vol =
+            Some(new.map_err(|e| {
+                format!("the volume did not open again within {} s of coming back: {e}", back.as_secs())
+            })?);
         drop(old);
         self.read(OUTAGE_AT, 64 * KIB).map_err(|e| format!("once it was back: {e}"))?;
         self.write(OUTAGE_AT + 128 * KIB, 64 * KIB)?;

@@ -1,6 +1,19 @@
-//! The `iscsi` backend: the volume is a LUN that a NAS offers over iSCSI, found by its SCSI unit serial
-//! number. On Windows it is the disk that Windows' own initiator makes of the LUN; on Linux and macOS
-//! cachedisk logs in to the NAS itself ([`initiator`]).
+//! The `iscsi` backend: the volume is a LUN that a NAS offers over iSCSI,
+//! found by its SCSI unit serial number. TrueNAS is the NAS it is tested
+//! with, but nothing here is particular to it.
+//!
+//! On Windows the volume is the disk that Windows' own initiator makes of
+//! the LUN ([`windows`]); on Linux and macOS cachedisk logs in to the NAS
+//! itself ([`initiator`]).
+//!
+//! ```text
+//! backend = iscsi             # optional: nas_serial says so
+//! nas_serial = 6589cfc000000a1b
+//! nas_target = iqn.2005-10.org.freenas.ctl:games
+//! nas_portal = 192.0.2.10     # address[:port], 3260 by default
+//! nas_chap_user = mypc        # with nas_chap_secret_file, if the target
+//! nas_chap_secret_file = games-nas-chap.txt   # uses CHAP
+//! ```
 
 mod find;
 #[cfg_attr(windows, allow(dead_code))]
@@ -130,7 +143,8 @@ impl BackendKind for Kind {
 #[derive(Clone, Debug)]
 pub(crate) struct Volume {
     pub serial: String,
-    /// Optional on Windows, needed elsewhere.
+    /// The login: on Windows the service's own while Windows has none (optional); elsewhere the one cachedisk
+    /// makes (needed).
     pub login: Option<NasLogin>,
     /// `None`: one made from the host name.
     #[cfg_attr(windows, allow(dead_code))]
@@ -190,6 +204,8 @@ impl Backend for Iscsi {
         initiator::open_once(&self.volume, &self.volume.serial)
     }
 
+    /// On Linux and macOS every login of this cache uses the ISID made from the cache's ID (see
+    /// [`initiator`]).
     fn device(&self, cache_id: Option<&[u8]>) -> Result<(Arc<dyn NasDevice>, String), String> {
         #[cfg(windows)]
         let dev = {
@@ -354,8 +370,8 @@ impl BackendSetup for Setup {
         Ok(Box::new(Picked { portal, target, serial, chap }))
     }
 
-    /// Windows keeps its login to the target until it is told to end it; elsewhere the login ended with
-    /// the service.
+    /// On Windows the login to the NAS target ends too, unless another drive uses the same target. On Linux
+    /// and macOS the service's own login ended with it.
     #[cfg(windows)]
     fn release(&self, backend: &dyn Backend, others: &[Arc<dyn Backend>]) {
         fn volume(b: &dyn Backend) -> Option<&Volume> {

@@ -1,6 +1,15 @@
-//! The disk backend on Linux. The partition is opened exclusively for direct I/O: the kernel then refuses
-//! to mount it, and refuses a second program that asks for it exclusively. Setup changes tables with
-//! sfdisk and announces the partitions to the kernel with partx.
+//! The disk backend on Linux. udev names each GPT partition by its unique
+//! GUID (`/dev/disk/by-partuuid/`); without that name the kernel's
+//! partitions are matched against their disks' tables. The type is checked
+//! in the disk's own partition table, and the partition is opened
+//! exclusively for direct I/O: the kernel then refuses to mount it, and
+//! refuses a second program that asks for it exclusively.
+//!
+//! Setup lists the disks from sysfs, what udev found on them (lsblk), and
+//! what is mounted, swapped on or held by LVM, RAID or encryption; with
+//! root's rights it reads the partition tables itself, and asks the kernel
+//! whether anything holds a disk (an exclusive open). Partitions are made
+//! with sfdisk and announced to the kernel with partx.
 
 use super::gpt::{self, Guid};
 use super::setup::{DiskView, MakeKind, Making, PartView, PickId, Table};
@@ -113,9 +122,10 @@ fn read_table(disk: &str) -> Result<(u64, gpt::Gpt), String> {
 fn check(p: &Located, id: Guid) -> Result<(), String> {
     let Located { name, disk, number, .. } = p;
     let (sector, table) = read_table(disk)?;
-    let e = table.entries.iter().find(|e| e.index + 1 == *number).ok_or_else(|| {
-        format!("the partition table of /dev/{disk} has no partition {number}: refusing /dev/{name}")
-    })?;
+    let e =
+        table.entries.iter().find(|e| e.index + 1 == *number).ok_or_else(|| {
+            format!("the partition table of /dev/{disk} has no partition {number}: refusing /dev/{name}")
+        })?;
     if e.id != id {
         return Err(format!("partition {number} of /dev/{disk} has the GUID {}, not {id}: refusing it", e.id));
     }

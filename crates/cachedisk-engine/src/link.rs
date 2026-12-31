@@ -1,10 +1,19 @@
-//! Every NAS request goes through the link: it runs on a thread of its own and its caller waits only
-//! until a deadline, so a NAS that stops answering never holds a request longer than Windows allows.
+//! The NAS link. Every NAS request goes through it.
 //!
-//! A request that fails or times out takes the link down. Requests and the monitor then probe the NAS,
-//! but not before every abandoned write has finished, so that a late write never lands on a newer one.
-//! A probe that reads back the volume header this process wrote brings the link up; any other header
-//! fences it: the volume was rolled back, reformatted or attached elsewhere.
+//! Requests run on a pool of threads with buffers of their own, and the
+//! caller waits for the result with a deadline, so a NAS that stops
+//! answering never holds a request longer than Windows allows. A request
+//! past its deadline is abandoned: its thread finishes it whenever the
+//! system completes it and drops the result.
+//!
+//! The link is up, down or fenced. A request that fails or times out takes
+//! it down; requests then probe it (at most once per probe interval, and
+//! not before every abandoned write has finished, so a late write never
+//! lands on top of a newer one): a probe reads the volume header, through a
+//! newly opened handle if the old one failed, and brings the link up again
+//! if the header is the one this process wrote. A header that is not fences
+//! the link: the volume was rolled back, reformatted or attached elsewhere,
+//! and nothing is written to it again. See `docs/hardening.md`, section 1.
 
 use crate::align::{AlignedBuf, BufPool};
 use crate::engine::{warn_now, Names};
@@ -120,7 +129,8 @@ pub(crate) enum Class {
     /// May be skipped (TRIMs): fails at once when the link is not up, never probes it, and its errors do
     /// not take it down.
     Advisory,
-    /// Reads ahead of use: like `Advisory`.
+    /// Reads ahead of use (prefetch): like `Advisory`, it fails at once when the link is not up, never probes
+    /// it, and its errors do not take it down (the monitor's header checks notice a dead connection).
     Prefetch,
 }
 

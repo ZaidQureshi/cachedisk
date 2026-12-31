@@ -1,6 +1,12 @@
-//! The drive commands on Linux, under systemd. All run as root but `mount` and `unmount`: polkit lets the
-//! accounts in a drive's `mount_users` start and stop its units (systemd.rs). Settings go in /etc/cachedisk,
-//! which everyone may read, except the secrets there.
+//! `setup`, `remove`, `mount`, `unmount`, `allow-mount`, `resize-cache` and
+//! `grow` on Linux, under systemd. They run as root (the app runs them
+//! through pkexec), except `mount` and `unmount`, which an account that the
+//! drive's `mount_users` setting names runs as itself: polkit lets it start
+//! and stop the drive's units (see systemd.rs). A drive's settings go in
+//! /etc/cachedisk, readable by everyone (its NAS secret goes in a file of
+//! its own, root's alone); its cache in /var/lib/cachedisk on the root file
+//! system, else in a folder `cachedisk` at the top of the file system
+//! asked for.
 
 use super::common::*;
 use super::*;
@@ -23,7 +29,8 @@ const CONF_DIR: &str = "/etc/cachedisk";
 const VAR_DIR: &str = "/var/lib/cachedisk";
 /// No set-user-ID programs or device files from a drive; x-gvfs-show: file managers show it.
 const MOUNT_OPTIONS: &str = "nosuid,nodev,x-gvfs-show";
-/// Top folders that no drive is mounted under, as are those that start with "lib".
+/// The first folders of paths a drive is never mounted under: the system's own (and lib, lib64 and the like),
+/// and home folders.
 const SYSTEM_FOLDERS: [&str; 14] =
     ["bin", "boot", "dev", "etc", "home", "proc", "root", "run", "sbin", "snap", "sys", "tmp", "usr", "var"];
 
@@ -186,9 +193,8 @@ fn holders(at: &Path) -> Vec<String> {
     let holder = |entry: fs::DirEntry| {
         let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
         let dir = entry.path();
-        let maps_there = |text: String| {
-            text.lines().any(|l| l.find('/').is_some_and(|i| Path::new(&l[i..]).starts_with(at)))
-        };
+        let maps_there =
+            |text: String| text.lines().any(|l| l.find('/').is_some_and(|i| Path::new(&l[i..]).starts_with(at)));
         let uses = ["cwd", "root", "exe"].iter().any(|k| links_there(dir.join(k)))
             || fs::read_dir(dir.join("fd")).is_ok_and(|fds| fds.flatten().any(|f| links_there(f.path())))
             || fs::read_to_string(dir.join("maps")).is_ok_and(maps_there);
@@ -434,10 +440,7 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
     done.retain(|u| !matches!(u, Undo::Volume(_)));
 
     let st = read_status(&cfg.status_path)?;
-    let dev = st
-        .get("drive")
-        .and_then(|d| device_of(d))
-        .ok_or("the service does not say which device the drive is")?;
+    let dev = st.get("drive").and_then(|d| device_of(d)).ok_or("the service does not say which device the drive is")?;
     let head = read_head(dev)?;
     let is_blank = head.iter().all(|&b| b == 0);
     let file_system = if is_blank { Some(r.file_system) } else { probe(&head) };
@@ -472,10 +475,9 @@ fn setup_steps(r: &SetupRequest, erase_command: bool, done: &mut Vec<Undo>) -> R
     }
     Ok(match file_system {
         Some(_) => format!("the drive {} is set up and mounted at {at}", r.name),
-        None => format!(
-            "the drive {} is set up and served as {link}; it holds no file system that setup mounts",
-            r.name
-        ),
+        None => {
+            format!("the drive {} is set up and served as {link}; it holds no file system that setup mounts", r.name)
+        }
     })
 }
 
@@ -531,8 +533,7 @@ pub(super) fn remove(r: &RemoveRequest) -> Result<String, String> {
     let (i, conf) = find_in(&installed, &r.name)?;
     let cfg = Config::load(&conf)?;
     let place = cfg.backend.place();
-    let points: Vec<_> =
-        systemd::our_mount_units(&i.service).iter().filter_map(|m| systemd::mount_point(m)).collect();
+    let points: Vec<_> = systemd::our_mount_units(&i.service).iter().filter_map(|m| systemd::mount_point(m)).collect();
     step("Unmounting the drive");
     unmount_units(&i.service, &r.name)?;
     if systemd::unit_state(&i.service) != "active" {

@@ -1,11 +1,22 @@
-//! The Linux frontend: the served disk as /dev/nbdN, by the kernel's own NBD driver. It is set up over generic
-//! netlink and fed over Unix socket pairs, so nothing listens on a port.
+//! The Linux frontend: the served disk becomes /dev/nbdN through the
+//! kernel's own NBD driver, set up over generic netlink and fed over a Unix
+//! socket pair, so nothing listens on any port and no other tool is needed.
 //!
-//! A serve that starts again finds the device its predecessor left by the backend name that sysfs shows. The
-//! device then keeps the number of connections it was made with.
+//! The device is made with `nbd_connections` connections (one by default),
+//! 512-byte blocks (as the Windows frontend's 512e disk, so a partition
+//! table works on both), and no request timeout of the driver's own. With
+//! one connection the block layer's timer is 5 s: requests a crashed serve
+//! took with it are sent again within 5 s of the next serve taking the
+//! device back. With more, the driver drops a connection whose request
+//! outlasts that timer, so it is set longer than serve may hold a request
+//! for the NAS, and such requests come back only after it. The device's
+//! backend name ("nasdisk:NAME:VOLUME") is how that next serve finds it, in
+//! /sys/block/nbdN/backend; it keeps the number of connections it was made
+//! with.
 //!
-//! A stop or detach is refused while something uses the device: once it is gone the kernel would fail the file
-//! system's I/O.
+//! A stop or detach is refused while the device is mounted, claimed (device
+//! mapper, LVM, RAID, swap) or open in a process: the kernel would fail the
+//! file system's I/O once the device goes.
 
 mod direct;
 mod netlink;
@@ -127,7 +138,8 @@ pub(crate) fn harden() {
             warn!("cannot {what} ({e}): under memory pressure the drive may stall");
         }
     };
-    // Linux 5.6: memory reclaim does not wait for this process.
+    // Memory reclaim must not wait on this process (Linux 5.6): serve answers the block I/O that reclaim itself
+    // may be waiting for.
     // SAFETY: only integers.
     check(unsafe { prctl(PR_SET_IO_FLUSHER, 1, 0, 0, 0) } == 0, "mark cachedisk as an I/O flusher");
     // What is mapped now, then what will be, once it is first used (Linux 4.4). The second call leaves the pages

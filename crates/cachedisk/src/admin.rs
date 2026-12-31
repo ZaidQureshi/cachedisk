@@ -105,10 +105,7 @@ pub(crate) fn parse_args(
 }
 
 /// [`parse_args`] for options without values: whether each of `names` was given.
-pub(crate) fn parse_switches<const N: usize>(
-    args: &[String],
-    names: [&str; N],
-) -> Result<(Config, [bool; N]), String> {
+pub(crate) fn parse_switches<const N: usize>(args: &[String], names: [&str; N]) -> Result<(Config, [bool; N]), String> {
     let mut on = [false; N];
     let cfg = parse_args(args, |a, _| {
         let known = names.iter().position(|n| *n == a);

@@ -1,4 +1,11 @@
-//! SCSI block commands (SPC-6, SBC-4) over a [`Session`], and a [`Disk`] that splits large requests.
+//! SCSI block commands (SPC-6, SBC-4) over a [`Session`], and a [`Disk`]
+//! that splits large requests into what the target accepts.
+//!
+//! Every command goes through [`run`], which retries what a disk expects an
+//! initiator to retry: unit attentions (the first command of a new session
+//! gets one), BUSY and TASK SET FULL, a logical unit that is becoming
+//! ready, and an aborted command. All the commands here are idempotent, so
+//! a retry never changes what the disk ends up holding.
 
 use crate::session::{CommandError, Completion, Dir, Session};
 use iscsi_target::scsi::{be16, be32, be64};
@@ -90,7 +97,10 @@ pub enum ScsiError {
     /// The iSCSI response was not "command completed at target".
     Response(u8),
     /// The target moved less data than asked for.
-    Short { wanted: usize, residual: i64 },
+    Short {
+        wanted: usize,
+        residual: i64,
+    },
     Invalid(String),
 }
 
@@ -346,9 +356,7 @@ impl DiskInfo {
         let serial = ascii(page_body(&vpd(0x80)?));
         let Capacity { block_size, blocks, physical_exponent, lbpme, lbprz } = read_capacity(s)?;
         if block_size == 0 || blocks == 0 {
-            return Err(ScsiError::Invalid(format!(
-                "the logical unit reports {blocks} blocks of {block_size} bytes"
-            )));
+            return Err(ScsiError::Invalid(format!("the logical unit reports {blocks} blocks of {block_size} bytes")));
         }
         let mut info = DiskInfo {
             vendor: ascii(&std[8..16]),

@@ -1,3 +1,9 @@
+//! The cache engine as the iSCSI target's block device: a 512e disk with
+//! 4 KiB physical sectors, and the unmap granule of the drive's backend
+//! (64 KiB for a NAS volume). Reads that are wholly
+//! in the read cache can be served by the target itself, straight from the
+//! cache file ([`DirectRead`], with `direct_reads = yes`).
+
 use cachedisk_engine::{fault_of, Engine, Fault, HitEnd, HitPiece, HitPlan};
 use iscsi_target::{BlockDevice, DeviceFailure, DirectRead, Piece, ReadEnd, Ticket};
 use std::cell::RefCell;
@@ -12,7 +18,9 @@ const LOGICAL: u64 = 512;
 /// frees none.
 pub struct EngineDevice(pub Arc<Engine>, pub u32);
 
-/// Has the initiator try again only while the NAS may soon be back.
+/// Gives an engine fault the sense data the initiator should see: NOT READY while the NAS is away (Windows
+/// retries), NOT READY that it does not retry once the NAS has been away long or is fenced, HARDWARE ERROR
+/// when the cache device failed.
 fn sense(r: io::Result<()>) -> io::Result<()> {
     r.map_err(|e| {
         let failure = match fault_of(&e) {

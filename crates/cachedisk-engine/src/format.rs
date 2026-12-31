@@ -1,5 +1,9 @@
-//! On-disk headers: little-endian 4 KiB blocks that end in a CRC-32C of the bytes before it. Each is
-//! kept in two copies written alternately, so a torn write always leaves a valid one.
+//! On-disk formats: the header at the start of the NAS volume, the cache
+//! superblock, and the saved cache map (checkpoint).
+//!
+//! All integers are little-endian. Each header is one 4 KiB block ending in a
+//! CRC-32C of the bytes before it, and is kept in two copies (A and B) that
+//! are written alternately, so a torn write never leaves no valid copy.
 
 use crate::crc32c::crc32c;
 use crate::storage::Storage;
@@ -159,6 +163,11 @@ fn bad(msg: impl Into<String>) -> io::Error {
 const LABEL_AT: usize = 128;
 const LABEL_LEN: usize = 64;
 
+/// The header at the start of the NAS volume. The virtual disk that Windows sees starts at `data_offset`.
+///
+/// Layout: magic 0..16, version 16, flags 20, generation 24, image uuid 32, cache uuid 48, virtual size 64,
+/// data offset 72, logical block 80, physical block 84, created 88, attached 96, sequence 104, marker 112,
+/// label 128..192, CRC 4092. Headers written before sequence and marker existed hold zeros there.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageHeader {
     pub version: u32,
@@ -238,7 +247,10 @@ fn newest<T, K: PartialOrd>(copies: [io::Result<T>; 2], key: impl Fn(&T) -> K) -
 pub enum ImageState {
     Blank,
     /// The newest valid header; `copy` is 0 or 1.
-    Formatted { header: ImageHeader, copy: usize },
+    Formatted {
+        header: ImageHeader,
+        copy: usize,
+    },
 }
 
 pub fn read_image(nas: &dyn Storage) -> io::Result<ImageState> {
@@ -291,6 +303,13 @@ pub const STATE_OPEN: u32 = 2;
 /// `checkpoint_copy` when no cache map is saved.
 pub const NO_CHECKPOINT: u32 = u32::MAX;
 
+/// The cache device's superblock.
+///
+/// Layout: magic 0..16, version 16, state 20, sequence 24, cache uuid 32, image uuid 48, image generation 64,
+/// total size 72, line size 80, block size 84, slot count 88, data offset 96, checkpoint offsets 104 and 112,
+/// checkpoint area size 120, checkpoint copy 128, checkpoint entries 136, checkpoint CRC 144, log offset 152,
+/// log size 160, created 168, closed 176, log tail 184, log tail sequence 192, log epoch 200, log head 208,
+/// boot 216, log tail boot 224, CRC 4092.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Superblock {
     pub version: u32,

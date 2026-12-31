@@ -1,19 +1,32 @@
-//! Backends: where a drive's data lives. One is a module that implements [`Backend`], [`BackendKind`]
-//! and perhaps [`BackendSetup`], and an entry in [`KINDS`]. What the engine relies on:
+//! Backends: where a drive's data lives. A backend is one kind of volume
+//! (an iSCSI LUN on a NAS, a disk partition, an NBD export, a file) with its
+//! own settings, its own way of opening the volume and of setting a drive up
+//! on one. The cache engine
+//! sees only the [`Storage`] and [`NasDevice`] a backend opens; the rest of
+//! cachedisk asks the drive's [`Backend`] for everything else.
 //!
-//! 1. Calls come from many threads at once; offsets and lengths are whole sectors.
+//! Adding a backend is one module that implements [`Backend`] and
+//! [`BackendKind`] (and [`BackendSetup`] for `setup` and `volumes`), and
+//! one line in [`kinds`]. What a backend must guarantee:
+//!
+//! 1. Calls arrive from many threads at once; offsets and lengths are whole
+//!    sectors.
 //! 2. A write that returned is accepted, not yet safe.
-//! 3. When a flush returns, every write that returned before it began survives a power cut of the
-//!    volume: write-back then frees their space in the SSD's log. A backend that cannot promise this
-//!    must refuse to open.
+//! 3. A flush that returned means every write that returned before it began
+//!    survives a power cut of the volume. Write-back frees space in the SSD
+//!    log only after such a flush. A backend that cannot promise it must
+//!    refuse to open.
 //! 4. Any error fails the request; the engine opens the device again later.
-//! 5. A write returns only when it is done or certain never to reach the volume later: the engine
-//!    abandons calls at a deadline, and sends no new write until all abandoned ones returned.
-//! 6. Opening again gives the same volume.
+//! 5. A write returns only when it is done, or certain never to reach the
+//!    volume later: the engine may abandon a call at its deadline, and
+//!    sends no new write until every abandoned one has returned.
+//! 6. Opening again gives the same volume (the engine checks the image
+//!    header after every open).
 //! 7. [`NasDevice::connection`] changes when unflushed writes may be gone.
 //! 8. Size and sector size do not change under an open handle.
-//! 9. A trimmed range reads as zeros or as before.
-//! 10. [`Backend::lock`] keeps other cachedisk processes on this computer off the volume.
+//! 9. Trim is advice: afterwards the range reads as zeros or as before.
+//! 10. One user at a time: [`Backend::lock`] keeps other cachedisk processes
+//!     on this computer off the volume.
 
 mod check;
 mod commands;
@@ -391,9 +404,11 @@ pub(crate) trait Pick: fmt::Debug {
 pub(crate) struct Reach<'a> {
     pub drive: &'a str,
     pub may_erase: bool,
-    /// Cache folders, whose disks must not be erased or partitioned there.
+    /// What must stay where it is: the new drive's cache folder, and the other drives' caches. A backend that
+    /// erases or partitions a local disk refuses to touch where they are.
     pub protected: &'a [PathBuf],
-    /// Asks the person, with this text, before data is erased.
+    /// Asks the person, with this text, before data is erased: Windows shows its own box (User Account
+    /// Control's prompt does not say what goes); Linux's password prompt named the erase command already.
     pub confirm: &'a dyn Fn(&str) -> Result<(), String>,
 }
 
@@ -444,10 +459,11 @@ impl Contents {
 /// From the volume's first and last MiB (a GPT keeps a copy of itself in the last sectors); `block` is
 /// the sector size.
 pub(crate) fn contents_of(first: &[u8], last: &[u8], block: usize) -> Contents {
-    let copies = format::IMAGE_HEADER_OFFSETS.map(|at| match first.get(at as usize..at as usize + format::HEADER_SIZE) {
-        Some(b) => ImageHeader::decode(b),
-        None => Err(std::io::ErrorKind::UnexpectedEof.into()),
-    });
+    let copies =
+        format::IMAGE_HEADER_OFFSETS.map(|at| match first.get(at as usize..at as usize + format::HEADER_SIZE) {
+            Some(b) => ImageHeader::decode(b),
+            None => Err(std::io::ErrorKind::UnexpectedEof.into()),
+        });
     if let Ok(format::ImageState::Formatted { header, .. }) = format::pick_image(copies) {
         return Contents::Cachedisk(header);
     }

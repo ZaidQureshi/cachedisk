@@ -1,11 +1,22 @@
-//! The Linux service, under systemd: `cachedisk service install`, `uninstall`, `start` and `restart`, and the
-//! `cachedisk service-run` that the unit runs. See docs/linux.md, "Run it as a service".
+//! The Linux service, under systemd: `cachedisk service install`,
+//! `uninstall`, `start` and `restart`, and the entry point the unit runs
+//! (`cachedisk service-run`). See docs/linux.md, "Run it as a service".
 //!
-//! A plain `systemctl stop` is refused, so that nobody pulls the drive by accident. So SIGTERM means that the
-//! system shuts down, after the mount unit has unmounted the drive.
+//! The unit starts the drive at boot without holding the boot up while the
+//! NAS is away; restarts it after a crash (the next serve takes the device
+//! back, so a mount survives); refuses a plain `systemctl stop`, so that
+//! nobody pulls the drive by accident (`cachedisk stop` asks the drive and is
+//! refused while it is in use); and is stopped by the system at shutdown,
+//! after the mount unit that `--mount` adds has unmounted the drive. If
+//! something still holds the drive then, serve syncs its file systems
+//! through itself and detaches it (SIGTERM means a shutdown here). A udev
+//! rule names the drive's device /dev/cachedisk/NAME.
 //!
-//! A polkit rule lets the accounts of `mount_users` start and stop the drive's mount unit, start its service, and
-//! start its stop request: a unit that runs `cachedisk stop` as root.
+//! The accounts that the drive's `mount_users` setting names mount and
+//! unmount it without a password: a polkit rule lets them start and stop
+//! its mount unit, start its service, and start its stop request, a unit
+//! that runs `cachedisk stop` as root (they cannot stop the service
+//! itself: nobody can).
 
 use crate::accounts::{self, Account};
 use crate::admin::parse_args;
@@ -525,9 +536,7 @@ fn our_units(mark: &str) -> Vec<(String, String)> {
 /// Of these, the mount units for the drive's unit `unit`.
 fn mount_units(mark: &str, unit: &str) -> impl Iterator<Item = (String, String)> {
     let wants = format!("Wants={unit}");
-    our_units(mark)
-        .into_iter()
-        .filter(move |(name, text)| name.ends_with(".mount") && text.lines().any(|l| l == wants))
+    our_units(mark).into_iter().filter(move |(name, text)| name.ends_with(".mount") && text.lines().any(|l| l == wants))
 }
 
 /// The drives with a unit of ours, for `cachedisk drives`. Works without root.

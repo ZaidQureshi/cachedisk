@@ -1,11 +1,24 @@
-//! A connection to an NBD export, as the engine's [`Storage`]: one socket, many requests in flight.
+//! A connection to an NBD export, as the engine's [`Storage`]: one socket,
+//! many requests in flight.
 //!
-//! Requests go out under a lock; a reader thread matches the replies, in any order, to the waiting calls.
-//! Any failure of the socket ends the connection for every call, and the engine opens the export again.
+//! A request goes out under a lock, header and data in one call; a reader
+//! thread matches the replies to the waiting calls by cookie (a server may
+//! answer in any order) and reads a read's data straight into its caller's
+//! buffer. Any failure of the socket ends the connection: every call that
+//! waits fails, and so does every later one. The engine then opens the
+//! export again, on a new connection.
 //!
-//! No timer ends a live connection: a write the server has may still reach the export while its reply is
-//! late, so its call waits on. A ping (a read of one sector) meanwhile keeps data in flight, so that TCP
-//! notices a server that is gone.
+//! No timer ends a live connection: a write the server has may still reach
+//! the export while its reply is late, so its call waits on (the engine
+//! gives up on it at its deadline, and sends no new write until it
+//! returns). While calls wait and the server says nothing, a ping (a read
+//! of one sector) keeps data in flight, so that TCP notices a server that
+//! is gone.
+//!
+//! When a connection ends while writes are in flight, the server may still
+//! carry some of them out. The next writes wait `nbd_settle` seconds (the
+//! [`Gate`]), and so do the first writes of the process: one before it may
+//! have ended a moment ago.
 
 use super::proto::{self, Address, Export, Stream, CMD_DISC, CMD_FLUSH, CMD_READ, CMD_TRIM, CMD_WRITE, REPLY_LEN};
 use cachedisk_engine::Storage;

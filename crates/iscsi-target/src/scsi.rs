@@ -90,7 +90,8 @@ pub struct LogicalUnit {
     pub stats: CommandStats,
 }
 
-/// Counts of the commands received, by operation code, for diagnostics.
+/// Counts of the commands a logical unit has been sent, by operation code. They show, for example, whether an
+/// initiator sends cache flushes or FUA writes at all.
 pub struct CommandStats {
     ops: [AtomicU64; 256],
     fua_writes: AtomicU64,
@@ -451,9 +452,9 @@ impl LogicalUnit {
             }
         }
         for (lba, blocks) in ranges().filter(|r| r.1 > 0) {
-            self.dev.unmap(lba, blocks).map_err(|e| {
-                self.failed(&e, Sense::WRITE_ERROR, format_args!("unmap of {blocks} blocks at {lba}"))
-            })?;
+            self.dev
+                .unmap(lba, blocks)
+                .map_err(|e| self.failed(&e, Sense::WRITE_ERROR, format_args!("unmap of {blocks} blocks at {lba}")))?;
         }
         Ok(())
     }
@@ -502,9 +503,9 @@ impl LogicalUnit {
             0x80 => b.extend_from_slice(serial),
             0x83 => {
                 // FNV-1a of the serial gives the 60 bits of a locally assigned NAA (type 3).
-                let hash = serial.iter().fold(0xcbf2_9ce4_8422_2325, |h: u64, &c| {
-                    (h ^ c as u64).wrapping_mul(0x0000_0100_0000_01b3)
-                });
+                let hash = serial
+                    .iter()
+                    .fold(0xcbf2_9ce4_8422_2325, |h: u64, &c| (h ^ c as u64).wrapping_mul(0x0000_0100_0000_01b3));
                 b.extend_from_slice(&[0x01, 0x03, 0x00, 0x08]);
                 b.extend_from_slice(&(3 << 60 | hash & (u64::MAX >> 4)).to_be_bytes());
                 b.extend_from_slice(&[0x02, 0x01, 0x00, (8 + serial.len()) as u8]);

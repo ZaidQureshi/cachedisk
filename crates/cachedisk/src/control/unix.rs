@@ -1,5 +1,9 @@
-//! The channel on Linux and macOS: a Unix socket beside the status file. Who may use it is checked for each
-//! connection by the user at the other end.
+//! The control channel on Linux and macOS: a Unix socket beside the status
+//! file (`NAME.control`), and a check of each client's user: root, the user
+//! serve runs as, or an account the drive's `mount_users` setting names
+//! (read again for each connection, so that `cachedisk allow-mount` counts
+//! at once). The socket is its owner's alone while that setting names
+//! nobody; when it names someone, anyone may connect, to be checked.
 
 use super::{serve_conn, Client, Shared, FIRST_LINE_WAIT};
 use crate::config::Config;

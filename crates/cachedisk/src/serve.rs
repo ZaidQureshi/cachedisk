@@ -473,7 +473,8 @@ impl Served {
         }
     }
 
-    /// The system goes down: brings what programs wrote to the cache, then takes the disk away from them.
+    /// The system is shutting down: whatever still uses the disk, push what it has written to the cache, then
+    /// take the disk away. (On Windows the host dismounts the drive and logs it out.)
     fn shutdown(&mut self) {
         match self {
             Served::Iscsi { .. } => {}
@@ -583,8 +584,7 @@ fn serve_disk(
                 break false;
             }
             Some(reason) => {
-                let released =
-                    if detaching { Ok(()) } else { served.release().and_then(|()| host.release_drive(&cx)) };
+                let released = if detaching { Ok(()) } else { served.release().and_then(|()| host.release_drive(&cx)) };
                 show_drive(status, host, &served);
                 if let Err(why) = released {
                     status.stop_refused(&why);
@@ -932,7 +932,8 @@ pub(crate) fn refusal(cfg: &Config, asked: u64) -> Option<String> {
     (at >= asked).then(|| st.remove("stop_refused").unwrap_or_default())
 }
 
-/// `cachedisk detach` for a console serve.
+/// `cachedisk detach` for a console serve (Linux, macOS): takes the drive away, writes everything back,
+/// releases the volume and stops, then says how it went. Refused while the drive is in use.
 #[cfg(unix)]
 pub fn detach(args: &[String]) -> Result<(), String> {
     let cfg = parse_args(args, |_, _| Ok(false))?;

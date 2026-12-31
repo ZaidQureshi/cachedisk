@@ -1,6 +1,16 @@
-//! Asynchronous reads of one file, whose completions one thread collects: for a connection's direct reads,
-//! and for the NBD server on Linux. A completion port (Windows) or an io_uring (Linux 5.11 or later, where
-//! it is allowed) makes them; elsewhere a few threads do, so that the same logic runs on every platform.
+//! Asynchronous reads of one file whose completions one thread collects,
+//! for the direct reads of a connection (see `DirectRead`), and for those
+//! of the NBD server on Linux.
+//!
+//! On Windows the file is bound to an I/O completion port of its own: a read
+//! is an overlapped `ReadFile`, and the connection's writer thread sleeps in
+//! `GetQueuedCompletionStatusEx` until a read completes or someone wakes it.
+//! On Linux an io_uring of its own does the same: the thread that starts a
+//! read hands it to the kernel, and the collecting thread sleeps in
+//! `io_uring_enter` until one completes. Where io_uring is missing or not
+//! allowed (before Linux 5.11, or in a container that forbids it), and on
+//! other systems, a few shared helper threads make the reads with `pread`,
+//! so the same logic runs, and is tested, on every platform.
 
 use crate::lock;
 use std::fs::File;
@@ -587,6 +597,8 @@ mod uring {
         entries: *mut T,
     }
 
+    /// Asynchronous reads of one file: through an io_uring where Linux allows one, otherwise by a few shared
+    /// helper threads.
     pub struct Aio {
         sq: Queue<Sqe>,
         cq: Queue<Cqe>,

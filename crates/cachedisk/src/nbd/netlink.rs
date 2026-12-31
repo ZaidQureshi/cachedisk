@@ -247,9 +247,9 @@ pub(crate) fn connect(c: &Connect) -> io::Result<u32> {
             .put_str(ATTR_BACKEND_IDENTIFIER, c.backend);
         put_sockets(m, c.fds);
     })?;
-    find(&attrs, ATTR_INDEX).map(u32::from_ne_bytes).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "the kernel did not say which NBD device it bound")
-    })
+    find(&attrs, ATTR_INDEX)
+        .map(u32::from_ne_bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the kernel did not say which NBD device it bound"))
 }
 
 /// Replaces a device's dead connections. The kernel reports success also when it found none, as another process

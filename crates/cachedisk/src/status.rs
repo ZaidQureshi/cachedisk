@@ -1,6 +1,12 @@
-//! The status file: what a serve is doing, for `cachedisk status`, the app and scripts, which may be any user's.
-//! It has one `key = value` per line. Numbers for scripts have keys ending in `_bytes`, `_unix` (seconds) or
-//! `_unix_ms`; the other lines are for people.
+//! The status file: what `serve` (or the service) is doing, rewritten every
+//! second through a temporary file, for `cachedisk status`, `cachedisk stop`,
+//! the cachedisk app and scripts. One `key = value` per line; numbers also
+//! appear raw (keys ending in `_bytes`, `_unix` for Unix seconds and
+//! `_unix_ms` for Unix milliseconds) beside the text meant for people, and
+//! so do the details of the prefetch job (`prefetch_*`) beside its
+//! `prefetch` line. It holds no secrets, and every user of the computer may
+//! read it (on Windows too, where the folder it is in is for administrators
+//! only).
 
 use crate::admin::{fmt_size, parse_switches};
 use crate::config::Config;
@@ -355,7 +361,8 @@ fn persist<T>(tries: u32, mut f: impl FnMut() -> io::Result<T>) -> io::Result<T>
     f()
 }
 
-/// Through a temporary file, so that readers never see half of it.
+/// Writes `path` through a temporary file, so readers never see half of it. On Windows the file gets its own
+/// permissions: SYSTEM, Administrators and its owner may change it, and every signed-in user may read it.
 fn replace_file(path: &Path, text: &str) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");

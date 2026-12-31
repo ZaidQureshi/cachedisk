@@ -1,8 +1,18 @@
-//! What the connections of a session share. Every session has a command window ([`Seq`]). One that
-//! negotiated MaxConnections above 1 is also a [`Session`], which initiators may add connections to
-//! (MC/S, RFC 7143, 4.2.3): commands stay on the connection that carried them, but task management
-//! reaches the tasks of all. At ErrorRecoveryLevel 0 a connection that ends without a logout ends the
-//! whole session, so that the initiator logs in again rather than wait for the tasks it lost.
+//! What the connections of a session share.
+//!
+//! Every session has a command window ([`Seq`]). A normal session that
+//! negotiated MaxConnections above 1 is also a [`Session`]: initiators may
+//! add connections to it (MC/S, RFC 7143 section 4.2.3), which then share
+//! the command window and the session's parameters, while each command, its
+//! data and its status stay on the connection that carried it. Task
+//! management on any connection reaches the tasks of all of them, and at
+//! ErrorRecoveryLevel 0 a connection that ends without a logout while it
+//! has tasks ends the whole session, so that the initiator logs in again
+//! (session reinstatement) rather than waiting for the tasks the connection
+//! took with it.
+//!
+//! Sessions of one connection, the default, keep no shared state beyond
+//! their [`Seq`].
 
 use crate::params::Params;
 use crate::{debug, info, lock, warn, Target};

@@ -1,11 +1,16 @@
-//! Serves the kernel's NBD requests (include/uapi/linux/nbd.h, simple replies) from the engine, on one or more
-//! Unix sockets.
+//! Serves the kernel's NBD requests (include/uapi/linux/nbd.h, simple
+//! replies) from the engine, over one or more Unix sockets.
 //!
-//! One thread per connection reads its requests. Reads have workers of their own, so that none waits behind
-//! writes that wait for room in the write log. The workers serve all connections, and replies go out in any order.
-//!
-//! The kernel makes an I/O error for the file system of any error reply, and never retries. So a request that
-//! fails because the NAS is away for now is held and tried again, until the engine gives the NAS up.
+//! One thread per connection reads requests, with the data of writes; reads
+//! go to workers of their own and everything else to the others, so a read
+//! never waits behind writes that wait for room in the write log. The
+//! workers serve every connection, and each reply goes back on the
+//! connection its request came on, as requests finish, in any order. A
+//! request that fails because the NAS is away for now (the engine's
+//! NasWaiting) is held and tried again, the way Windows retries the iSCSI
+//! path's NOT READY, until the engine gives up on the NAS (NasDown) and it
+//! fails: the kernel turns any error reply into an I/O error for the file
+//! system above, with no retry of its own.
 
 use super::direct::Direct;
 use super::qos::CpuLatency;
@@ -378,8 +383,7 @@ impl Shared {
     /// A read's data goes to `read_buf`, which has the request's length.
     fn execute(&self, r: &Request, read_buf: &mut AlignedBuf) -> io::Result<()> {
         let len = r.len as usize;
-        let mut parts =
-            (0..len).step_by(MAX_ENGINE_IO).map(|at| (r.from + at as u64, at..len.min(at + MAX_ENGINE_IO)));
+        let mut parts = (0..len).step_by(MAX_ENGINE_IO).map(|at| (r.from + at as u64, at..len.min(at + MAX_ENGINE_IO)));
         match r.cmd {
             CMD_READ => {
                 parts.try_for_each(|(at, part)| self.hold(|| self.engine.read(at, &mut read_buf[part.clone()])))

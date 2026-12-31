@@ -1,9 +1,14 @@
-//! The NAS volume through cachedisk's own iSCSI initiator, on Linux and macOS.
+//! The NAS volume through cachedisk's own iSCSI initiator (Linux and macOS,
+//! which have no initiator cachedisk can use the way it uses Windows'): one
+//! session to the NAS target, logged in again when it fails.
 //!
-//! `serve` logs in with an ISID made from its cache's ID, the same for the life of that cache. A new login
-//! then reinstates the old session at the NAS (RFC 7143, 6.3.5), which drops the writes still queued there
-//! before it accepts the new one: a write the engine gave up on never lands after a later one. Setup commands
-//! use a random ISID, so that they never end `serve`'s session.
+//! `serve` logs in with an ISID made from its cache's ID, the same at every
+//! login for the life of that cache. A new login then reinstates the old
+//! session at the NAS (RFC 7143, 6.3.5): the NAS ends it, and drops any of
+//! its writes still queued, before it accepts the new one. So a write the
+//! engine gave up on can never reach the volume after a write that came
+//! later. Setup commands use a random ISID, so that one run while `serve`
+//! runs never ends `serve`'s session.
 
 use super::Volume;
 use crate::admin::fmt_size;

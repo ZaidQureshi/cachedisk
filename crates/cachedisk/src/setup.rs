@@ -1,13 +1,31 @@
-//! The commands that make, change and take away a drive in one run: `setup`, `remove`, `resize-cache`, `grow`,
-//! `mount`, `unmount` and `allow-mount`. The app runs them, through User Account Control with `--pipe NAME` on
-//! Windows and through pkexec on Linux.
+//! `setup` and `remove`: a drive made, or taken away, in one run of cachedisk
+//! with administrator rights; `resize-cache`, which gives a drive a new
+//! cache of another size or on another disk; `mount` and `unmount`, which
+//! need none for the account that set the drive up; and `allow-mount`,
+//! which lets the account that asks mount and unmount a drive without
+//! them. The cachedisk
+//! app runs them through User Account Control with `--pipe NAME` (the
+//! request in, progress out, over a pipe the app made), or, where no
+//! administrator rights are needed, with the request on standard input, as
+//! from a console.
 //!
-//! The request is `key = value` lines, up to a line `end`, and is not trusted: every value is checked, the
-//! volume is looked at again, and every path is chosen here. The run prints `step: ...` lines, details, and at
-//! last `done: ...` or `error: ...`. A setup that fails undoes what it did, except erasing.
+//! The request is `key = value` lines, up to a line `end` or the end of the
+//! input. Nothing in it is trusted: every value is checked, the volume is
+//! looked at again, and every path is chosen here. Progress goes out as
+//! lines: `step: ...` as each step starts, then `done: ...` or `error: ...`;
+//! other lines are details from the steps. A setup that fails undoes what
+//! it did, except erasing the volume.
 //!
-//! A password prompt shows the command line, so that may name the drive and setup's volume after the command,
-//! and through pkexec it must; the request has to name the same.
+//! The command line may name the drive (and for `setup`, the NAS volume's
+//! target) after the command, so that a password prompt that shows the
+//! command line says what the run does; the request must then name the
+//! same. Through pkexec it must. From a terminal, a command that needs only
+//! the drive's name takes it from the command line alone.
+//!
+//! On Linux the app runs them through pkexec, with the request on standard
+//! input; `setup-erase` is `setup` that may erase a volume holding data,
+//! which plain `setup` through pkexec may not (its password prompt says
+//! less). macOS: later; docs/macos.md sets drives up.
 
 use crate::backend::{self, Pick};
 use crate::parse_size;
@@ -347,7 +365,8 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    /// Checks the command line against the request's drive and volume.
+    /// Checks that the command line names what the request does: the drive `name`, and for setup the volume
+    /// `target`. Through pkexec it must name them: its password prompt shows the command line.
     pub(crate) fn names(&self, name: &str, target: Option<&str>) -> Result<(), String> {
         let want = 1 + usize::from(target.is_some());
         if let Some(extra) = self.named.get(want) {
@@ -550,10 +569,8 @@ mod common {
     }
 
     pub fn find_in(installed: &[Installed], name: &str) -> Result<(Installed, PathBuf), String> {
-        let i = installed
-            .iter()
-            .find(|i| same(&i.name, name))
-            .ok_or_else(|| format!("there is no drive called {name}"))?;
+        let i =
+            installed.iter().find(|i| same(&i.name, name)).ok_or_else(|| format!("there is no drive called {name}"))?;
         let the = if cfg!(windows) { "the service " } else { "" };
         let conf = i.config.clone().ok_or_else(|| format!("{the}{} names no settings file", i.service))?;
         Ok((i.clone(), conf))
@@ -762,10 +779,9 @@ mod common {
                 println!("It is the cachedisk volume {:?}: keeping what it holds.", header.label);
                 Ok(false)
             }
-            Ok(ImageState::Formatted { header, .. }) if !may_erase => Err(format!(
-                "the volume is the cachedisk volume {:?}, with what it holds; {erase_needs}",
-                header.label
-            )),
+            Ok(ImageState::Formatted { header, .. }) if !may_erase => {
+                Err(format!("the volume is the cachedisk volume {:?}, with what it holds; {erase_needs}", header.label))
+            }
             Ok(ImageState::Blank) if !r.format => {
                 Err("the volume is blank: making a drive of it needs format = yes".into())
             }
@@ -778,9 +794,7 @@ mod common {
                      erase_other_data = yes"
                     .into())
             }
-            Err(_) if !may_erase => {
-                Err(format!("the volume holds data that is not a cachedisk volume; {erase_needs}"))
-            }
+            Err(_) if !may_erase => Err(format!("the volume holds data that is not a cachedisk volume; {erase_needs}")),
             Err(_) => Ok(true),
         }
     }
@@ -929,7 +943,8 @@ mod common {
                 ("log_size", log_size.to_string()),
             ];
             let new_text = set_settings(&old_text, &changes);
-            let new_cfg = Config::parse(&new_text, &conf).map_err(|e| format!("the new settings are not valid: {e}"))?;
+            let new_cfg =
+                Config::parse(&new_text, &conf).map_err(|e| format!("the new settings are not valid: {e}"))?;
             if new_cfg.cache_path != path {
                 return Err("the cache's path cannot be named in the settings (a # in a folder's name?)".into());
             }

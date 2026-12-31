@@ -1,6 +1,17 @@
-//! Prefetch: a read without a reader. It claims and publishes blocks like a read's fill, but its lines go
-//! to the main queue, as data fetched ahead of use must not leave with the next one-time scan. Its NAS
-//! reads never wait for the link or take it down, and writeback does not hold back for them.
+//! Prefetch: fetching ranges of the virtual disk into the read cache ahead
+//! of use, at the NAS's lowest priority.
+//!
+//! A prefetch is a read without a reader. The blocks of a range that are
+//! not on the SSD (valid in the read cache, or with newer data in the write
+//! log) are fetched from the NAS in whole fetch units and written to the
+//! SSD under the same claims and generation check as a read's fill, so a
+//! write that races the fetch wins and the fetched copy is dropped. The
+//! lines go to the main queue (see `Index::keep`): data fetched ahead of
+//! use must not leave with the next one-time scan.
+//!
+//! Prefetch reads use their own NAS class: they never wait for the link or
+//! probe it, their errors do not take it down, and they do not count as
+//! foreground reads, so writeback does not hold back for them.
 
 use super::*;
 

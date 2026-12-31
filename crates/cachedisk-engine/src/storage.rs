@@ -155,6 +155,8 @@ impl MemStorage {
         });
     }
 
+    /// Applies a write, remembering the flushed contents of the sectors it covers when a volatile cache is
+    /// simulated.
     fn tracked_write(&self, off: u64, buf: &[u8]) {
         let Some(v) = &self.volatile else { return self.raw_write(off, buf) };
         let mut v = v.lock().unwrap();
@@ -277,6 +279,11 @@ impl Storage for MemStorage {
     }
 }
 
+/// A file or device opened with the platform's positional I/O.
+///
+/// On Windows, I/O on one synchronous handle is serialized by the I/O manager, so the file is either opened
+/// several times, each request borrowing a handle ([`IoMode::Handles`]), or opened once for overlapped I/O,
+/// where requests never wait for each other ([`IoMode::Overlapped`]).
 pub struct FileStorage {
     io: Io,
     size: u64,
@@ -376,6 +383,7 @@ impl Handles {
 }
 
 impl FileStorage {
+    /// Opens an existing regular file for reading and writing. Its size must be a whole number of sectors.
     pub fn open(path: &Path, sector: u32) -> io::Result<Self> {
         let handles = if cfg!(windows) { 16 } else { 1 };
         let open = |_| OpenOptions::new().read(true).write(true).open(path);

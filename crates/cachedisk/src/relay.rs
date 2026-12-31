@@ -1,6 +1,14 @@
-//! Keeps a change going when nobody reads what it prints. If the app goes away while it runs a change, writing
-//! to its pipe fails, and `println!` would panic with the change half done. So what this run and the programs
-//! it starts print goes into a pipe of our own, and a thread passes it on for as long as that works.
+//! Keeps a change going when nobody reads what it prints.
+//!
+//! The app runs a change with pipes for what it prints: pkexec's on Linux,
+//! its own named pipe on Windows. If the app goes away mid-way (its window
+//! closed, or the app ended), the next write to them fails, and a failed
+//! write makes `println!` panic: the change would stop half done, with
+//! nothing undone. So once a change has its request, what it and the
+//! programs it starts print goes into a pipe of our own, which a thread
+//! empties into the real one; once that fails, the thread reads on and
+//! drops what it reads. At the end of the run, [`finish`] waits a moment
+//! for the thread to pass on what is left.
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{channel, Receiver};

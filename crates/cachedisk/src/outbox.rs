@@ -1,9 +1,18 @@
-//! Sends the replies of one stream connection, for the NBD (Linux) and NFS (macOS) servers.
+//! The reply sender of one stream connection, shared by the NBD (Linux)
+//! and NFS (macOS) servers.
 //!
-//! With batching, the first thread with a reply sends it, and whatever small replies other threads queue
-//! meanwhile, together in as few calls as the socket takes. A thread with a large reply waits instead, and the
-//! sending thread hands its turn over to it: when one thread copied every large reply into the socket, 1 MiB
-//! reads were 16% slower. Without batching each thread sends its own replies in turn.
+//! With batching, a thread with a reply sends it at once when nobody is
+//! sending on the connection, so a light load gets no extra hand-off.
+//! While somebody is sending, a thread with a small reply leaves it in a
+//! queue and goes back to work: the sending thread takes every reply queued
+//! meanwhile and sends them together, in one vectored call (or as few as
+//! the socket takes), instead of each thread waiting its turn for a call of
+//! its own. A thread with a large reply waits for its turn instead, and the
+//! sending thread hands over to it at the end of its round, with the queue:
+//! one thread copying every large reply into the socket made 1 MiB reads
+//! 16% slower on the test machine, while handing small replies over made
+//! 4 KiB reads at queue depth 32 28% faster. Without batching each thread
+//! sends its own reply in turn.
 
 use cachedisk_engine::align::AlignedBuf;
 use iscsi_target::pdu::write_all_vectored;
@@ -160,9 +169,8 @@ impl Outbox {
             } else {
                 let len = head + data + pad;
                 // An empty queue takes a reply of any size.
-                let full = |st: &mut State| {
-                    st.sending && !st.queue.is_empty() && st.queued_bytes + len > self.max_queued
-                };
+                let full =
+                    |st: &mut State| st.sending && !st.queue.is_empty() && st.queued_bytes + len > self.max_queued;
                 st = self.room.wait_while(st, full).unwrap_or_else(|e| e.into_inner());
                 if st.sending {
                     st.queued_bytes += len;
@@ -183,10 +191,12 @@ impl Outbox {
             return self.send_now(st, rs);
         }
         drop(st);
-        rs.into_iter().fold(Ok(()), |res, r| {
+        let mut res = Ok(());
+        for r in rs {
             let sent = self.send(r);
-            res.and(sent)
-        })
+            res = res.and(sent);
+        }
+        res
     }
 
     /// While no other thread is sending.

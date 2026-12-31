@@ -1,5 +1,14 @@
-//! `cachedisk read-tree`: reads every file under a folder once, with several threads, the way a game loads
-//! its files, and reports the rate. It does not follow links.
+//! `cachedisk read-tree`: reads every file under a folder once, with several
+//! threads, the way a game loads its files, and reports the rate.
+//!
+//! The trial's hash checks open one file at a time and hash it, so on a
+//! folder of many small files they mostly time Windows' per-file costs. This
+//! command reads the same files without hashing, one file per thread at a
+//! time, so it shows what the drive under the folder delivers to parallel
+//! readers. With `--unbuffered` (Windows) it bypasses the file cache, so
+//! repeated runs read the drive every time.
+//!
+//! It only reads, and it does not follow symbolic links or junctions.
 
 use crate::admin::fmt_size;
 use crate::{parse_size, value};

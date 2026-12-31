@@ -1,5 +1,26 @@
-//! The `nbd` backend: a drive's data on an export of an NBD server, which someone else runs. NBD has no
-//! login and is not encrypted here: the server belongs on this computer or on a network you trust.
+//! The `nbd` backend: a drive's data on an export of an NBD server. The
+//! Network Block Device protocol is what nbdkit, qemu-nbd and nbd-server
+//! speak, and what many storage systems can serve: through it cachedisk
+//! reaches storage it has no backend of its own for.
+//!
+//! ```text
+//! backend = nbd
+//! nbd_address = nbd.lan:10809     # or [IPv6 address]:port, or unix:/run/nbd.sock
+//! nbd_export = media              # optional: the server's default export
+//! nbd_settle = 5                  # optional: seconds, see below
+//! ```
+//!
+//! The server is someone else's program, started by the system's service
+//! manager; serve waits for it as for a NAS. The export must take flushes
+//! (`NBD_FLAG_SEND_FLUSH`): cachedisk frees space in its write log only once
+//! the server has said that what was written is safe. NBD has no login and
+//! is not encrypted here, so the server belongs on this computer (a Unix
+//! socket, or a loopback address) or on a network you trust.
+//!
+//! A connection that ends while writes are in flight leaves the server
+//! free to carry some of them out later: writes on the next connection,
+//! and the first ones after start, wait `nbd_settle` seconds first, so
+//! that no late write lands on top of a newer one.
 
 mod client;
 pub(crate) mod proto;

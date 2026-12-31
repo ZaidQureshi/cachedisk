@@ -71,6 +71,7 @@ pub(crate) enum Address {
 }
 
 impl Address {
+    /// `host[:port]`, `[IPv6 address]:port`, an IPv6 address alone, or on Linux and macOS `unix:/path`.
     pub fn parse(v: &str) -> Result<Address, String> {
         let v = v.trim();
         if let Some(path) = v.strip_prefix("unix:") {
@@ -465,9 +466,7 @@ fn refused_go(addr: &Address, name: &str, r: &Refused) -> String {
     let export = if name.is_empty() { "its default export".to_string() } else { format!("the export {name:?}") };
     let said = r.said();
     let why = match r.code {
-        ERR_UNSUP => {
-            "is too old: it does not take NBD_OPT_GO, which cachedisk needs to open an export".to_string()
-        }
+        ERR_UNSUP => "is too old: it does not take NBD_OPT_GO, which cachedisk needs to open an export".to_string(),
         ERR_TLS_REQD => format!(
             "asks for TLS, which cachedisk does not speak: serve {export} without TLS, on a network you trust or \
              on a Unix socket"

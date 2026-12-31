@@ -1,10 +1,36 @@
-//! `cachedisk migrate`: moves the drives set up while cachedisk was called nasdisk (up to 0.2) to its new name,
-//! and takes the old program away. Each drive gets a cachedisk service in place of its nasdisk one, the folders
-//! named nasdisk are renamed, with the paths in the settings, and `names = nasdisk` in the settings keeps the
-//! names and serial numbers that other systems know the drive by.
+//! `cachedisk migrate`: moves the drives set up while cachedisk was called
+//! nasdisk (up to 0.2) to cachedisk's names, and takes the old program
+//! away.
 //!
-//! If a step fails, those before it are undone in reverse, and the old services run again. Only when every drive
-//! runs under its new service do the old ones go, and then the old program.
+//! For each drive set up then:
+//!
+//! - its service becomes cachedisk's: `nasdisk-NAME` becomes
+//!   `cachedisk-NAME` on Windows, with the old one's start type and
+//!   permissions (an account that could mount the drive still can);
+//!   `nasdisk-NAME.service` becomes `cachedisk-NAME.service` on Linux, with
+//!   its mount unit, its udev rule, and whether each starts at boot;
+//!   `org.nasdisk.NAME` becomes `io.github.zaidqureshi.cachedisk.NAME` on
+//!   macOS;
+//! - the folders named nasdisk that hold its settings, secrets, status, log
+//!   or cache, where setup and the guides put them (`%ProgramData%\nasdisk`
+//!   and `X:\nasdisk`; `/etc/nasdisk` and `/var/lib/nasdisk`;
+//!   `/Library/Application Support/nasdisk`), are renamed cachedisk, so even
+//!   a large cache moves at once, and the settings' paths follow;
+//! - `names = nasdisk` goes into its settings: the drive keeps the names
+//!   other systems know it by (its iSCSI names, its disk's serial number and
+//!   vendor), so Windows sees the same disk with the same letter, and the
+//!   NAS lets the same initiator in.
+//!
+//! The drives that run are stopped first, which is refused while a program
+//! has one open (as `cachedisk stop` is), and their new services mount them
+//! again. If a step fails, what was done is undone in reverse and the old
+//! services start again: everything is as it was. Once every drive runs
+//! under its new service, the old services go, then the old program (on
+//! Windows with its Start menu entry and its entry under Installed apps;
+//! the app is installed again if it was there).
+//!
+//! Without `--yes` it only says what it would do. The app runs it with
+//! `--pipe NAME`, after asking.
 
 use crate::backend;
 use crate::config::Config;
@@ -888,7 +914,8 @@ mod os {
     }
     pub fn remove_old(_: &Drive) -> Result<(), String> {
         Ok(())
-    }}
+    }
+}
 
 #[cfg(test)]
 mod tests {

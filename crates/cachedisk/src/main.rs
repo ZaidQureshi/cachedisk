@@ -1,3 +1,14 @@
+//! cachedisk: an SSD-cached network disk for Windows, backed by a TrueNAS zvol.
+//!
+//! `serve` attaches the NAS volume (an iSCSI disk from TrueNAS) and a cache
+//! file or partition on a local SSD, and serves the cached disk to the
+//! Windows inbox iSCSI initiator over the loopback address. The setup
+//! commands create the cache, format the volume and make the CHAP secret.
+//! `ram-target` and `probe-flush` measure the loopback path and a disk's
+//! flush behaviour,
+//! `bench-read` measures reads from the cache file alone, and `read-tree`
+//! times parallel reads of a folder's files.
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod accounts;
 mod admin;

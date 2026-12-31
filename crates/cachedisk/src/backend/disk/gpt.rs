@@ -1,14 +1,17 @@
-//! GUIDs, and a disk's GPT partition table.
+//! GUIDs, and reading a disk's GPT partition table: to check that the
+//! partition a drive names is of cachedisk's type (Linux, macOS), and to
+//! list a disk's partitions where the system has no list (Linux, when udev
+//! is not running).
 
 use std::fmt;
 use std::io;
 
-/// In the order people write it, not the order a GPT stores.
+/// A GUID, held in the order people write it: `1CBECC3D-430E-450E-B7CC-65076847DD58`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Guid(pub [u8; 16]);
 
 impl Guid {
-    /// In any case, with or without braces.
+    /// Reads `1CBECC3D-430E-450E-B7CC-65076847DD58`, in any case, with or without braces.
     pub fn parse(s: &str) -> Option<Guid> {
         let s = s.trim();
         let s = s.strip_prefix('{').and_then(|t| t.strip_suffix('}')).unwrap_or(s);

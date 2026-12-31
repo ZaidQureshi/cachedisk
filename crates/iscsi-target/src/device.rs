@@ -12,6 +12,8 @@ pub enum DeviceFailure {
     NotReadyRetry,
     /// It does not know when it will. Windows fails the command at once.
     NotReady,
+    /// The device itself failed: HARDWARE ERROR, INTERNAL TARGET FAILURE (04/44/00). Windows does not retry
+    /// it.
     Hardware,
 }
 

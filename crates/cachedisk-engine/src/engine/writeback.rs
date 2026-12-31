@@ -1,13 +1,36 @@
-//! Writeback copies the write log to the NAS, and verifies: it flushes the NAS and moves the log tail.
+//! Writeback: copies the write log to the NAS epoch by epoch, and verifies
+//! (flushes the NAS and moves the log tail) to free log space.
 //!
-//! After an error or a NAS restart it sends everything after the verified point again. So that this never
-//! puts an older value over a newer one, batches never span two epochs, an epoch is queued only once the
-//! one before it was acknowledged, batches end on a fixed grid of log positions, and no NAS sector is
-//! sent twice after the verified point until a verify has covered the first send (the overlap rule).
+//! Only durable records are sent, and a batch never spans two epochs.
+//! Batches end on a fixed grid of log positions, and no NAS sector is sent
+//! twice after the verified point until a verify has covered the first send
+//! (the overlap rule), so that sending again from the verified point after a
+//! crash never puts an older value over a newer one. See
+//! `docs/write-back.md`.
 //!
-//! A driver thread decides, reads batches and queues their NAS writes; sender threads run those; a
-//! verify thread runs one verify at a time meanwhile. The same decisions run one step at a time on the
-//! caller's thread for [`Engine::writeback_step`], [`Engine::drain`], `close` and the crash simulator.
+//! # Pipelining
+//!
+//! A driver thread reads the next batch from the log and plans its NAS
+//! writes while earlier batches are in flight, queues the writes, makes
+//! logged data durable, and starts verifies. Sender threads run the queued
+//! writes. Batches of one epoch may be in flight together: the overlap rule
+//! keeps their sectors apart. The first batch of a new epoch is queued only
+//! once every earlier write was acknowledged, so the NAS still sees the
+//! epochs in order. A batch counts as sent once all its writes and all
+//! earlier batches are acknowledged.
+//!
+//! A verify thread runs one verify at a time while sending goes on. A
+//! verify covers what was sent when it began. A batch that touches sectors
+//! sent since the verified point waits: for the running verify if that one
+//! covers them, otherwise for one that does.
+//!
+//! Senders also copy what they write into the read cache, as pending
+//! blocks that the first verify covering their batch makes valid (see
+//! [`Engine::settle_copies`]).
+//!
+//! The same state machine runs one step at a time on the caller's thread
+//! for [`Engine::writeback_step`], [`Engine::drain`], `close` and the crash
+//! simulator.
 
 use super::*;
 use crate::dirty::RangeSet;
@@ -276,7 +299,11 @@ const DRAIN: Mode = Mode { eager: true, timers: true, ahead: false };
 enum Action {
     /// Make the log durable up to here.
     Flush(u64),
-    Plan { from: Mark, durable: u64, gen: u64 },
+    Plan {
+        from: Mark,
+        durable: u64,
+        gen: u64,
+    },
     Verify,
     Restart,
     /// The NAS is unreachable: look for it.
@@ -616,7 +643,8 @@ impl Engine {
 
     /// Reads durable records from `from` on: those of one epoch that start before the next multiple of the
     /// batch size. Batch ends depend only on the log's contents and on how much of it is durable, so a
-    /// batch sent again is always a union of whole batches sent before.
+    /// batch sent again is always a union of whole batches sent before. The records are durable, so any damage
+    /// is an error.
     fn read_batch(&self, cfg: &LogCfg, from: Mark, durable: u64) -> io::Result<Batch> {
         let start = from.lsn;
         let starts_before = self.batch_size() - start % self.batch_size();
@@ -750,9 +778,11 @@ impl Engine {
         Ok(())
     }
 
-    /// Trims whole NAS sectors, or writes zeros there if the NAS refuses. A trim is never skipped: the
-    /// range read as zeros from the log, and older data showing up there again next to later epochs would
-    /// be a state the disk never was in.
+    /// Trims whole NAS sectors of the virtual disk. A trim is never skipped: the range read as zeros from
+    /// the log, and must on the NAS too, or the NAS image would not be a state the disk was in (a trim that
+    /// replaced earlier writes of its batch would bring back data older than them, next to later epochs).
+    /// So a NAS that refuses the trim gets zeros written there instead (ZFS keeps compressed zero blocks as
+    /// holes, which frees the space as well), and an unreachable NAS fails the job like a failed write.
     fn send_trim(&self, start: u64, end: u64, due: impl Fn(Class) -> Due) -> io::Result<()> {
         let len = end - start;
         let Err(e) = self.link.trim(self.nas_base + start, len, due(Class::Advisory)) else {
@@ -849,11 +879,19 @@ impl Engine {
     }
 
     /// Runs part `v.done` of a verify, which makes everything before its target durable on the NAS and
-    /// then records that on the SSD.
+    /// records the new verified point on the SSD. The order matters:
+    ///
+    /// 0. The volume header is read back (it must still be the one this process wrote) and written again
+    ///    with the target as its marker, so that the flush makes both durable.
+    /// 1. The NAS is flushed.
+    /// 2. The NAS connection must be the one writeback started from: if the NAS restarted meanwhile, it may
+    ///    have lost writes it had acknowledged without any error showing, and writeback sends again from
+    ///    the verified point. Only then the superblock gets the new verified point.
+    ///
+    /// [`Engine::end_verify`] then forgets the dirty ranges the NAS now holds and frees their log space.
     fn verify_part(&self, v: &mut Verify) -> io::Result<()> {
         let due = self.link.due_flush(Class::Writeback).in_epoch(v.link_epoch);
         match v.done {
-            // The marker goes into the header before the flush, which makes both durable.
             0 => {
                 self.link.check_header(due)?;
                 v.header_seq = self.link.write_header(|h| h.marker = v.target.lsn, due)?.sequence;
@@ -863,7 +901,6 @@ impl Engine {
                 self.link.flush(due)?;
                 add(&self.count.wb_flush_ns, nanos(t0));
             }
-            // A NAS that restarted meanwhile may have lost writes it had acknowledged, without an error.
             _ => {
                 let conn = self.link.connection();
                 let place = self.opts.names.place;
@@ -871,9 +908,8 @@ impl Engine {
                 if conn != v.conn {
                     let name = |c: &Option<String>| c.clone().unwrap_or_else(|| "unknown".into());
                     let (old, new) = (name(&v.conn), name(&conn));
-                    lost = Some(format!(
-                        "the {place} connection changed since writeback last verified ({old} -> {new})"
-                    ));
+                    lost =
+                        Some(format!("the {place} connection changed since writeback last verified ({old} -> {new})"));
                 } else if self.link.up_epoch() != v.link_epoch {
                     lost = Some(format!("the {place} was unreachable since writeback last verified"));
                 }

@@ -1,5 +1,9 @@
-//! `cachedisk drives`: the drives set up here as services. Needs no admin rights: on Windows only administrators
-//! can read a drive's settings, but its status file still says what it does.
+//! `cachedisk drives`: the drives installed on this computer as services, each
+//! with its service's state, its settings, its status file and where its
+//! file systems are mounted, for people and (with `--json`) for the cachedisk
+//! app. Needs no administrator rights: where the configuration is for
+//! administrators only (Windows), the status file, which everyone may read,
+//! still says what the drive is doing and where its cache is.
 
 use crate::admin::fmt_size;
 use crate::backend::{self, VolumeId};
@@ -161,7 +165,8 @@ fn look(installed: Installed) -> Drive {
     }
 }
 
-/// The name and volume of each drive set up here.
+/// The volume each drive set up here uses: its name and volume ID, from its settings, or where those are for
+/// administrators only (Windows) from its status file, which every account may read.
 pub(crate) fn volumes_in_use() -> Vec<(String, VolumeId)> {
     let volume = |inst: Installed| {
         let config = config_of(&inst);
@@ -238,9 +243,8 @@ fn volumes(drive: &str) -> Vec<Volume> {
 #[cfg(not(windows))]
 fn volumes(drive: &str) -> Vec<Volume> {
     let volume = |at: String| {
-        let (size, free, file_system) = crate::localdisks::fs_space(&at).map_or((None, None, None), |(size, free, fs)| {
-            (Some(size), Some(free), Some(fs))
-        });
+        let (size, free, file_system) = crate::localdisks::fs_space(&at)
+            .map_or((None, None, None), |(size, free, fs)| (Some(size), Some(free), Some(fs)));
         Volume { at, label: None, file_system, size, free }
     };
     mount_points(drive).into_iter().map(volume).collect()

@@ -1,12 +1,39 @@
-//! The cache engine: an SSD read cache in front of the NAS volume, with writes either going straight
-//! through to the NAS or into a log on the SSD that is written back later (write-back).
+//! The cache engine.
 //!
-//! One mutex guards the index, the dirty map and the positions in the log. Data moves outside it, with
-//! the slots and log records in use pinned. A fill becomes valid only if no write to its line started,
-//! ended or was in flight since it was claimed: it might hold data that write replaced.
+//! Reads go through the SSD read cache: blocks found there are read from the
+//! SSD, the rest are fetched from the NAS in whole aligned units (64 KiB by
+//! default, the zvol's block size), returned, and written to the SSD for next
+//! time.
 //!
-//! The saved cache map is trusted only if the superblock says the cache was closed cleanly and the
-//! volume was attached nowhere else since.
+//! Without a write log (a write-through cache), writes go straight through
+//! to the NAS and drop the cached copies of the blocks they change; the SSD
+//! never holds data the NAS lacks, so losing the SSD loses nothing.
+//!
+//! With a write log (write-back), a write completes once its record is on
+//! the SSD, and a flush costs one SSD flush. A background task copies the
+//! log to the NAS epoch by epoch. Reads see logged data through the dirty
+//! map until the NAS has it durably. See `docs/write-back.md`.
+//!
+//! # Concurrency
+//!
+//! One mutex guards the index. Data moves outside it, with the slots in use
+//! pinned. A fill may only mark blocks valid if no write to their line
+//! started or finished while it read the NAS and no write is still in
+//! flight; otherwise it might cache data a write just replaced. Reads that
+//! need blocks another read is filling wait for that fill instead of
+//! fetching the same data again.
+//!
+//! A read whose every block is in the read cache can also be planned with
+//! [`Engine::plan_hits`] and read from the SSD by the caller itself, with
+//! its own asynchronous I/O, then ended with [`Engine::finish_hits`]; its
+//! lines stay pinned in between, as they do during [`Engine::read`].
+//!
+//! # Persistence
+//!
+//! A clean shutdown saves the cache map after flushing the SSD, and the next
+//! start loads it if the volume was not attached anywhere else in between.
+//! After a crash the cache starts empty: the map is only trusted when the
+//! superblock says it was closed cleanly.
 
 use crate::align::{AlignedBuf, BufPool};
 use crate::crc32c;
@@ -71,6 +98,8 @@ pub struct Options {
     pub writeback_flush_interval: Duration,
     pub writeback_parallel: u32,
     pub writeback_batch: u64,
+    /// Write-back: data written back is also copied into the read cache, and becomes valid there once the NAS
+    /// has it durably.
     pub cache_writes: bool,
     /// How long a request may wait for the NAS before it fails with "not ready". Zero runs NAS requests
     /// on the caller's thread without deadlines (tests).
@@ -256,7 +285,8 @@ pub struct LogStats {
     pub dirty_extents: u64,
     pub dirty_bytes: u64,
     pub epoch: u64,
-    /// To be sent again before the NAS image alone is known to be consistent.
+    /// Log bytes writeback must send again before the NAS image alone is known to be consistent (after a
+    /// restart, or a NAS restart that lost writes it had acknowledged).
     pub resending: u64,
     /// Log positions: of the next record, and how far writeback has sent.
     pub head: u64,
@@ -491,7 +521,8 @@ pub enum HitEnd {
     Dropped,
 }
 
-/// Keeps its lines pinned until it is given to [`Engine::finish_hits`], exactly once.
+/// A read whose every block is in the read cache, planned with [`Engine::plan_hits`]. Its lines stay pinned
+/// until it is given to [`Engine::finish_hits`], which must happen exactly once.
 #[must_use = "a planned read must be ended with Engine::finish_hits"]
 #[derive(Debug)]
 pub struct HitPlan {
@@ -2012,7 +2043,8 @@ pub fn create_cache(ssd: &dyn Storage, cache_uuid: Uuid) -> io::Result<Superbloc
     create_cache_with_log(ssd, cache_uuid, 0)
 }
 
-/// Like [`create_cache`], with a write log of `log_size` bytes: 0, or whole MiB.
+/// Initializes a cache device with a write log of `log_size` bytes (0 for write-through; otherwise a multiple
+/// of 1 MiB of at least 64 MiB). Any cached data on it is forgotten.
 pub fn create_cache_with_log(ssd: &dyn Storage, cache_uuid: Uuid, log_size: u64) -> io::Result<Superblock> {
     let layout = format::Layout::compute_with_log(ssd.size(), log_size).ok_or_else(|| {
         invalid(format!("a cache device of {} bytes is too small for a write log of {log_size} bytes", ssd.size()))

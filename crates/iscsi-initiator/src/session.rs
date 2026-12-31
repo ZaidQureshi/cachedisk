@@ -1,6 +1,17 @@
-//! One session with one connection (RFC 7143). Login runs on the caller's thread. Then a reader takes
-//! every PDU the target sends; a sender writes every PDU in the order of the CmdSNs, so that the reader
-//! never blocks on a write; and a watchdog pings the target when commands wait on a quiet connection.
+//! One iSCSI session with one connection (RFC 7143), ErrorRecoveryLevel 0.
+//!
+//! Login runs on the caller's thread. After it, three threads serve the
+//! connection: a reader takes every PDU the target sends (Data-In, SCSI
+//! Response, R2T, NOP-In, Async Message, Reject, Logout Response); a sender
+//! writes every PDU in the order commands were numbered, so that the reader
+//! never blocks on a write and CmdSN order always matches wire order; and a
+//! watchdog pings the target when commands wait on a quiet connection.
+//!
+//! Commands run from any number of threads at once, within the command
+//! window the target grants. The connection ends (and every waiting command
+//! fails) when the target closes it, a PDU makes no sense, the target asks
+//! for a logout or drops the connection, a ping goes unanswered for
+//! `ping_timeout`, or a command for `command_timeout`.
 
 use iscsi_target::pdu::{self, op, Bhs, PduReader, RESERVED_TAG};
 use iscsi_target::scsi::{be16, be32};
@@ -55,6 +66,8 @@ impl fmt::Debug for LoginOptions {
 }
 
 impl LoginOptions {
+    /// Options with a random ISID and the usual limits: 256 KiB Data-In segments, 1 MiB bursts, 10 s to log
+    /// in, 90 s per command, a ping after 5 quiet seconds that must be answered within 10.
     pub fn new(portal: impl Into<String>, target: impl Into<String>, initiator: impl Into<String>) -> LoginOptions {
         LoginOptions {
             portal: portal.into(),
@@ -618,9 +631,8 @@ impl Session {
         let deadline = Instant::now() + timeout;
         let (task, answer) = Task::new(true, read_len, write.clone());
         let full = |st: &mut State| st.closed.is_none() && !sn_le(st.cmd_sn, st.max_cmd_sn);
-        let (mut st, wait) = window
-            .wait_timeout_while(lock(&self.inner.state), timeout, full)
-            .unwrap_or_else(|e| e.into_inner());
+        let (mut st, wait) =
+            window.wait_timeout_while(lock(&self.inner.state), timeout, full).unwrap_or_else(|e| e.into_inner());
         st.check_open()?;
         if wait.timed_out() {
             drop(st);

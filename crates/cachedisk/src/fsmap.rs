@@ -1,10 +1,29 @@
-//! Where files' data lies on the disk under them, so that prefetch can name disk ranges instead of reading
-//! the files.
+//! Where files' data lies on the disk under them, so that prefetch can name
+//! disk ranges instead of reading the files.
 //!
-//! Windows tells for NTFS volumes on one disk extent (`FSCTL_GET_RETRIEVAL_POINTERS`), Linux for ext4 and XFS
-//! straight on a disk or partition (FIEMAP); neither needs special rights. Elsewhere, and for data that
-//! ranges of the disk cannot name (inline, compressed, deduplicated, in the cloud), files are to be read
-//! through the file system instead. btrfs is among those: its FIEMAP gives addresses of its own.
+//! On Windows, for NTFS volumes on one disk extent, the file system tells:
+//! `FSCTL_GET_RETRIEVAL_POINTERS` gives each file's (and folder index's)
+//! runs of clusters, which become byte ranges of the disk through the
+//! volume's cluster size and where the volume starts on the disk. It needs
+//! no special rights. Runs without clusters (sparse holes, the unused part
+//! of compression units) are skipped; NTFS-compressed and encrypted files
+//! map to the clusters NTFS reads them from. Files whose data the file
+//! system keeps elsewhere (files Windows compressed with `compact /exe`,
+//! deduplicated files, cloud files) map to nothing and are read through
+//! the file system instead.
+//!
+//! On Linux, for ext4 and XFS straight on a disk or one of its partitions,
+//! the kernel's FIEMAP call gives each file's (and ext4 folder's) extents
+//! as byte offsets on that device, which become offsets on the disk through
+//! where the partition starts. It needs no special rights either. Extents
+//! not on the disk yet (delayed allocation: the data is in memory and goes
+//! to the drive when the kernel writes it) and extents never written (they
+//! read as zeros) are skipped. A file with an extent the disk's blocks
+//! cannot name (data inside the inode, compressed) is read through the file
+//! system instead, as is everything on other file systems (on btrfs, FIEMAP
+//! gives btrfs's own addresses, not offsets on the disk), on device mapper
+//! (LVM, LUKS) or RAID, and on other systems. Which drive a volume is on
+//! comes from the backend name serve gives its NBD device.
 
 use std::io;
 use std::path::Path;
