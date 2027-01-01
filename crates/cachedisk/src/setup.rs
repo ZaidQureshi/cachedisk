@@ -33,45 +33,32 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
 
-/// The smallest cache setup makes.
-const MIN_CACHE: u64 = 1 << 30;
-/// The smallest write log cache-create takes (0 is write-through).
-const MIN_LOG: u64 = 64 << 20;
-
-/// What `setup` is asked to make.
 #[derive(Debug)]
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) struct SetupRequest {
     pub name: String,
-    /// The volume, as the request's `backend` (iSCSI without one) and that
-    /// backend's keys pick it.
     pub volume: Box<dyn Pick>,
-    /// The local file system the cache goes on: `D:\`.
+    /// The root of the local file system for the cache: `D:\`.
     pub cache_dir: PathBuf,
     pub cache_size: u64,
     /// 0: write-through.
     pub log_size: u64,
-    /// Make a new cachedisk volume (erasing the volume).
+    /// Make a new cachedisk volume, which erases what the volume holds.
     pub format: bool,
-    /// Needed to erase a volume that holds data other than a cachedisk
-    /// volume.
+    /// With `format`: also if that is not a cachedisk volume.
     pub erase_other_data: bool,
-    /// Windows: the drive letter (`M:`).
+    /// A folder; on Windows a drive letter (`M:`).
     pub mount_at: String,
-    /// The new file system's label.
     pub label: String,
-    /// The file system made on a new drive (on Windows always NTFS).
     #[cfg_attr(windows, allow(dead_code))]
     pub file_system: FileSystem,
     pub at_startup: bool,
 }
 
-/// The file system setup makes on a new drive.
+/// What setup makes on a new drive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileSystem {
-    /// Windows.
     Ntfs,
-    /// Linux, unless asked otherwise.
     Ext4,
     Xfs,
 }
@@ -85,91 +72,80 @@ impl FileSystem {
         }
     }
 
-    /// The longest label it takes, in bytes.
+    /// In bytes.
     fn max_label(self) -> usize {
         match self {
-            FileSystem::Ntfs => 32 * 4,
+            FileSystem::Ntfs => 128,
             FileSystem::Ext4 => 16,
             FileSystem::Xfs => 12,
         }
     }
 }
 
-/// What `remove` is asked to take away.
 #[derive(Debug, PartialEq)]
 pub(crate) struct RemoveRequest {
     pub name: String,
-    /// Delete the cache file too (after everything is written back).
     pub delete_cache: bool,
 }
 
-/// The drive a `mount`, `unmount` or `allow-mount` request names.
 #[derive(Debug, PartialEq)]
 pub(crate) struct NameRequest {
     pub name: String,
 }
 
-/// What `resize-cache` is asked to do: a new, empty cache of this size.
+/// For a new, empty cache. What is `None` stays as it is.
 #[derive(Debug, PartialEq)]
 pub(crate) struct ResizeRequest {
     pub name: String,
     pub cache_size: u64,
-    /// The new write log's size; `None` keeps the one it has.
     pub log_size: Option<u64>,
-    /// The local file system the new cache goes on; `None` keeps it where
-    /// it is.
+    /// As in [`SetupRequest`].
     pub cache_dir: Option<PathBuf>,
 }
 
-/// A write log size `cache-create` takes for a cache of `cache_size`,
-/// checked before setup changes anything.
+/// Checks the sizes as `cache-create` will, before anything changes.
 fn check_log(log_size: u64, cache_size: u64) -> Result<(), String> {
-    if log_size != 0 && (log_size < MIN_LOG || log_size % (1 << 20) != 0) {
+    const MIB: u64 = 1 << 20;
+    if log_size != 0 && (log_size < 64 * MIB || log_size % MIB != 0) {
         return Err("log_size must be 0 (write-through), or whole MiB from 64M".into());
     }
     crate::admin::check_log_room(cache_size, log_size).map_err(|e| format!("log_size is too big: {e}"))
 }
 
-/// A settings file's text with `changes` made: each key's first line
-/// becomes `key = value` and its later lines go; a key it lacks is added at
-/// the end. Every other line stays as it is.
+fn check_cache(cache_size: u64) -> Result<(), String> {
+    if cache_size < 1 << 30 {
+        return Err("cache_size must be at least 1G".into());
+    }
+    Ok(())
+}
+
+/// Changes keys in a settings file's text: a key's first line gets the new value and its others go; a key
+/// without a line gets one at the end. The rest stays as it is.
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) fn set_settings(text: &str, changes: &[(&str, String)]) -> String {
     let mut out = String::new();
-    let mut done = vec![false; changes.len()];
+    let mut left: Vec<_> = changes.iter().collect();
     for line in text.lines() {
-        let setting = line.split('#').next().unwrap_or("");
-        let key = setting.split_once('=').map(|(k, _)| k.trim());
-        if let Some(i) = key.and_then(|k| changes.iter().position(|(c, _)| *c == k)) {
-            if !done[i] {
-                done[i] = true;
-                out += &format!("{} = {}\n", changes[i].0, changes[i].1);
-            }
-            continue;
-        }
-        out += line;
-        out.push('\n');
-    }
-    for ((k, v), done) in changes.iter().zip(done) {
-        if !done {
+        let key = line.split('#').next().and_then(|s| s.split_once('=')).map(|(k, _)| k.trim());
+        if !changes.iter().any(|(k, _)| Some(*k) == key) {
+            out += &format!("{line}\n");
+        } else if let Some(i) = left.iter().position(|(k, _)| Some(*k) == key) {
+            let (k, v) = left.remove(i);
             out += &format!("{k} = {v}\n");
         }
+    }
+    for (k, v) in left {
+        out += &format!("{k} = {v}\n");
     }
     out
 }
 
-/// What an account gets on a drive's service to mount and unmount the
-/// drive without administrator rights: start the service, send it
-/// cachedisk's own stop and detach requests, and look at it (SDDL rights:
-/// query config and status, enumerate dependents, start, interrogate, user
-/// controls, read permissions).
+/// The SDDL rights on a drive's service that `mount` and `unmount` need: query config and status, enumerate
+/// dependents, start, interrogate, user controls (cachedisk's stop and detach), read permissions.
 const MOUNT_RIGHTS: &str = "CCLCSWRPLOCRRC";
 
-/// A service's permissions (its DACL, in SDDL) with an entry that lets the
-/// account `sid` mount and unmount the drive added at the end; `None` if
-/// they have that entry already. Windows writes some accounts back by a
-/// short name (`LA` for the computer's own Administrator account):
-/// `written` is how it writes `sid`. Every entry already there is kept.
+/// A service's DACL in SDDL with those rights for the account `sid` added; `None` if it has them. Windows
+/// writes some accounts back by a short name, such as `LA`: `written` is how it writes this one.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn dacl_with_user(dacl: &str, sid: &str, written: &str) -> Result<Option<String>, String> {
     if !is_sid(sid) {
@@ -178,64 +154,81 @@ pub(crate) fn dacl_with_user(dacl: &str, sid: &str, written: &str) -> Result<Opt
     if !dacl.starts_with("D:") || dacl.contains("NO_ACCESS_CONTROL") {
         return Err(format!("the service's permissions are not what cachedisk expects: {dacl:?}"));
     }
-    if [sid, written].iter().any(|s| dacl.contains(&format!("(A;;{MOUNT_RIGHTS};;;{s})"))) {
-        return Ok(None);
-    }
-    Ok(Some(format!("{dacl}(A;;{MOUNT_RIGHTS};;;{sid})")))
+    let entry = |sid: &str| format!("(A;;{MOUNT_RIGHTS};;;{sid})");
+    let has = dacl.contains(&entry(sid)) || dacl.contains(&entry(written));
+    Ok((!has).then(|| dacl.to_string() + &entry(sid)))
 }
 
-/// A SID in its string form: `S-1-` and numbers between dashes.
+/// Whether it is `S-1-` and numbers between dashes.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn is_sid(s: &str) -> bool {
-    s.strip_prefix("S-1-").is_some_and(|rest| {
-        rest.split('-').all(|n| !n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()))
-    })
+    let number = |n: &str| (1..=10).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+    s.strip_prefix("S-1-").is_some_and(|rest| rest.split('-').all(number))
 }
 
-/// The request's `key = value` lines, up to a line `end`. A line that
-/// starts with `#` is a comment; elsewhere `#` is part of the value (a CHAP
-/// secret may hold one).
-fn pairs(text: &str) -> Result<BTreeMap<String, String>, String> {
-    let mut m = BTreeMap::new();
-    for (n, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line == "end" {
-            break;
+/// What a request asks, by its keys; the parsers take out what they know.
+struct Keys(BTreeMap<String, String>);
+
+impl Keys {
+    fn of(text: &str) -> Result<Keys, String> {
+        let mut m = BTreeMap::new();
+        for (n, line) in text.lines().map(str::trim).enumerate().take_while(|(_, line)| *line != "end") {
+            // Elsewhere, a # belongs to the value: a CHAP secret may hold one.
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (k, v) = line.split_once('=').ok_or_else(|| format!("request line {}: expected key = value", n + 1))?;
+            let k = k.trim();
+            if m.insert(k.into(), v.trim().into()).is_some() {
+                return Err(format!("request line {}: {k} is given twice", n + 1));
+            }
         }
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (k, v) = line.split_once('=').ok_or_else(|| format!("request line {}: expected key = value", n + 1))?;
-        let (k, v) = (k.trim(), v.trim());
-        if m.insert(k.to_string(), v.to_string()).is_some() {
-            return Err(format!("request line {}: {k} is given twice", n + 1));
+        Ok(Keys(m))
+    }
+
+    fn take(&mut self, k: &str) -> Option<String> {
+        self.0.remove(k)
+    }
+
+    fn need(&mut self, k: &str) -> Result<String, String> {
+        self.take(k).ok_or_else(|| format!("the request has no {k}"))
+    }
+
+    fn name(&mut self) -> Result<String, String> {
+        drive_name(&self.need("name")?)
+    }
+
+    fn size(&mut self, k: &str) -> Result<Option<u64>, String> {
+        self.take(k).map(|v| parse_size(&v)).transpose()
+    }
+
+    fn yes_no(&mut self, k: &str, default: bool) -> Result<bool, String> {
+        let Some(v) = self.take(k) else { return Ok(default) };
+        match v.to_ascii_lowercase().as_str() {
+            "yes" | "true" | "1" => Ok(true),
+            "no" | "false" | "0" => Ok(false),
+            _ => Err(format!("{k} must be yes or no")),
         }
     }
-    Ok(m)
+
+    /// Fails if a key is left.
+    fn end(self) -> Result<(), String> {
+        match self.0.keys().next() {
+            Some(k) => Err(format!("the request has an unknown key {k:?}")),
+            None => Ok(()),
+        }
+    }
 }
 
-/// A request that takes no keys (an empty one, or just `end`).
+/// Checks a request that takes no keys.
 pub(crate) fn no_keys(text: &str) -> Result<(), String> {
-    match pairs(text)?.keys().next() {
-        Some(k) => Err(format!("the request has an unknown key {k:?}")),
-        None => Ok(()),
-    }
+    Keys::of(text)?.end()
 }
 
-fn yes_no(k: &str, v: &str) -> Result<bool, String> {
-    match v.to_ascii_lowercase().as_str() {
-        "yes" | "true" | "1" => Ok(true),
-        "no" | "false" | "0" => Ok(false),
-        _ => Err(format!("{k} must be yes or no")),
-    }
-}
-
-/// A drive's name: letters, digits and dashes, 1 to 32 of them; kept in
-/// lower case, as the configuration keeps it.
+/// Checks a drive's name, and makes it lower case as the settings have it.
 pub(crate) fn drive_name(v: &str) -> Result<String, String> {
-    let ok = !v.is_empty()
-        && v.len() <= 32
-        && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    let ok = (1..=32).contains(&v.len())
+        && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         && !v.starts_with('-')
         && !v.ends_with('-');
     if ok {
@@ -245,20 +238,42 @@ pub(crate) fn drive_name(v: &str) -> Result<String, String> {
     }
 }
 
-/// Printable ASCII without spaces or `#` (the configuration file takes `#`
-/// for a comment): what a serial number, a CHAP name or a portal may hold.
+/// Checks a value for the settings file, where a `#` would start a comment: a serial number, a CHAP name, a
+/// portal.
 pub(crate) fn plain(k: &str, v: &str, max: usize) -> Result<String, String> {
-    if v.is_empty() || v.len() > max || !v.chars().all(|c| c.is_ascii_graphic() && c != '#') {
+    if !(1..=max).contains(&v.len()) || !v.bytes().all(|b| b.is_ascii_graphic() && b != b'#') {
         return Err(format!("{k} must be 1 to {max} printable characters, without spaces or #"));
     }
-    Ok(v.to_string())
+    Ok(v.into())
+}
+
+fn file_system(name: Option<String>) -> Result<FileSystem, String> {
+    let name = name.map(|v| v.to_ascii_lowercase());
+    match (name.as_deref(), cfg!(windows)) {
+        (None | Some("ntfs"), true) => Ok(FileSystem::Ntfs),
+        (None | Some("ext4"), false) => Ok(FileSystem::Ext4),
+        (Some("xfs"), false) => Ok(FileSystem::Xfs),
+        (Some(v), true) => Err(format!("file_system must be ntfs, not {v:?}")),
+        (Some(v), false) => Err(format!("file_system must be ext4 or xfs, not {v:?}")),
+    }
+}
+
+fn check_mount_at(at: String) -> Result<String, String> {
+    if !cfg!(windows) {
+        return if at.starts_with('/') { Ok(at) } else { Err(format!("mount_at must be a full path, not {at:?}")) };
+    }
+    let letter = at.trim_end_matches('\\').to_ascii_uppercase();
+    match letter.as_bytes() {
+        [b'D'..=b'Z', b':'] => Ok(letter),
+        _ => Err(format!("mount_at must be a drive letter from D: to Z:, not {at:?}")),
+    }
 }
 
 impl SetupRequest {
     pub(crate) fn parse(text: &str) -> Result<SetupRequest, String> {
-        let mut m = pairs(text)?;
-        let name = drive_name(&m.remove("name").ok_or("the request has no name")?)?;
-        let kind = match m.remove("backend") {
+        let mut keys = Keys::of(text)?;
+        let name = keys.name()?;
+        let kind = match keys.take("backend") {
             Some(v) => {
                 backend::kind(&v).ok_or_else(|| format!("backend must be {}, not {v:?}", backend::kind_names()))?
             }
@@ -266,124 +281,74 @@ impl SetupRequest {
         };
         let setup =
             kind.setup().ok_or_else(|| format!("setup cannot set a drive up on the {} backend", kind.name()))?;
-        let volume = setup.request(&mut m)?;
-        let mut need = |k: &str| m.remove(k).ok_or_else(|| format!("the request has no {k}"));
-        let cache_dir = PathBuf::from(need("cache_dir")?);
-        let cache_size = parse_size(&need("cache_size")?)?;
-        let mount_at = need("mount_at")?;
-        let log_size = m.remove("log_size").map(|v| parse_size(&v)).transpose()?.unwrap_or(0);
-        let flag = |m: &mut BTreeMap<String, String>, k: &str, default: bool| {
-            m.remove(k).map(|v| yes_no(k, &v)).transpose().map(|v| v.unwrap_or(default))
+        let r = SetupRequest {
+            volume: setup.request(&mut keys.0)?,
+            cache_dir: keys.need("cache_dir")?.into(),
+            cache_size: parse_size(&keys.need("cache_size")?)?,
+            mount_at: keys.need("mount_at")?,
+            log_size: keys.size("log_size")?.unwrap_or(0),
+            format: keys.yes_no("format", false)?,
+            erase_other_data: keys.yes_no("erase_other_data", false)?,
+            at_startup: keys.yes_no("at_startup", true)?,
+            label: keys.take("label").unwrap_or_else(|| name.clone()),
+            file_system: file_system(keys.take("file_system"))?,
+            name,
         };
-        let format = flag(&mut m, "format", false)?;
-        let erase_other_data = flag(&mut m, "erase_other_data", false)?;
-        let at_startup = flag(&mut m, "at_startup", true)?;
-        let label = m.remove("label").unwrap_or_else(|| name.clone());
-        let file_system = match m.remove("file_system").map(|v| v.to_ascii_lowercase()).as_deref() {
-            None if cfg!(windows) => FileSystem::Ntfs,
-            None => FileSystem::Ext4,
-            Some("ntfs") if cfg!(windows) => FileSystem::Ntfs,
-            Some("ext4") if !cfg!(windows) => FileSystem::Ext4,
-            Some("xfs") if !cfg!(windows) => FileSystem::Xfs,
-            Some(v) => {
-                let takes = if cfg!(windows) { "ntfs" } else { "ext4 or xfs" };
-                return Err(format!("file_system must be {takes}, not {v:?}"));
-            }
-        };
-        if let Some(k) = m.keys().next() {
-            return Err(format!("the request has an unknown key {k:?}"));
-        }
+        keys.end()?;
 
-        if !cache_dir.is_absolute() {
-            return Err(format!("cache_dir must be a full path, not {:?}", cache_dir.display()));
+        if !r.cache_dir.is_absolute() {
+            return Err(format!("cache_dir must be a full path, not {:?}", r.cache_dir.display()));
         }
-        if cache_size < MIN_CACHE {
-            return Err("cache_size must be at least 1G".into());
-        }
-        check_log(log_size, cache_size)?;
-        if label.chars().count() > 32 || label.chars().any(|c| c.is_control() || "\"\\/*?<>|".contains(c)) {
+        check_cache(r.cache_size)?;
+        check_log(r.log_size, r.cache_size)?;
+        let (label, fs) = (&r.label, r.file_system);
+        if label.chars().count() > 32 || label.contains(|c: char| c.is_control() || "\"\\/*?<>|".contains(c)) {
             return Err("label must be at most 32 characters, without \" \\ / * ? < > |".into());
         }
-        if label.len() > file_system.max_label() {
+        if label.len() > fs.max_label() {
             return Err(format!(
                 "an {} label takes at most {} bytes; {label:?} has {}",
-                file_system.name(),
-                file_system.max_label(),
+                fs.name(),
+                fs.max_label(),
                 label.len()
             ));
         }
-        let mount_at = if cfg!(windows) {
-            let l = mount_at.trim_end_matches('\\').to_ascii_uppercase();
-            let b = l.as_bytes();
-            if b.len() != 2 || b[1] != b':' || !(b'D'..=b'Z').contains(&b[0]) {
-                return Err(format!("mount_at must be a drive letter from D: to Z:, not {mount_at:?}"));
-            }
-            l
-        } else {
-            if !mount_at.starts_with('/') {
-                return Err(format!("mount_at must be a full path, not {mount_at:?}"));
-            }
-            mount_at
-        };
-        Ok(SetupRequest {
-            name,
-            volume,
-            cache_dir,
-            cache_size,
-            log_size,
-            format,
-            erase_other_data,
-            mount_at,
-            label,
-            file_system,
-            at_startup,
-        })
+        Ok(SetupRequest { mount_at: check_mount_at(r.mount_at)?, ..r })
     }
 }
 
 impl RemoveRequest {
     pub(crate) fn parse(text: &str) -> Result<RemoveRequest, String> {
-        let mut m = pairs(text)?;
-        let name = drive_name(&m.remove("name").ok_or("the request has no name")?)?;
-        let delete_cache = m.remove("delete_cache").map(|v| yes_no("delete_cache", &v)).transpose()?.unwrap_or(true);
-        if let Some(k) = m.keys().next() {
-            return Err(format!("the request has an unknown key {k:?}"));
-        }
-        Ok(RemoveRequest { name, delete_cache })
+        let mut keys = Keys::of(text)?;
+        let r = RemoveRequest { name: keys.name()?, delete_cache: keys.yes_no("delete_cache", true)? };
+        keys.end().map(|()| r)
     }
 }
 
 impl NameRequest {
     pub(crate) fn parse(text: &str) -> Result<NameRequest, String> {
-        let mut m = pairs(text)?;
-        let name = drive_name(&m.remove("name").ok_or("the request has no name")?)?;
-        if let Some(k) = m.keys().next() {
-            return Err(format!("the request has an unknown key {k:?}"));
-        }
-        Ok(NameRequest { name })
+        let mut keys = Keys::of(text)?;
+        let r = NameRequest { name: keys.name()? };
+        keys.end().map(|()| r)
     }
 }
 
 impl ResizeRequest {
     pub(crate) fn parse(text: &str) -> Result<ResizeRequest, String> {
-        let mut m = pairs(text)?;
-        let name = drive_name(&m.remove("name").ok_or("the request has no name")?)?;
-        let cache_size = parse_size(&m.remove("cache_size").ok_or("the request has no cache_size")?)?;
-        let log_size = m.remove("log_size").map(|v| parse_size(&v)).transpose()?;
-        let cache_dir = m.remove("cache_dir").map(PathBuf::from);
-        if let Some(k) = m.keys().next() {
-            return Err(format!("the request has an unknown key {k:?}"));
-        }
-        if cache_size < MIN_CACHE {
-            return Err("cache_size must be at least 1G".into());
-        }
-        if let Some(l) = log_size {
-            check_log(l, cache_size)?;
-        }
-        if cache_dir.as_ref().is_some_and(|d| !d.is_absolute()) {
+        let mut keys = Keys::of(text)?;
+        let r = ResizeRequest {
+            name: keys.name()?,
+            cache_size: parse_size(&keys.need("cache_size")?)?,
+            log_size: keys.size("log_size")?,
+            cache_dir: keys.take("cache_dir").map(PathBuf::from),
+        };
+        keys.end()?;
+        check_cache(r.cache_size)?;
+        check_log(r.log_size.unwrap_or(0), r.cache_size)?;
+        if r.cache_dir.as_ref().is_some_and(|d| !d.is_absolute()) {
             return Err("cache_dir must be a full path".into());
         }
-        Ok(ResizeRequest { name, cache_size, log_size, cache_dir })
+        Ok(r)
     }
 }
 
@@ -393,43 +358,36 @@ pub(crate) fn step(text: &str) {
     println!("step: {text}");
 }
 
-/// A request, and what its command line names after the command.
 pub(crate) struct Request {
     pub text: String,
-    /// The drive's name, and for setup the volume (as `volumes` names it:
-    /// the iSCSI target, the disk or partition, the NBD export's URI).
+    /// What the command line names after the command: the drive, and for setup [`Pick::named`].
     pub named: Vec<String>,
 }
 
 impl Request {
-    /// Checks that the command line names what the request does: the
-    /// drive `name`, and for setup the volume `target`. Through pkexec it
-    /// must name them: its password prompt shows the command line.
+    /// Checks that the command line names what the request does: the drive `name`, and for setup the volume
+    /// `target`. Through pkexec it must name them: its password prompt shows the command line.
     pub(crate) fn names(&self, name: &str, target: Option<&str>) -> Result<(), String> {
         let want = 1 + usize::from(target.is_some());
         if let Some(extra) = self.named.get(want) {
             return Err(format!("unexpected argument {extra:?}"));
         }
-        if self.named.len() < want && through_pkexec() {
+        #[cfg(target_os = "linux")]
+        if self.named.len() < want && crate::accounts::through_pkexec() {
             return Err(format!(
                 "through pkexec, name the drive{} after the command, as the password prompt shows them",
                 if target.is_some() { " and the volume (as cachedisk volumes names it)" } else { "" }
             ));
         }
-        if let Some(n) = self.named.first().filter(|n| !n.eq_ignore_ascii_case(name)) {
-            return Err(format!("the command line names the drive {n:?}, but the request {name:?}"));
-        }
-        match (target, self.named.get(1)) {
-            (Some(t), Some(n)) if !n.eq_ignore_ascii_case(t) => {
-                Err(format!("the command line names the volume {n:?}, but the request {t:?}"))
+        for ((what, asked), named) in [("drive", Some(name)), ("volume", target)].into_iter().zip(&self.named) {
+            if let Some(asked) = asked.filter(|a| !a.eq_ignore_ascii_case(named)) {
+                return Err(format!("the command line names the {what} {named:?}, but the request {asked:?}"));
             }
-            _ => Ok(()),
         }
+        Ok(())
     }
-}
 
-impl Request {
-    /// For a command that names nothing on its command line.
+    /// The text, for a command that names nothing on its command line.
     pub(crate) fn no_names(self) -> Result<String, String> {
         match self.named.first() {
             Some(a) => Err(format!("unexpected argument {a:?}")),
@@ -438,92 +396,72 @@ impl Request {
     }
 }
 
-/// Whether this run came through pkexec.
-fn through_pkexec() -> bool {
-    #[cfg(target_os = "linux")]
-    return crate::accounts::through_pkexec();
-    #[cfg(not(target_os = "linux"))]
-    false
-}
-
-/// Where the request comes from: `--pipe NAME` (the app on Windows), else
-/// standard input. For a command whose request needs only the drive's
-/// name (`name_only`), the name on the command line will do: standard
-/// input is not read from a terminal, and a request without a name gets
-/// it. With a pipe, everything this run prints goes into it. From here on,
-/// what the run prints goes through a relay: nobody reading it (the app
-/// gone) does not stop the change.
+/// Reads the request, from the app's pipe or standard input. Where it only has to name the drive
+/// (`name_only`), the name on the command line will do, and standard input is not read from a terminal. From
+/// here on, what the run prints goes into the pipe, and through a relay.
 pub(crate) fn read_request(args: &[String], name_only: bool) -> Result<Request, String> {
-    let req = request_from(args, name_only)?;
-    crate::relay::start();
-    Ok(req)
-}
-
-fn request_from(args: &[String], name_only: bool) -> Result<Request, String> {
     let mut it = args.iter();
     let mut pipe = None;
     let mut named = Vec::new();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--pipe" => pipe = Some(crate::value(&mut it, a)?.to_string()),
+            "--pipe" => pipe = Some(crate::value(&mut it, a)?),
             _ if a.starts_with('-') => return Err(format!("unknown option {a:?}")),
             _ => named.push(a.clone()),
         }
     }
-    let mut text = String::new();
-    if name_only && !named.is_empty() && pipe.is_none() && std::io::stdin().is_terminal() {
-        return Ok(Request { text: format!("name = {}\n", named[0]), named });
-    }
-    let mut read = |r: &mut dyn BufRead| -> Result<(), String> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if r.read_line(&mut line).map_err(|e| format!("cannot read the request: {e}"))? == 0 {
-                return Ok(());
+    let name = named.first().filter(|_| name_only).map(|n| format!("name = {n}\n"));
+    let text = match (pipe, name) {
+        (None, Some(name)) if std::io::stdin().is_terminal() => name,
+        (pipe, name) => {
+            let text = match pipe {
+                #[cfg(windows)]
+                Some(pipe) => read_text(std::io::BufReader::new(imp::connect_pipe(pipe)?))?,
+                #[cfg(not(windows))]
+                Some(_) => return Err("--pipe is for Windows".into()),
+                None => read_text(std::io::stdin().lock())?,
+            };
+            match name {
+                Some(name) if !Keys::of(&text)?.0.contains_key("name") => name + &text,
+                _ => text,
             }
-            if line.trim() == "end" {
-                return Ok(());
-            }
-            if text.len() > 64 << 10 {
-                return Err("the request is too long".into());
-            }
-            text.push_str(&line);
         }
     };
-    match pipe {
-        #[cfg(windows)]
-        Some(name) => read(&mut std::io::BufReader::new(imp::connect_pipe(&name)?))?,
-        #[cfg(not(windows))]
-        Some(_) => return Err("--pipe is for Windows".into()),
-        None => read(&mut std::io::stdin().lock())?,
-    }
-    if name_only && !named.is_empty() && !pairs(&text)?.contains_key("name") {
-        text = format!("name = {}\n{text}", named[0]);
-    }
+    crate::relay::start();
     Ok(Request { text, named })
 }
 
-/// Runs a request and reports how it ended.
-pub(crate) fn finish(r: Result<String, String>) -> Result<(), String> {
-    match r {
-        Ok(text) => {
-            println!("done: {text}");
-            Ok(())
+/// Up to a line `end`, which a pipe that stays open needs.
+fn read_text(mut from: impl BufRead) -> Result<String, String> {
+    let mut text = String::new();
+    loop {
+        let start = text.len();
+        let n = from.read_line(&mut text).map_err(|e| format!("cannot read the request: {e}"))?;
+        if n == 0 || text[start..].trim() == "end" {
+            text.truncate(start);
+            return Ok(text);
         }
-        Err(e) => {
-            println!("error: {e}");
-            Err(e)
+        if start > 64 << 10 {
+            return Err("the request is too long".into());
         }
     }
+}
+
+/// Reports how a request ended.
+pub(crate) fn finish(r: Result<String, String>) -> Result<(), String> {
+    match &r {
+        Ok(text) => println!("done: {text}"),
+        Err(e) => println!("error: {e}"),
+    }
+    r.map(|_| ())
 }
 
 pub fn setup(args: &[String]) -> Result<(), String> {
     setup_as(args, false)
 }
 
-/// `cachedisk setup-erase`: `setup` that may erase a volume holding data
-/// (with `format = yes` and, for data other than a cachedisk volume,
-/// `erase_other_data = yes`).
+/// `cachedisk setup-erase`: a setup whose password prompt says that it may erase a volume holding data, which
+/// plain setup through pkexec may not.
 pub fn setup_erase(args: &[String]) -> Result<(), String> {
     setup_as(args, true)
 }
@@ -544,8 +482,6 @@ pub fn remove(args: &[String]) -> Result<(), String> {
     }))
 }
 
-/// `cachedisk resize-cache`: writes everything back, then gives the drive a
-/// new, empty cache of the size asked, where asked.
 pub fn resize_cache(args: &[String]) -> Result<(), String> {
     let req = read_request(args, false)?;
     finish(ResizeRequest::parse(&req.text).and_then(|r| {
@@ -554,7 +490,6 @@ pub fn resize_cache(args: &[String]) -> Result<(), String> {
     }))
 }
 
-/// A command whose request names only the drive.
 fn name_command(args: &[String], run: fn(&NameRequest) -> Result<String, String>) -> Result<(), String> {
     let req = read_request(args, true)?;
     finish(NameRequest::parse(&req.text).and_then(|r| {
@@ -563,27 +498,508 @@ fn name_command(args: &[String], run: fn(&NameRequest) -> Result<String, String>
     }))
 }
 
-/// `cachedisk mount`: starts the drive's service, which mounts it.
 pub fn mount(args: &[String]) -> Result<(), String> {
     name_command(args, imp::mount)
 }
 
-/// `cachedisk unmount`: stops the drive's service, which unmounts it first
-/// (refused while a program uses the drive).
 pub fn unmount(args: &[String]) -> Result<(), String> {
     name_command(args, imp::unmount)
 }
 
-/// `cachedisk allow-mount`: lets the account that asks mount and unmount the
-/// drive without administrator rights.
+/// `cachedisk allow-mount`: for the account that asks.
 pub fn allow_mount(args: &[String]) -> Result<(), String> {
     name_command(args, imp::allow_mount)
 }
 
-/// `cachedisk grow`: once the drive's volume is bigger on the NAS, makes the
-/// drive and its file system fill it.
+/// `cachedisk grow`: makes the drive and its file system fill a volume that was made bigger.
 pub fn grow(args: &[String]) -> Result<(), String> {
     name_command(args, imp::grow)
+}
+
+/// What the commands have in common on Windows and Linux.
+#[cfg(any(windows, target_os = "linux"))]
+mod common {
+    use super::*;
+    use crate::backend::{PickSettings, Reach, UndoStep};
+    use crate::config::Config;
+    use crate::drives::Installed;
+    use crate::localdisks::LocalDisk;
+    #[cfg(windows)]
+    use crate::service as services;
+    #[cfg(target_os = "linux")]
+    use crate::systemd as services;
+    use cachedisk_engine::format::{self, ImageState};
+    use std::fmt::Display;
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+
+    const GIB: u64 = 1 << 30;
+
+    /// As the app shows sizes: `300 GiB`, `1.5 TiB`.
+    pub fn fmt_size(b: u64) -> String {
+        crate::admin::fmt_size(b).replacen(".0 ", " ", 1)
+    }
+
+    /// Windows ignores the case of names and paths.
+    fn same(a: &str, b: &str) -> bool {
+        a == b || cfg!(windows) && a.eq_ignore_ascii_case(b)
+    }
+
+    fn same_path(a: &Path, b: &Path) -> bool {
+        if cfg!(windows) {
+            a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+        } else {
+            a == b
+        }
+    }
+
+    /// A file system's root without the separator at its end.
+    pub fn bare(root: &str) -> &str {
+        if root == "/" {
+            root
+        } else {
+            root.trim_end_matches(std::path::MAIN_SEPARATOR)
+        }
+    }
+
+    /// The settings of the drives whose settings can be read.
+    fn configs_of(installed: &[Installed]) -> Vec<Config> {
+        installed.iter().filter_map(|i| Config::load(i.config.as_deref()?).ok()).collect()
+    }
+
+    pub fn find_in(installed: &[Installed], name: &str) -> Result<(Installed, PathBuf), String> {
+        let i =
+            installed.iter().find(|i| same(&i.name, name)).ok_or_else(|| format!("there is no drive called {name}"))?;
+        let the = if cfg!(windows) { "the service " } else { "" };
+        let conf = i.config.clone().ok_or_else(|| format!("{the}{} names no settings file", i.service))?;
+        Ok((i.clone(), conf))
+    }
+
+    /// The drive, and its settings file.
+    pub fn find(name: &str) -> Result<(Installed, PathBuf), String> {
+        find_in(&services::installed()?, name)
+    }
+
+    pub fn with_conf(conf: &Path, cmd: &[&str]) -> Vec<String> {
+        cmd.iter().map(|s| s.to_string()).chain(["-c".into(), conf.display().to_string()]).collect()
+    }
+
+    /// What was done so far.
+    pub enum Undo {
+        File(PathBuf),
+        #[cfg_attr(windows, allow(dead_code))]
+        Dir(PathBuf),
+        /// The backend's.
+        Volume(UndoStep),
+        /// By its settings file.
+        Service(PathBuf),
+    }
+
+    /// Runs setup's steps. If one fails, undoes in reverse what is in the list they fill.
+    pub fn or_undo(steps: impl FnOnce(&mut Vec<Undo>) -> Result<String, String>) -> Result<String, String> {
+        let mut done = Vec::new();
+        let result = steps(&mut done);
+        if result.is_ok() || done.is_empty() {
+            return result;
+        }
+        step("Undoing what was done");
+        for u in done.into_iter().rev() {
+            match u {
+                Undo::File(p) => {
+                    if fs::remove_file(&p).is_ok() {
+                        println!("Deleted {}.", p.display());
+                    }
+                }
+                Undo::Dir(p) => {
+                    if fs::remove_dir(&p).is_ok() {
+                        println!("Deleted the folder {}.", p.display());
+                    }
+                }
+                Undo::Volume(step) => step(),
+                Undo::Service(conf) => {
+                    if let Err(e) = services::command(&with_conf(&conf, &["uninstall"])) {
+                        println!("Could not remove the service: {e}");
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    /// Fails if a drive has the new one's name or volume; else gives the settings of the others.
+    pub fn other_drives(r: &SetupRequest, conf: &Path) -> Result<Vec<Config>, String> {
+        let installed = services::installed()?;
+        if installed.iter().any(|i| same(&i.name, &r.name)) || conf.exists() {
+            return Err(format!("there is a drive called {} already", r.name));
+        }
+        let configs = configs_of(&installed);
+        let id = r.volume.id();
+        match configs.iter().find(|c| c.backend.id().same(&id)) {
+            Some(c) => Err(format!("the drive {} uses this volume already", c.name)),
+            None => Ok(configs),
+        }
+    }
+
+    /// The one of `disks` whose root is `dir`.
+    fn disk_at<'a>(disks: &'a [LocalDisk], dir: &Path) -> Result<&'a LocalDisk, String> {
+        let dir = dir.to_string_lossy();
+        disks.iter().find(|d| same(bare(&d.root), bare(&dir))).ok_or_else(|| {
+            if cfg!(windows) {
+                format!("{dir} is not one of this computer's own disks")
+            } else {
+                format!("{} is not one of this computer's own file systems", bare(&dir))
+            }
+        })
+    }
+
+    /// The one of `disks` that `path` is on.
+    fn disk_of<'a>(disks: &'a [LocalDisk], path: &Path) -> Option<&'a LocalDisk> {
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        let holds = |d: &&LocalDisk| {
+            if cfg!(windows) {
+                let rest = lower.strip_prefix(&bare(&d.root).to_ascii_lowercase());
+                rest.is_some_and(|rest| rest.starts_with('\\'))
+            } else {
+                path.starts_with(&d.root)
+            }
+        };
+        disks.iter().filter(holds).max_by_key(|d| d.root.len())
+    }
+
+    fn check_suitable(disk: &LocalDisk) -> Result<(), String> {
+        disk.unsuitable().map_or(Ok(()), |why| Err(format!("{} cannot hold the cache: {why}", disk.root)))
+    }
+
+    /// Where the new drive's cache goes.
+    pub fn cache_disk(r: &SetupRequest) -> Result<LocalDisk, String> {
+        let disks = crate::localdisks::list();
+        let disk = disk_at(&disks, &r.cache_dir)?;
+        check_suitable(disk)?;
+        if disk.free < r.cache_size + GIB {
+            return Err(format!(
+                "{} has {} free: too little for a cache of {}",
+                disk.root,
+                fmt_size(disk.free),
+                fmt_size(r.cache_size)
+            ));
+        }
+        Ok(disk.clone())
+    }
+
+    pub fn cache_path(disk: &LocalDisk, name: &str) -> PathBuf {
+        imp::cache_folder(&disk.root).join(format!("{name}-cache.bin"))
+    }
+
+    pub fn check_none_exist<'a>(files: impl IntoIterator<Item = &'a Path>) -> Result<(), String> {
+        match files.into_iter().find(|f| f.exists()) {
+            Some(f) => Err(format!("{} exists already", f.display())),
+            None => Ok(()),
+        }
+    }
+
+    pub fn secret_files(volume: &PickSettings) -> Vec<&Path> {
+        volume.files.iter().map(|(f, _)| f.as_path()).collect()
+    }
+
+    /// The new drive's settings, and their text. `head` and `tail` go before the volume's lines and after the
+    /// cache's; `secret` is the loopback's CHAP secret.
+    pub fn new_settings(
+        r: &SetupRequest,
+        conf: &Path,
+        volume: &PickSettings,
+        cache_path: &Path,
+        [head, tail]: [&str; 2],
+        secret: Option<&Path>,
+    ) -> Result<(Config, String), String> {
+        let mut text = format!(
+            "# Written by cachedisk setup. cachedisk --help lists every setting.\nname = {}\nnames = cachedisk\n\
+             {head}{}cache_path = {}\ncache_size = {}\nlog_size = {}\n{tail}",
+            r.name,
+            volume.lines,
+            cache_path.display(),
+            r.cache_size,
+            r.log_size
+        );
+        if let Some(s) = secret {
+            text += &format!("chap_secret_file = {}\n", s.display());
+        }
+        let cfg = Config::parse(&text, conf).map_err(|e| format!("the request makes no valid settings: {e}"))?;
+        if cfg.cache_path != cache_path
+            || cfg.chap_secret_file.as_deref() != secret
+            || cfg.backend.files() != secret_files(volume)
+        {
+            return Err("the drive's files cannot be named in its settings (a # in a folder's name?)".into());
+        }
+        Ok((cfg, text))
+    }
+
+    /// The backend's own steps. `may_erase` as in [`is_new`]; `confirm` asks before data is erased.
+    pub fn reach(
+        r: &SetupRequest,
+        cache_path: &Path,
+        configs: &[Config],
+        may_erase: bool,
+        confirm: &dyn Fn(&str) -> Result<(), String>,
+        done: &mut Vec<Undo>,
+    ) -> Result<(), String> {
+        let folder = cache_path.parent().map(Path::to_path_buf);
+        let protected: Vec<_> = folder.into_iter().chain(configs.iter().map(|c| c.cache_path.clone())).collect();
+        let how = Reach {
+            drive: &r.name,
+            may_erase: may_erase && r.format && r.erase_other_data,
+            protected: &protected,
+            confirm,
+        };
+        let mut steps = Vec::new();
+        let reached = r.volume.reach(&how, &mut steps);
+        done.extend(steps.into_iter().map(Undo::Volume));
+        reached
+    }
+
+    /// Whether the volume is to be erased and get a new header, by what it holds now: what the request says
+    /// may be wrong. `may_erase`: this run may erase data that the request says to erase; if not,
+    /// `erase_needs` says what could.
+    pub fn is_new(
+        r: &SetupRequest,
+        cfg: &Config,
+        state: &io::Result<ImageState>,
+        may_erase: bool,
+        erase_needs: &str,
+    ) -> Result<bool, String> {
+        match state {
+            Ok(ImageState::Formatted { header, .. }) if !r.format => {
+                if header.flags & format::IMAGE_DIRTY != 0 {
+                    return Err(format!(
+                        "the cachedisk volume {:?} is tied to the write log of a cache elsewhere, which may hold \
+                         writes the volume lacks; remove that drive where it is set up first",
+                        header.label
+                    ));
+                }
+                println!("It is the cachedisk volume {:?}: keeping what it holds.", header.label);
+                Ok(false)
+            }
+            Ok(ImageState::Formatted { header, .. }) if !may_erase => {
+                Err(format!("the volume is the cachedisk volume {:?}, with what it holds; {erase_needs}", header.label))
+            }
+            Ok(ImageState::Blank) if !r.format => {
+                Err("the volume is blank: making a drive of it needs format = yes".into())
+            }
+            Ok(ImageState::Blank) if !may_erase && !ends_are_zeros(cfg)? => {
+                Err(format!("the volume holds data past its first sectors; {erase_needs}"))
+            }
+            Ok(_) => Ok(true),
+            Err(_) if !r.format || !r.erase_other_data => {
+                Err("the volume holds data that is not a cachedisk volume; erasing it needs format = yes and \
+                     erase_other_data = yes"
+                    .into())
+            }
+            Err(_) if !may_erase => Err(format!("the volume holds data that is not a cachedisk volume; {erase_needs}")),
+            Err(_) => Ok(true),
+        }
+    }
+
+    /// Whether the volume's first and last MiB are all zeros: read_image looks only at the first sectors.
+    fn ends_are_zeros(cfg: &Config) -> Result<bool, String> {
+        let (nas, _) = crate::admin::open_nas(cfg, false)?;
+        let mut buf = vec![0u8; 1 << 20];
+        for at in [0, nas.size().saturating_sub(buf.len() as u64)] {
+            nas.read_at(at, &mut buf).map_err(|e| format!("cannot read the {}: {e}", cfg.backend.noun()))?;
+            if buf.iter().any(|&b| b != 0) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn format_volume(r: &SetupRequest, conf: &Path) -> Result<(), String> {
+        step("Erasing the volume and making a new cachedisk volume");
+        crate::admin::image_format(&with_conf(conf, &["--yes-destroy-data", "--label", &r.label]))
+    }
+
+    pub fn create_cache(
+        r: &SetupRequest,
+        disk: &LocalDisk,
+        path: &Path,
+        conf: &Path,
+        done: &mut Vec<Undo>,
+    ) -> Result<(), String> {
+        step(&format!("Creating the cache: {} on {}", fmt_size(r.cache_size), disk.root));
+        done.push(Undo::File(path.into()));
+        crate::admin::cache_create(&with_conf(conf, &[]))
+    }
+
+    /// Makes an unmounted drive fill its volume; if it cannot, mounts it `again`.
+    pub fn grow_volume(conf: &Path, place: &str, again: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        step(&format!("Growing the drive to fill its volume on the {place}"));
+        crate::admin::image_grow(&with_conf(conf, &[])).inspect_err(|_| {
+            if let Err(e) = again() {
+                println!("Could not mount the drive again: {e}");
+            }
+        })
+    }
+
+    /// Every file that a drive's settings name, those next to them, and the settings file.
+    fn files_of(c: &Config) -> Vec<PathBuf> {
+        let mut v = vec![c.cache_path.clone(), c.status_path.clone(), c.log_path.clone(), c.file.clone()];
+        #[cfg(target_os = "linux")]
+        v.push(crate::control::channel_name(c).into());
+        v.extend(c.chap_secret_file.clone());
+        v.extend(c.backend.files());
+        v
+    }
+
+    /// Lets go of the volume of a drive whose service is gone, and deletes the drive's files, except those that
+    /// another drive uses too. `installed` is from before the service went.
+    pub fn delete_drive(r: &RemoveRequest, cfg: &Config, installed: &[Installed]) {
+        let mut others = configs_of(installed);
+        others.retain(|c| !same(&c.name, &cfg.name));
+        if let Some(setup) = cfg.backend.kind().setup() {
+            let volumes: Vec<_> = others.iter().map(|c| c.backend.clone()).collect();
+            setup.release(&*cfg.backend, &volumes);
+        }
+        step(if r.delete_cache { "Deleting the drive's cache and settings" } else { "Deleting the drive's settings" });
+        let shared: Vec<PathBuf> = others.iter().flat_map(files_of).collect();
+        for f in files_of(cfg) {
+            if !r.delete_cache && same_path(&f, &cfg.cache_path) {
+                println!("Kept the cache {}.", f.display());
+            } else if shared.iter().any(|s| same_path(s, &f)) {
+                println!("Kept {}: another drive uses it.", f.display());
+            } else {
+                match fs::remove_file(&f) {
+                    Ok(()) => println!("Deleted {}.", f.display()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => println!("Could not delete {}: {e}", f.display()),
+                }
+            }
+        }
+    }
+
+    pub fn removed(name: &str, place: &str) -> String {
+        format!("the drive {name} is removed; its volume on the {place} keeps everything it holds")
+    }
+
+    /// A checked `resize-cache` request.
+    pub struct Resize {
+        pub drive: Installed,
+        pub conf: PathBuf,
+        pub cfg: Config,
+        old_text: String,
+        /// The new cache's file, on `disk`.
+        pub path: PathBuf,
+        pub disk: LocalDisk,
+        /// Whether that is the old one's file too.
+        pub same_disk: bool,
+        size: u64,
+        #[cfg_attr(windows, allow(dead_code))]
+        pub new_cfg: Config,
+        pub new_text: String,
+    }
+
+    impl Resize {
+        pub fn check(r: &ResizeRequest) -> Result<Resize, String> {
+            let (drive, conf) = find(&r.name)?;
+            let old_text = fs::read_to_string(&conf).map_err(|e| format!("cannot read {}: {e}", conf.display()))?;
+            let cfg = Config::parse(&old_text, &conf)?;
+            let old = &cfg.cache_path;
+            let meta = fs::metadata(old).map_err(|e| format!("cannot look at the cache {}: {e}", old.display()))?;
+            if !meta.is_file() {
+                return Err(format!(
+                    "the cache {} is not a file; a cache on a partition of its own is resized by hand",
+                    old.display()
+                ));
+            }
+            let disks = crate::localdisks::list();
+            let here = disk_of(&disks, old)
+                .ok_or_else(|| format!("the cache {} is not on one of this computer's own disks", old.display()))?;
+            let disk = r.cache_dir.as_deref().map_or(Ok(here), |dir| disk_at(&disks, dir))?.clone();
+            check_suitable(&disk)?;
+            let same_disk = same(bare(&disk.root), bare(&here.root));
+            let path = if same_disk { old.clone() } else { cache_path(&disk, &cfg.name) };
+            if !same_disk {
+                check_none_exist([&*path])?;
+            }
+            // What the old cache takes on its disk, which can be less than its length.
+            #[cfg(windows)]
+            let taken = meta.len();
+            #[cfg(unix)]
+            let taken = std::os::unix::fs::MetadataExt::blocks(&meta) * 512;
+            let room = disk.free + if same_disk { taken } else { 0 };
+            if room < r.cache_size + GIB {
+                return Err(format!(
+                    "{} has room for a cache of at most {}",
+                    disk.root,
+                    fmt_size(room.saturating_sub(GIB))
+                ));
+            }
+            let log_size = r.log_size.unwrap_or(cfg.log_size);
+            check_log(log_size, r.cache_size)?;
+            if same_disk && r.cache_size == meta.len() && log_size == cfg.log_size {
+                return Err(format!("the cache is {} with this write log already", fmt_size(meta.len())));
+            }
+            let changes = [
+                ("cache_path", path.display().to_string()),
+                ("cache_size", r.cache_size.to_string()),
+                ("log_size", log_size.to_string()),
+            ];
+            let new_text = set_settings(&old_text, &changes);
+            let new_cfg =
+                Config::parse(&new_text, &conf).map_err(|e| format!("the new settings are not valid: {e}"))?;
+            if new_cfg.cache_path != path {
+                return Err("the cache's path cannot be named in the settings (a # in a folder's name?)".into());
+            }
+            Ok(Resize { drive, conf, cfg, old_text, path, disk, same_disk, size: r.cache_size, new_cfg, new_text })
+        }
+
+        pub fn say_making(&self) {
+            step(&format!("Making a new {} cache on {}", fmt_size(self.size), bare(&self.disk.root)));
+        }
+
+        /// Makes the new cache, once its settings are written, and deletes the old one. If it cannot, `write`s
+        /// the old settings back and mounts the drive `again`.
+        pub fn replace<E: Display>(
+            &self,
+            write: impl FnOnce(&Path, &str) -> Result<(), E>,
+            again: impl FnOnce() -> Result<(), String>,
+        ) -> Result<(), String> {
+            let old = &self.cfg.cache_path;
+            if let Err(e) = crate::admin::cache_create(&with_conf(&self.conf, &["--replace"])) {
+                println!("Could not make the new cache: {e}");
+                step("Putting the old settings back");
+                if let Err(e) = write(&self.conf, &self.old_text) {
+                    println!("Could not write {}: {e}", self.conf.display());
+                }
+                if !self.same_disk {
+                    let _ = fs::remove_file(&self.path);
+                }
+                // Everything was written back, so an empty cache will do.
+                if !old.exists() {
+                    if let Err(e) = crate::admin::cache_create(&with_conf(&self.conf, &[])) {
+                        println!("Could not make a cache of the old size either: {e}");
+                    }
+                }
+                if let Err(e) = again() {
+                    println!("Could not mount the drive again: {e}");
+                }
+                return Err(format!("cannot make the new cache: {e}"));
+            }
+            if !self.same_disk {
+                match fs::remove_file(old) {
+                    Ok(()) => println!("Deleted the old cache {}.", old.display()),
+                    Err(e) => println!("Could not delete the old cache {}: {e}", old.display()),
+                }
+            }
+            Ok(())
+        }
+
+        pub fn done(&self, name: &str) -> String {
+            format!(
+                "the cache of {name} is now {} on {}, empty: it fills again as the drive is used",
+                fmt_size(self.size),
+                bare(&self.disk.root)
+            )
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -596,7 +1012,7 @@ mod imp {
 
     const LATER: &str = "setting drives up and removing them this way comes to macOS later; see docs/macos.md";
 
-    pub(super) fn setup(_: &SetupRequest, _erase: bool) -> Result<String, String> {
+    pub(super) fn setup(_: &SetupRequest, _: bool) -> Result<String, String> {
         Err(LATER.into())
     }
 
@@ -629,15 +1045,17 @@ mod imp {
 
 #[cfg(windows)]
 pub(crate) mod imp {
+    use super::common::*;
     use super::*;
-    use crate::backend::{Reach, UndoStep};
     use crate::config::Config;
-    use crate::drives::Installed;
+    use crate::service;
     use crate::status::read_status;
     use cachedisk_engine::format::{self, ImageState};
     use cachedisk_engine::win;
     use std::ffi::{c_void, OsStr};
-    use std::fs::File;
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Write as _};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::{AsRawHandle, IntoRawHandle};
     use std::path::Path;
@@ -668,136 +1086,112 @@ pub(crate) mod imp {
     }
     const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
     const STD_ERROR_HANDLE: u32 = -12i32 as u32;
-    /// SecurityIdentification << 16: the app's end of the pipe may learn
-    /// who we are, but not act as us.
+    /// SecurityIdentification << 16: the pipe's other end may learn who we are, but not act as us.
     const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const TOKEN_QUERY: u32 = 0x8;
-    /// TOKEN_INFORMATION_CLASS TokenUser.
+    /// The TOKEN_INFORMATION_CLASS TokenUser.
     const TOKEN_USER: u32 = 1;
+    /// MB_YESNO, MB_ICONWARNING, MB_DEFBUTTON2, MB_SETFOREGROUND and MB_TOPMOST: in front of the app, and No
+    /// unless Yes is chosen.
+    const BOX_KIND: u32 = 0x4 | 0x30 | 0x100 | 0x1_0000 | 0x4_0000;
+    const IDYES: i32 = 6;
 
-    /// A size as the app shows sizes: `300 GiB`, `1.5 TiB`.
-    fn fmt_size(b: u64) -> String {
-        crate::admin::fmt_size(b).replacen(".0 ", " ", 1)
-    }
-
-    /// The process of the app that made the pipe.
+    /// The app's process, if the request came through its pipe.
     static APP_PROCESS: OnceLock<u32> = OnceLock::new();
 
-    /// Connects to the app's pipe, and sends everything this run prints
-    /// into it. Returns the pipe to read the request from.
+    /// Opens the app's pipe, to read the request from, and sends what this run prints into it.
     pub(super) fn connect_pipe(name: &str) -> Result<File, String> {
-        // Only the app's own pipes: cachedisk- and 32 hex digits.
+        // Only pipes named as the app names its own.
         let hex = name.strip_prefix("cachedisk-").unwrap_or("");
         if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("{name:?} is not a cachedisk pipe"));
         }
         let path = format!(r"\\.\pipe\{name}");
-        let pipe = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .security_qos_flags(SECURITY_IDENTIFICATION)
-            .open(&path)
-            .map_err(|e| format!("cannot open {path}: {e}"))?;
-        let mut pid = 0u32;
-        // SAFETY: a valid pipe handle and out pointer.
+        let mut how = OpenOptions::new();
+        how.read(true).write(true).security_qos_flags(SECURITY_IDENTIFICATION);
+        let pipe = how.open(&path).map_err(|e| format!("cannot open {path}: {e}"))?;
+        let mut pid = 0;
+        // SAFETY: the pipe is open, and `pid` can be written.
         if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0 {
             let _ = APP_PROCESS.set(pid);
         }
         let out = pipe.try_clone().map_err(|e| format!("cannot use {path}: {e}"))?.into_raw_handle();
-        // SAFETY: a valid handle, kept open for the life of the process.
-        unsafe {
-            SetStdHandle(STD_OUTPUT_HANDLE, out);
-            SetStdHandle(STD_ERROR_HANDLE, out);
+        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: the handle is open, and nothing closes it while the process lives.
+            unsafe { SetStdHandle(which, out) };
         }
         Ok(pipe)
     }
 
-    /// MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND |
-    /// MB_TOPMOST: No unless Yes is chosen, in front of the app.
-    const BOX_KIND: u32 = 0x4 | 0x30 | 0x100 | 0x1_0000 | 0x4_0000;
-    /// IDYES.
-    const BOX_YES: i32 = 6;
-
-    /// Before a step that cannot be undone, for a request that came
-    /// through the app's pipe: asks in a box of this run's own, which
-    /// names what goes. User Account Control's prompt says only that
-    /// cachedisk makes changes, and the program that sent the request
-    /// cannot answer this box. A request on standard input (from a console
-    /// where someone typed it) is not asked again.
+    /// Asks, before a step that cannot be undone, in a box that the program that sent the request cannot
+    /// answer; User Account Control's prompt does not say what goes. A request typed in a console is not asked
+    /// about again.
     fn confirm(asking: &str, text: &str) -> Result<(), String> {
         if APP_PROCESS.get().is_none() {
             return Ok(());
         }
         step(asking);
-        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (text, caption) = (wide(text), wide("$disk"));
-        // SAFETY: NUL-terminated strings that outlive the call; no owner
-        // window.
-        let answer = unsafe { MessageBoxW(null_mut(), text.as_ptr(), caption.as_ptr(), BOX_KIND) };
-        if answer == BOX_YES {
-            Ok(())
-        } else {
-            Err("you said no in cachedisk's box, so nothing was changed".into())
+        let [text, caption] = [text, "$disk"].map(|s| s.encode_utf16().chain([0]).collect::<Vec<u16>>());
+        // SAFETY: both strings end in a NUL and outlive the call; the box needs no owner window.
+        match unsafe { MessageBoxW(null_mut(), text.as_ptr(), caption.as_ptr(), BOX_KIND) } {
+            IDYES => Ok(()),
+            _ => Err("you said no in cachedisk's box, so nothing was changed".into()),
         }
     }
 
-    /// The account a process runs as, as a SID string.
+    fn os_error() -> String {
+        io::Error::last_os_error().to_string()
+    }
+
+    /// The SID of the account that a process runs as.
     fn user_of(process: *mut c_void) -> Result<String, String> {
         let mut token = null_mut();
-        // SAFETY: a process handle with query access, and an out pointer.
+        // SAFETY: the process handle has query access, and `token` can be written.
         if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err(os_error());
         }
-        // TOKEN_USER and the SID it points into: 8-byte aligned, and far
-        // larger than the largest SID.
+        // Takes TOKEN_USER and its SID with room to spare, aligned for the pointer it starts with.
         let mut buf = [0u64; 64];
-        let mut len = 0u32;
-        // SAFETY: the buffer's size is passed.
+        let mut len = 0;
+        // SAFETY: the size is the buffer's.
         let ok = unsafe { GetTokenInformation(token, TOKEN_USER, buf.as_mut_ptr().cast(), 512, &mut len) };
-        let err = std::io::Error::last_os_error();
-        // SAFETY: the token handle opened above, closed once.
+        let err = os_error();
+        // SAFETY: opened above, closed once.
         unsafe { CloseHandle(token) };
         if ok == 0 {
-            return Err(err.to_string());
+            return Err(err);
         }
-        // SAFETY: TOKEN_USER starts with the pointer to the SID, which
-        // points into the buffer.
+        // SAFETY: TOKEN_USER starts with a pointer to the SID, which is in the buffer too.
         let sid = unsafe { *buf.as_ptr().cast::<*mut c_void>() };
         let mut text = null_mut();
-        // SAFETY: a valid SID; the string is freed with LocalFree.
+        // SAFETY: a valid SID, and `text` can be written.
         if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err(os_error());
         }
-        let mut n = 0;
-        // SAFETY: a NUL-terminated string from ConvertSidToStringSidW.
+        // SAFETY: the string ends in a NUL. It is freed once, after its last use.
         let s = unsafe {
-            while *text.add(n) != 0 {
-                n += 1;
-            }
-            String::from_utf16_lossy(std::slice::from_raw_parts(text, n))
+            let len = (0..).take_while(|&n| *text.add(n) != 0).count();
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+            s
         };
-        // SAFETY: from ConvertSidToStringSidW, freed once.
-        unsafe { LocalFree(text.cast()) };
-        if !super::is_sid(&s) {
+        if !is_sid(&s) {
             return Err(format!("Windows gave the SID {s:?}"));
         }
         Ok(s)
     }
 
-    /// The account that asked: the one that runs the app that made the
-    /// pipe (with an administrator's sign-in on a standard account's
-    /// screen, that account, not the administrator's), else the one that
-    /// runs this.
+    /// The SID of the account that asked: the app's, which need not be the administrator's that this runs as.
     fn requester() -> Result<String, String> {
         if let Some(&pid) = APP_PROCESS.get() {
-            // SAFETY: plain call; the handle is closed below.
+            // SAFETY: takes no pointers.
             let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if process.is_null() {
-                println!("Cannot open the app's process: {}.", std::io::Error::last_os_error());
+                println!("Cannot open the app's process: {}.", os_error());
             } else {
                 let user = user_of(process);
-                // SAFETY: the handle opened above, closed once.
+                // SAFETY: opened above, closed once.
                 unsafe { CloseHandle(process) };
                 match user {
                     Ok(sid) => return Ok(sid),
@@ -805,43 +1199,36 @@ pub(crate) mod imp {
                 }
             }
         }
-        // SAFETY: a pseudo handle that needs no closing.
+        // SAFETY: gives a pseudo handle that needs no closing.
         user_of(unsafe { GetCurrentProcess() }).map_err(|e| format!("cannot tell which account this is: {e}"))
     }
 
-    /// Lets the account `sid` mount and unmount the drive without
-    /// administrator rights: start and stop its service, and read its
-    /// settings (`cachedisk mount` and `unmount` need both).
+    /// Lets the account mount and unmount the drive without admin rights: start and stop its service, and read
+    /// its settings.
     fn allow(service: &str, conf: &Path, sid: &str) -> Result<(), String> {
-        crate::service::allow_start_and_stop(service, sid)?;
+        service::allow_start_and_stop(service, sid)?;
         let grant = format!("*{sid}:(R)");
-        run(&system_program("icacls.exe"), &[conf.as_os_str(), OsStr::new("/grant"), OsStr::new(&grant)], &[])?;
+        run("icacls.exe", &[conf.as_os_str(), OsStr::new("/grant"), OsStr::new(&grant)], &[])?;
         println!("The account {sid} may start and stop {service}, and read {}.", conf.display());
         Ok(())
     }
 
-    /// A program in the system folder, by its full path: never one that the
-    /// PATH of whoever started this finds first.
-    fn system_program(exe: &str) -> PathBuf {
+    /// Runs a program of the system folder, by its full path, as whoever started this chose the PATH. Returns
+    /// what it printed.
+    fn run(exe: &str, args: &[&OsStr], env: &[(&str, &str)]) -> Result<String, String> {
         let mut buf = [0u16; 260];
-        // SAFETY: the buffer's length is passed.
+        // SAFETY: the size is the buffer's.
         let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-        let dir = if n > 0 && n < buf.len() {
-            PathBuf::from(String::from_utf16_lossy(&buf[..n]))
-        } else {
-            PathBuf::from(r"C:\Windows\System32")
+        let system = match buf.get(..n) {
+            Some(dir) if n > 0 && n < buf.len() => String::from_utf16_lossy(dir),
+            _ => r"C:\Windows\System32".into(),
         };
-        dir.join(exe)
-    }
-
-    /// Runs a system program and returns what it printed.
-    fn run(program: &Path, args: &[&OsStr], env: &[(&str, &str)]) -> Result<String, String> {
-        let mut c = Command::new(program);
-        c.args(args);
-        for (k, v) in env {
-            c.env(k, v);
-        }
-        let out = c.output().map_err(|e| format!("cannot run {}: {e}", program.display()))?;
+        let program = Path::new(&system).join(exe);
+        let out = Command::new(&program)
+            .args(args)
+            .envs(env.iter().copied())
+            .output()
+            .map_err(|e| format!("cannot run {}: {e}", program.display()))?;
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         if out.status.success() {
             Ok(text)
@@ -850,239 +1237,107 @@ pub(crate) mod imp {
         }
     }
 
-    /// Runs a PowerShell script; values go in through the environment, so
-    /// that none of them can change the script.
+    /// Values go in through the environment, where they cannot change the script.
     pub(crate) fn powershell(script: &str, env: &[(&str, &str)]) -> Result<String, String> {
-        let ps = system_program(r"WindowsPowerShell\v1.0\powershell.exe");
-        let args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script].map(OsStr::new);
-        run(&ps, &args, env)
+        let args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script];
+        run(r"WindowsPowerShell\v1.0\powershell.exe", &args.map(OsStr::new), env)
     }
 
-    /// Makes a folder that only SYSTEM and administrators can use, as
-    /// docs/install.md has it. A folder that is there already keeps its
-    /// permissions: it may hold drives set up before, whose status files an
-    /// older cachedisk writes with the folder's permissions, for everyone to
-    /// read. What needs protecting has permissions of its own: secrets and
-    /// caches are for administrators only whatever their folder allows.
+    /// Makes a folder for SYSTEM and administrators only. One that is there keeps its permissions: an older
+    /// cachedisk's drives may write their status files there, for everyone to read. Secrets and caches have
+    /// permissions of their own.
     fn private_dir(dir: &Path) -> Result<(), String> {
         if dir.is_dir() {
             return Ok(());
         }
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        let icacls = system_program("icacls.exe");
-        let rules = ["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"].map(OsStr::new);
-        let args: Vec<&OsStr> = [dir.as_os_str()].into_iter().chain(rules).collect();
-        run(&icacls, &args, &[]).map(|_| ())
+        let [inherit, grant, system, admins] =
+            ["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"].map(OsStr::new);
+        run("icacls.exe", &[dir.as_os_str(), inherit, grant, system, admins], &[]).map(|_| ())
     }
 
     pub(crate) fn program_data() -> PathBuf {
         PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join("cachedisk")
     }
 
-    /// The folder for a cache on the file system at `root`: beside the
-    /// settings on the system drive, else `X:\cachedisk`.
-    fn cache_folder(root: &str) -> PathBuf {
+    /// The folder for a cache on the file system at `root`: on the system drive, the settings'.
+    pub(super) fn cache_folder(root: &str) -> PathBuf {
         let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-        if root.trim_end_matches('\\').eq_ignore_ascii_case(system.trim_end_matches('\\')) {
+        if bare(root).eq_ignore_ascii_case(bare(&system)) {
             program_data()
         } else {
             Path::new(root).join("cachedisk")
         }
     }
 
-    /// The settings of the installed drives (those that can be read).
-    fn configs_of(installed: &[Installed]) -> Vec<Config> {
-        installed.iter().filter_map(|i| i.config.as_deref()).filter_map(|c| Config::load(c).ok()).collect()
-    }
-
-    /// What a backend's steps must leave where it is: the new drive's
-    /// cache folder, and the other drives' caches.
-    fn protected(cache_dir: &Path, configs: &[Config]) -> Vec<PathBuf> {
-        [cache_dir.to_path_buf()].into_iter().chain(configs.iter().map(|c| c.cache_path.clone())).collect()
-    }
-
-    /// The first loopback port from 3260 that no drive's settings name and
-    /// nothing listens on.
+    /// A loopback port that no drive's settings name and nothing listens on.
     fn free_port(configs: &[Config]) -> Result<u16, String> {
-        (3260..3360)
-            .find(|&p| {
-                let at = std::net::SocketAddr::from(([127, 0, 0, 1], p));
-                !configs.iter().any(|c| c.listen.port() == p)
-                    && std::net::TcpListener::bind(at).is_ok()
-                    && std::net::TcpStream::connect_timeout(&at, Duration::from_millis(200)).is_err()
-            })
-            .ok_or_else(|| "no loopback port from 3260 to 3359 is free".into())
+        let free = |&p: &u16| {
+            let at = SocketAddr::from(([127, 0, 0, 1], p));
+            !configs.iter().any(|c| c.listen.port() == p)
+                && TcpListener::bind(at).is_ok()
+                && TcpStream::connect_timeout(&at, Duration::from_millis(200)).is_err()
+        };
+        (3260..3360).find(free).ok_or_else(|| "no loopback port from 3260 to 3359 is free".into())
     }
 
-    fn same_path(a: &Path, b: &Path) -> bool {
-        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+    /// Fills a file just created at `path`.
+    fn fill(path: &Path, file: Result<File, impl std::fmt::Display>, data: &str) -> Result<(), String> {
+        let mut f = file.map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+        f.write_all(data.as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 
-    /// Things done so far, undone in reverse if a later step fails.
-    enum Undo {
-        File(PathBuf),
-        /// The backend's own step (the login to the NAS).
-        Volume(UndoStep),
-        Service(PathBuf),
-    }
-
-    fn undo(done: Vec<Undo>) {
-        for u in done.into_iter().rev() {
-            match u {
-                Undo::File(p) => {
-                    if std::fs::remove_file(&p).is_ok() {
-                        println!("Deleted {}.", p.display());
-                    }
-                }
-                Undo::Volume(step) => step(),
-                Undo::Service(conf) => {
-                    let args = ["uninstall".to_string(), "-c".into(), conf.display().to_string()];
-                    if let Err(e) = crate::service::command(&args) {
-                        println!("Could not remove the service: {e}");
-                    }
-                }
-            }
-        }
-    }
-
-    /// `erase` (setup-erase) changes nothing here: the box this run shows
-    /// before it erases a volume holding data asks.
-    pub(super) fn setup(r: &SetupRequest, _erase: bool) -> Result<String, String> {
-        let mut done = Vec::new();
-        let result = setup_steps(r, &mut done);
-        if result.is_err() && !done.is_empty() {
-            step("Undoing what was done");
-            undo(done);
-        }
-        result
+    /// Setup-erase is the same here: a box asks before a volume that holds data is erased.
+    pub(super) fn setup(r: &SetupRequest, _: bool) -> Result<String, String> {
+        or_undo(|done| setup_steps(r, done))
     }
 
     fn setup_steps(r: &SetupRequest, done: &mut Vec<Undo>) -> Result<String, String> {
         step("Checking the request");
         let dir = program_data();
         let conf = dir.join(format!("{}.conf", r.name));
-        let installed = crate::service::installed()?;
-        if installed.iter().any(|i| i.name.eq_ignore_ascii_case(&r.name)) || conf.exists() {
-            return Err(format!("there is a drive called {} already", r.name));
-        }
-        let configs = configs_of(&installed);
-        let id = r.volume.id();
-        if let Some(c) = configs.iter().find(|c| c.backend.id().same(&id)) {
-            return Err(format!("the drive {} uses this volume already", c.name));
-        }
-        // The cache goes on one of the file systems local-disks lists.
-        let want = r.cache_dir.to_string_lossy();
-        let disks = crate::localdisks::list();
-        let disk = disks
-            .iter()
-            .find(|d| d.root.trim_end_matches('\\').eq_ignore_ascii_case(want.trim_end_matches('\\')))
-            .ok_or_else(|| format!("{want} is not one of this computer's own disks"))?;
-        if let Some(why) = disk.unsuitable() {
-            return Err(format!("{} cannot hold the cache: {why}", disk.root));
-        }
-        if disk.free < r.cache_size + (1 << 30) {
-            return Err(format!(
-                "{} has {} free: too little for a cache of {}",
-                disk.root,
-                fmt_size(disk.free),
-                fmt_size(r.cache_size)
-            ));
-        }
+        let configs = other_drives(r, &conf)?;
+        let disk = cache_disk(r)?;
         if Path::new(&format!("{}\\", r.mount_at)).exists() {
             return Err(format!("{} is in use", r.mount_at));
         }
-        let cache_dir = cache_folder(&disk.root);
-        let cache_path = cache_dir.join(format!("{}-cache.bin", r.name));
+        let cache = cache_path(&disk, &r.name);
         let loop_secret = dir.join(format!("{}-chap.txt", r.name));
         let volume = r.volume.settings(&dir, &r.name);
-        let volume_files: Vec<&Path> = volume.files.iter().map(|(f, _)| f.as_path()).collect();
-        let ours = [cache_path.as_path()].into_iter().chain(volume_files.iter().copied()).chain([&*loop_secret]);
-        if let Some(f) = ours.into_iter().find(|f| f.exists()) {
-            return Err(format!("{} exists already", f.display()));
-        }
-        let port = free_port(&configs)?;
-        let mut text = format!(
-            "# Written by cachedisk setup. cachedisk --help lists every setting.\nname = {}\nnames = cachedisk\n",
-            r.name
-        );
-        text += &volume.lines;
-        text += &format!(
-            "cache_path = {}\ncache_size = {}\nlog_size = {}\nlisten = 127.0.0.1:{port}\nchap_secret_file = {}\n",
-            cache_path.display(),
-            r.cache_size,
-            r.log_size,
-            loop_secret.display()
-        );
-        let cfg = Config::parse(&text, &conf).map_err(|e| format!("the request makes no valid settings: {e}"))?;
-        if cfg.cache_path != cache_path
-            || cfg.chap_secret_file.as_deref() != Some(&*loop_secret)
-            || cfg.backend.files() != volume_files
-        {
-            return Err("the drive's files cannot be named in its settings (a # in a folder's name?)".into());
-        }
+        check_none_exist([&*cache].into_iter().chain(secret_files(&volume)).chain([&*loop_secret]))?;
+        let listen = format!("listen = 127.0.0.1:{}\n", free_port(&configs)?);
+        let (cfg, text) = new_settings(r, &conf, &volume, &cache, ["", &listen], Some(&loop_secret))?;
 
         r.volume.start()?;
 
         step("Writing the drive's settings");
         private_dir(&dir)?;
-        if cache_dir != dir {
-            private_dir(&cache_dir)?;
-        }
+        private_dir(&cache_folder(&disk.root))?;
         for (file, secret) in &volume.files {
-            write_new_private(file, secret.as_bytes())?;
+            check_none_exist([&**file])?;
+            fill(file, win::create_private_file(file), secret)?;
             done.push(Undo::File(file.clone()));
         }
-        write_new(&conf, text.as_bytes())?;
+        fill(&conf, OpenOptions::new().write(true).create_new(true).open(&conf), &text)?;
         done.push(Undo::File(conf.clone()));
         println!("Wrote {}.", conf.display());
-        let c = |extra: &[&str]| -> Vec<String> {
-            ["-c", &conf.display().to_string()].iter().chain(extra).map(|s| s.to_string()).collect()
-        };
 
-        // The backend's steps (the login to the NAS, the disk partition),
-        // each undone with the rest if a later step fails.
-        let mut steps = Vec::new();
         let ask = |text: &str| confirm("Asking you before data is erased", text);
-        let protected = protected(&cache_dir, &configs);
-        let how =
-            Reach { drive: &r.name, may_erase: r.format && r.erase_other_data, protected: &protected, confirm: &ask };
-        let reached = r.volume.reach(&how, &mut steps);
-        done.extend(steps.into_iter().map(Undo::Volume));
-        reached?;
+        reach(r, &cache, &configs, true, &ask, done)?;
 
-        // What the volume holds, looked at here (not as the request says).
         let (nas, _) = crate::admin::open_nas(&cfg, false)?;
         let state = format::read_image(&*nas);
         drop(nas);
-        let holds = match &state {
-            Ok(ImageState::Formatted { header, .. }) => Some(format!("the cachedisk volume {:?}", header.label)),
-            Ok(ImageState::Blank) => None,
-            Err(_) => Some("data that is not a cachedisk volume".to_string()),
-        };
-        let new_volume = match state {
-            Ok(ImageState::Formatted { header, .. }) if !r.format => {
-                if header.flags & format::IMAGE_DIRTY != 0 {
-                    return Err(format!(
-                        "the cachedisk volume {:?} is tied to the write log of a cache elsewhere, which may hold \
-                         writes the volume lacks; remove that drive where it is set up first",
-                        header.label
-                    ));
-                }
-                println!("It is the cachedisk volume {:?}: keeping what it holds.", header.label);
-                false
-            }
-            Ok(ImageState::Formatted { .. }) => true,
-            Ok(ImageState::Blank) if r.format => true,
-            Ok(ImageState::Blank) => return Err("the volume is blank: making a drive of it needs format = yes".into()),
-            Err(_) if r.format && r.erase_other_data => true,
-            Err(_) => {
-                return Err("the volume holds data that is not a cachedisk volume; erasing it needs format = yes and \
-                            erase_other_data = yes"
-                    .into())
-            }
-        };
+        let new_volume = is_new(r, &cfg, &state, true, "")?;
         if new_volume {
-            if let Some(what) = &holds {
+            let holds = match &state {
+                Ok(ImageState::Formatted { header, .. }) => Some(format!("the cachedisk volume {:?}", header.label)),
+                Ok(ImageState::Blank) => None,
+                Err(_) => Some("data that is not a cachedisk volume".into()),
+            };
+            if let Some(what) = holds {
                 confirm(
                     "Asking you before the volume is erased",
                     &format!(
@@ -1094,37 +1349,31 @@ pub(crate) mod imp {
                     ),
                 )?;
             }
-            step("Erasing the volume and making a new cachedisk volume");
-            crate::admin::image_format(&c(&["--yes-destroy-data", "--label", &r.label]))?;
+            format_volume(r, &conf)?;
         }
 
-        step(&format!("Creating the cache: {} on {}", fmt_size(r.cache_size), disk.root));
-        done.push(Undo::File(cache_path.clone()));
-        crate::admin::cache_create(&c(&[]))?;
-        done.push(Undo::File(loop_secret.clone()));
-        crate::admin::chap_create(&c(&[]))?;
+        create_cache(r, &disk, &cache, &conf, done)?;
+        done.push(Undo::File(loop_secret));
+        crate::admin::chap_create(&with_conf(&conf, &[]))?;
 
         step("Installing and starting the drive's service");
         done.push(Undo::Service(conf.clone()));
-        crate::service::command(&[&["install".to_string()][..], &c(&["--start"])].concat())?;
-        // The service keeps the volume ready from now on (it uses the NAS
-        // login, and makes its own).
+        service::command(&[with_conf(&conf, &["install"]), vec!["--start".into()]].concat())?;
+        // From now on the service keeps the volume ready.
         done.retain(|u| !matches!(u, Undo::Volume(_)));
 
         step("Letting this account mount and unmount the drive");
-        // A convenience: without it, mounting asks for administrator rights.
-        if let Err(e) = requester().and_then(|sid| allow(&crate::service::service_name(&cfg), &conf, &sid)) {
+        let service = service::service_name(&cfg);
+        if let Err(e) = requester().and_then(|sid| allow(&service, &conf, &sid)) {
             println!("Mounting and unmounting the drive will ask for administrator rights: {e}");
         }
 
-        let number = read_status(&cfg.status_path)?
-            .get("drive")
-            .and_then(|d| crate::drives::disk_number(d))
-            .ok_or("the service does not say which disk the drive is")?;
-        let letter = r.mount_at.trim_end_matches(':');
-        let number = number.to_string();
-        let env =
-            [("CACHEDISK_DISK", number.as_str()), ("CACHEDISK_LETTER", letter), ("CACHEDISK_LABEL", r.label.as_str())];
+        let number = disk_number(&cfg, "the service does not say which disk the drive is")?;
+        let env = [
+            ("CACHEDISK_DISK", number.as_str()),
+            ("CACHEDISK_LETTER", r.mount_at.trim_end_matches(':')),
+            ("CACHEDISK_LABEL", &r.label),
+        ];
         if new_volume {
             step(&format!("Making an NTFS file system on the drive, at {}", r.mount_at));
             powershell(NEW_FILE_SYSTEM, &env)?;
@@ -1140,15 +1389,19 @@ pub(crate) mod imp {
             }
         }
         if !r.at_startup {
-            crate::service::set_start_at_boot(&crate::service::service_name(&cfg), false)?;
+            service::set_start_at_boot(&service, false)?;
             println!("It mounts when asked, not at startup.");
         }
-        done.clear();
         Ok(format!("the drive {} is set up and mounted at {}", r.name, r.mount_at))
     }
 
-    /// Finds the disk in Windows' storage view, which can lag behind the
-    /// disk's arrival. Only our own disks (cachedisk's vendor) are touched.
+    /// The number of the disk that the drive is, as its service has it.
+    fn disk_number(cfg: &Config, missing: &str) -> Result<String, String> {
+        let number = read_status(&cfg.status_path)?.get("drive").and_then(|d| crate::drives::disk_number(d));
+        number.map(|n| n.to_string()).ok_or_else(|| missing.into())
+    }
+
+    /// Waits for the disk, as Windows' storage view lags behind its arrival. Fails if it is not one of ours.
     macro_rules! find_disk {
         () => {
             "$ErrorActionPreference = 'Stop'
@@ -1164,9 +1417,23 @@ if ($d.Manufacturer -notmatch '^(CACHEDSK|NASDISK)') { throw \"disk $n is not a 
         };
     }
 
-    /// Makes one NTFS volume on all of a blank drive, with 16 KiB clusters
-    /// as docs/install.md has it, and only then gives it its letter (so
-    /// that Explorer never offers to format it).
+    /// The largest partition that can have a file system.
+    macro_rules! find_partition {
+        () => {
+            "$p = Get-Partition -DiskNumber $n | Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' } | \
+             Sort-Object Size -Descending | Select-Object -First 1\n"
+        };
+    }
+
+    macro_rules! set_letter {
+        () => {
+            "if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { \
+             Set-Partition -InputObject $p -NewDriveLetter $env:CACHEDISK_LETTER }\n"
+        };
+    }
+
+    /// One NTFS volume on all of a blank drive. It gets its letter last, so that Explorer never offers to
+    /// format it.
     const NEW_FILE_SYSTEM: &str = concat!(
         find_disk!(),
         "if ($d.PartitionStyle -ne 'RAW') { throw \"disk $n is not blank ($($d.PartitionStyle)); nothing was changed\" }
@@ -1174,132 +1441,77 @@ if ($d.IsOffline) { Set-Disk -Number $n -IsOffline $false }
 if ($d.IsReadOnly) { Set-Disk -Number $n -IsReadOnly $false }
 Initialize-Disk -Number $n -PartitionStyle GPT
 $p = New-Partition -DiskNumber $n -UseMaximumSize
-Format-Volume -Partition $p -FileSystem NTFS -AllocationUnitSize 16384 -NewFileSystemLabel $env:CACHEDISK_LABEL -Confirm:$false | Out-Null
+Format-Volume -Partition $p -FileSystem NTFS -AllocationUnitSize 16384 -NewFileSystemLabel $env:CACHEDISK_LABEL \
+         -Confirm:$false | Out-Null
 $p = Get-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber
-if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObject $p -NewDriveLetter $env:CACHEDISK_LETTER }
-"
+",
+        set_letter!()
     );
 
-    /// Gives the drive's largest partition with a file system the letter.
     const SET_LETTER: &str = concat!(
         find_disk!(),
-        "$p = Get-Partition -DiskNumber $n | Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' } | Sort-Object Size -Descending | Select-Object -First 1
-if (-not $p) { throw \"disk $n has no partition with a file system yet\" }
-if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObject $p -NewDriveLetter $env:CACHEDISK_LETTER }
+        find_partition!(),
+        "if (-not $p) { throw \"disk $n has no partition with a file system yet\" }\n",
+        set_letter!()
+    );
+
+    /// Prints the partition's new size.
+    const GROW_FILE_SYSTEM: &str = concat!(
+        find_disk!(),
+        "Update-Disk -Number $n\n",
+        find_partition!(),
+        "if (-not $p) { throw \"disk $n has no partition with a file system\" }
+$max = (Get-PartitionSupportedSize -DiskNumber $n -PartitionNumber $p.PartitionNumber).SizeMax
+if ($max -gt $p.Size + 1MB) { Resize-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber -Size $max }
+(Get-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber).Size
 "
     );
 
-    /// Writes a new file (failing if it exists).
-    fn write_new(path: &Path, data: &[u8]) -> Result<(), String> {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-        f.write_all(data).and_then(|_| f.sync_all()).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    fn start(conf: &Path) -> Result<(), String> {
+        service::command(&with_conf(conf, &["start"]))
     }
 
-    /// Writes a new file that only SYSTEM and administrators can read.
-    fn write_new_private(path: &Path, data: &[u8]) -> Result<(), String> {
-        use std::io::Write;
-        if path.exists() {
-            return Err(format!("{} exists already", path.display()));
+    fn stop(cfg: &Config) -> Result<bool, String> {
+        service::stop_service(cfg)?.map_or(Ok(false), |stopped| stopped.map(|_| true))
+    }
+
+    /// Takes the drive away once everything is written back; it has to run for that.
+    fn write_back(running: bool, conf: &Path, place: &str) -> Result<(), String> {
+        if !running {
+            step("Starting the drive, to write everything back");
+            start(conf)?;
         }
-        let mut f = win::create_private_file(path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-        f.write_all(data).and_then(|_| f.sync_all()).map_err(|e| format!("cannot write {}: {e}", path.display()))
-    }
-
-    /// The files a drive's settings name, and the settings file.
-    fn files_of(c: &Config) -> Vec<PathBuf> {
-        let mut v = vec![c.cache_path.clone(), c.status_path.clone(), c.log_path.clone(), c.file.clone()];
-        v.extend(c.chap_secret_file.clone());
-        v.extend(c.backend.files());
-        v
+        step(&format!("Writing everything back to the {place} and releasing the volume"));
+        service::detach(&with_conf(conf, &[]))
     }
 
     pub(super) fn remove(r: &RemoveRequest) -> Result<String, String> {
         step("Finding the drive");
-        let installed = crate::service::installed()?;
-        let i = installed
-            .iter()
-            .find(|i| i.name.eq_ignore_ascii_case(&r.name))
-            .ok_or_else(|| format!("there is no drive called {}", r.name))?;
-        let conf = i.config.clone().ok_or_else(|| format!("the service {} names no settings file", i.service))?;
+        let installed = service::installed()?;
+        let (i, conf) = find_in(&installed, &r.name)?;
         let cfg = Config::load(&conf)?;
         let place = cfg.backend.place();
         confirm(
             "Asking you before the drive is removed",
             &format!(
                 "Remove the drive {}?\n\nWhat it has not yet written to the {place} is written first, and its volume \
-                 on the {place} keeps everything it holds. {}",
+                 on the {place} keeps everything it holds. Its cache on this computer is {}.",
                 r.name,
-                if r.delete_cache {
-                    "Its cache on this computer is deleted."
-                } else {
-                    "Its cache on this computer is kept."
-                }
+                if r.delete_cache { "deleted" } else { "kept" }
             ),
         )?;
-        // Files that another drive's settings name too are kept.
-        let shared: Vec<PathBuf> = configs_of(&installed)
-            .iter()
-            .filter(|c| !c.name.eq_ignore_ascii_case(&cfg.name))
-            .flat_map(files_of)
-            .collect();
-        let args = |cmd: &[&str]| -> Vec<String> {
-            cmd.iter().map(|s| s.to_string()).chain(["-c".to_string(), conf.display().to_string()]).collect()
-        };
-        if i.state != "running" {
-            step("Starting the drive, to write everything back");
-            crate::service::command(&args(&["start"]))?;
-        }
-        step(&format!("Writing everything back to the {place} and releasing the volume"));
-        crate::service::detach(&args(&[]))?;
+        write_back(i.state == "running", &conf, place)?;
         step("Removing the drive's service");
-        crate::service::command(&args(&["uninstall"]))?;
-        // The backend lets go of the volume (the login to the NAS ends,
-        // unless another drive uses the same NAS target).
-        if let Some(setup) = cfg.backend.kind().setup() {
-            let others: Vec<_> = configs_of(&installed)
-                .into_iter()
-                .filter(|c| !c.name.eq_ignore_ascii_case(&cfg.name))
-                .map(|c| c.backend)
-                .collect();
-            setup.release(&*cfg.backend, &others);
-        }
-        step(if r.delete_cache { "Deleting the drive's cache and settings" } else { "Deleting the drive's settings" });
-        for f in files_of(&cfg) {
-            if !r.delete_cache && same_path(&f, &cfg.cache_path) {
-                println!("Kept the cache {}.", f.display());
-            } else if shared.iter().any(|s| same_path(s, &f)) {
-                println!("Kept {}: another drive uses it.", f.display());
-            } else {
-                match std::fs::remove_file(&f) {
-                    Ok(()) => println!("Deleted {}.", f.display()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => println!("Could not delete {}: {e}", f.display()),
-                }
-            }
-        }
-        Ok(format!("the drive {} is removed; its volume on the {place} keeps everything it holds", r.name))
-    }
-
-    /// An installed drive by its name, and its settings file.
-    fn find(name: &str) -> Result<(Installed, PathBuf), String> {
-        let i = crate::service::installed()?
-            .into_iter()
-            .find(|i| i.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| format!("there is no drive called {name}"))?;
-        let conf = i.config.clone().ok_or_else(|| format!("the service {} names no settings file", i.service))?;
-        Ok((i, conf))
+        service::command(&with_conf(&conf, &["uninstall"]))?;
+        delete_drive(r, &cfg, &installed);
+        Ok(removed(&r.name, place))
     }
 
     pub(super) fn mount(r: &NameRequest) -> Result<String, String> {
         step("Finding the drive");
         let (_, conf) = find(&r.name)?;
         step("Starting the drive's service");
-        crate::service::command(&["start".to_string(), "-c".into(), conf.display().to_string()])?;
+        start(&conf)?;
         Ok(format!("the drive {} is mounted", r.name))
     }
 
@@ -1308,9 +1520,8 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
         let (_, conf) = find(&r.name)?;
         let cfg = Config::load(&conf)?;
         step("Stopping the drive's service");
-        match crate::service::stop_service(&cfg)? {
-            Some(stopped) => stopped?,
-            None => println!("It is not running."),
+        if !stop(&cfg)? {
+            println!("It is not running.");
         }
         Ok(format!("the drive {} is unmounted", r.name))
     }
@@ -1324,205 +1535,54 @@ if ([string]$p.DriveLetter -ne $env:CACHEDISK_LETTER) { Set-Partition -InputObje
         Ok(format!("this account can mount and unmount the drive {} without administrator rights", r.name))
     }
 
-    fn same_root(a: &str, b: &str) -> bool {
-        a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'))
-    }
-
-    /// The local file system a path is on: the one whose root is the
-    /// longest start of it.
-    fn disk_of<'a>(disks: &'a [crate::localdisks::LocalDisk], path: &Path) -> Option<&'a crate::localdisks::LocalDisk> {
-        let p = path.to_string_lossy().to_ascii_lowercase();
-        disks
-            .iter()
-            .filter(|d| {
-                let root = d.root.trim_end_matches('\\').to_ascii_lowercase();
-                p.strip_prefix(&root).is_some_and(|rest| rest.starts_with('\\'))
-            })
-            .max_by_key(|d| d.root.len())
-    }
-
     pub(super) fn resize_cache(r: &ResizeRequest) -> Result<String, String> {
         step("Checking the request");
-        let (i, conf) = find(&r.name)?;
-        let old_text = std::fs::read_to_string(&conf).map_err(|e| format!("cannot read {}: {e}", conf.display()))?;
-        let cfg = Config::parse(&old_text, &conf)?;
-        let meta = std::fs::metadata(&cfg.cache_path)
-            .map_err(|e| format!("cannot look at the cache {}: {e}", cfg.cache_path.display()))?;
-        if !meta.is_file() {
-            return Err(format!(
-                "the cache {} is not a file; a cache on a partition of its own is resized by hand",
-                cfg.cache_path.display()
-            ));
+        let new = Resize::check(r)?;
+        let conf = &new.conf;
+        let mounted = new.drive.state == "running";
+        write_back(mounted, conf, new.cfg.backend.place())?;
+        new.say_making();
+        if !new.same_disk {
+            private_dir(&cache_folder(&new.disk.root))?;
         }
-        let old_size = meta.len();
-        let disks = crate::localdisks::list();
-        let here = disk_of(&disks, &cfg.cache_path).ok_or_else(|| {
-            format!("the cache {} is not on one of this computer's own disks", cfg.cache_path.display())
-        })?;
-        let disk = match &r.cache_dir {
-            None => here,
-            Some(dir) => {
-                let want = dir.to_string_lossy();
-                disks
-                    .iter()
-                    .find(|d| same_root(&d.root, &want))
-                    .ok_or_else(|| format!("{want} is not one of this computer's own disks"))?
-            }
-        };
-        if let Some(why) = disk.unsuitable() {
-            return Err(format!("{} cannot hold the cache: {why}", disk.root));
-        }
-        let same_disk = same_root(&disk.root, &here.root);
-        let new_path = if same_disk {
-            cfg.cache_path.clone()
-        } else {
-            cache_folder(&disk.root).join(format!("{}-cache.bin", cfg.name))
-        };
-        if !same_disk && new_path.exists() {
-            return Err(format!("{} exists already", new_path.display()));
-        }
-        let room = disk.free + if same_disk { old_size } else { 0 };
-        if room < r.cache_size + (1 << 30) {
-            return Err(format!(
-                "{} has room for a cache of at most {}",
-                disk.root,
-                fmt_size(room.saturating_sub(1 << 30))
-            ));
-        }
-        let log_size = r.log_size.unwrap_or(cfg.log_size);
-        check_log(log_size, r.cache_size)?;
-        if same_disk && r.cache_size == old_size && log_size == cfg.log_size {
-            return Err(format!("the cache is {} with this write log already", fmt_size(old_size)));
-        }
-        let new_text = set_settings(
-            &old_text,
-            &[
-                ("cache_path", new_path.display().to_string()),
-                ("cache_size", r.cache_size.to_string()),
-                ("log_size", log_size.to_string()),
-            ],
-        );
-        let new_cfg = Config::parse(&new_text, &conf).map_err(|e| format!("the new settings are not valid: {e}"))?;
-        if new_cfg.cache_path != new_path {
-            return Err("the cache's path cannot be named in the settings (a # in a folder's name?)".into());
-        }
-        let args = |cmd: &[&str]| -> Vec<String> {
-            cmd.iter().map(|s| s.to_string()).chain(["-c".to_string(), conf.display().to_string()]).collect()
-        };
-
-        let mounted = i.state == "running";
-        if !mounted {
-            step("Starting the drive, to write everything back");
-            crate::service::command(&args(&["start"]))?;
-        }
-        step(&format!("Writing everything back to the {} and releasing the volume", cfg.backend.place()));
-        crate::service::detach(&args(&[]))?;
-
-        step(&format!("Making a new {} cache on {}", fmt_size(r.cache_size), disk.root.trim_end_matches('\\')));
-        if !same_disk {
-            private_dir(new_path.parent().unwrap_or(Path::new(&disk.root)))?;
-        }
-        // Rewritten in place, so that it keeps its permissions.
-        std::fs::write(&conf, &new_text).map_err(|e| format!("cannot write {}: {e}", conf.display()))?;
-        if let Err(e) = crate::admin::cache_create(&args(&["--replace"])) {
-            println!("Could not make the new cache: {e}");
-            step("Putting the old settings back");
-            if let Err(e) = std::fs::write(&conf, &old_text) {
-                println!("Could not write {}: {e}", conf.display());
-            }
-            if !same_disk {
-                let _ = std::fs::remove_file(&new_path);
-            }
-            // Everything is on the NAS: an empty cache of the old size
-            // will do where the old one is gone.
-            if !cfg.cache_path.exists() {
-                if let Err(e) = crate::admin::cache_create(&args(&[])) {
-                    println!("Could not make a cache of the old size either: {e}");
-                }
-            }
-            if mounted {
-                if let Err(e) = crate::service::command(&args(&["start"])) {
-                    println!("Could not mount the drive again: {e}");
-                }
-            }
-            return Err(format!("cannot make the new cache: {e}"));
-        }
-        if !same_disk {
-            match std::fs::remove_file(&cfg.cache_path) {
-                Ok(()) => println!("Deleted the old cache {}.", cfg.cache_path.display()),
-                Err(e) => println!("Could not delete the old cache {}: {e}", cfg.cache_path.display()),
-            }
-        }
+        // In place, so that the file keeps its permissions.
+        std::fs::write(conf, &new.new_text).map_err(|e| format!("cannot write {}: {e}", conf.display()))?;
+        new.replace(|conf, text| std::fs::write(conf, text), || if mounted { start(conf) } else { Ok(()) })?;
         if mounted {
             step("Mounting the drive again");
-            crate::service::command(&args(&["start"]))?;
+            start(conf)?;
         }
-        Ok(format!(
-            "the cache of {} is now {} on {}, empty: it fills again as the drive is used",
-            r.name,
-            fmt_size(r.cache_size),
-            disk.root.trim_end_matches('\\')
-        ))
+        Ok(new.done(&r.name))
     }
 
     pub(super) fn grow(r: &NameRequest) -> Result<String, String> {
         step("Finding the drive");
         let (i, conf) = find(&r.name)?;
         let cfg = Config::load(&conf)?;
-        let c = ["-c".to_string(), conf.display().to_string()];
-        let start = || crate::service::command(&[&["start".to_string()][..], &c].concat());
         let mounted = i.state == "running";
         if mounted {
             step("Unmounting the drive");
-            if let Some(stopped) = crate::service::stop_service(&cfg)? {
-                stopped?;
-            }
+            stop(&cfg)?;
         }
         let place = cfg.backend.place();
-        step(&format!("Growing the drive to fill its volume on the {place}"));
-        if let Err(e) = crate::admin::image_grow(&c) {
-            if mounted {
-                if let Err(e) = start() {
-                    println!("Could not mount the drive again: {e}");
-                }
-            }
-            return Err(e);
-        }
+        grow_volume(&conf, place, || if mounted { start(&conf) } else { Ok(()) })?;
         step("Mounting the drive");
-        start()?;
+        start(&conf)?;
         step("Growing its file system");
-        let number = read_status(&cfg.status_path)?
-            .get("drive")
-            .and_then(|d| crate::drives::disk_number(d))
-            .ok_or("the drive grew, but the service does not say which disk it is, to grow its file system")?
-            .to_string();
-        let printed = powershell(GROW_FILE_SYSTEM, &[("CACHEDISK_DISK", number.as_str())]).map_err(|e| {
+        let missing = "the drive grew, but the service does not say which disk it is, to grow its file system";
+        let number = disk_number(&cfg, missing)?;
+        let printed = powershell(GROW_FILE_SYSTEM, &[("CACHEDISK_DISK", &number)]).map_err(|e| {
             format!("the drive grew, but its file system did not ({e}); Disk Management's Extend Volume grows it")
         })?;
         if !mounted {
             step("Unmounting the drive again");
-            if let Some(stopped) = crate::service::stop_service(&cfg)? {
-                stopped?;
-            }
+            stop(&cfg)?;
         }
-        Ok(match printed.lines().filter_map(|l| l.trim().parse::<u64>().ok()).next_back() {
+        Ok(match printed.lines().rev().find_map(|l| l.trim().parse().ok()) {
             Some(size) => format!("the drive {} is now {}, and so is its file system", r.name, fmt_size(size)),
             None => format!("the drive {} and its file system now fill its volume on the {place}", r.name),
         })
     }
-
-    /// Grows the drive's largest partition with a file system, and the file
-    /// system on it, to the end of the disk, and prints its size.
-    const GROW_FILE_SYSTEM: &str = concat!(
-        find_disk!(),
-        "Update-Disk -Number $n
-$p = Get-Partition -DiskNumber $n | Where-Object { $_.Type -eq 'Basic' -or $_.Type -eq 'IFS' } | Sort-Object Size -Descending | Select-Object -First 1
-if (-not $p) { throw \"disk $n has no partition with a file system\" }
-$max = (Get-PartitionSupportedSize -DiskNumber $n -PartitionNumber $p.PartitionNumber).SizeMax
-if ($max -gt $p.Size + 1MB) { Resize-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber -Size $max }
-(Get-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber).Size
-"
-    );
 }
 
 #[cfg(test)]

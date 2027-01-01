@@ -33,16 +33,15 @@ static SETTINGS: [Setting; 2] = [
         about: "its sector size: 512, 1024, 2048 or 4096 (default 4096)",
         needed: false,
         path: false,
-        check: |v| sector(v).map(|_| ()),
+        check: |v| sector(v).map(drop),
     },
 ];
 
 fn sector(v: &str) -> Result<u32, String> {
-    let s: u32 = v.parse().map_err(|_| "nas_sector must be a number".to_string())?;
-    if !s.is_power_of_two() || !(512..=4096).contains(&s) {
-        return Err("nas_sector must be 512, 1024, 2048 or 4096".into());
+    match v.parse().map_err(|_| "nas_sector must be a number")? {
+        s @ (512 | 1024 | 2048 | 4096) => Ok(s),
+        _ => Err("nas_sector must be 512, 1024, 2048 or 4096".into()),
     }
-    Ok(s)
 }
 
 impl BackendKind for Kind {
@@ -65,12 +64,11 @@ impl BackendKind for Kind {
 
     fn configure(&self, s: &Settings) -> Result<Arc<dyn Backend>, String> {
         let path = s.path("nas_path").ok_or("set nas_path")?;
-        let sector = s.get("nas_sector").map(sector).transpose()?.unwrap_or(4096);
+        let sector = s.get("nas_sector").map_or(Ok(4096), sector)?;
         Ok(Arc::new(File { path, sector }))
     }
 }
 
-/// A drive's volume in a file.
 #[derive(Debug)]
 pub(crate) struct File {
     pub path: PathBuf,
@@ -83,11 +81,10 @@ impl Backend for File {
     }
 
     fn id(&self) -> VolumeId {
-        VolumeId { backend: KIND.name(), value: self.path.to_string_lossy().into_owned() }
+        VolumeId { backend: KIND.name(), value: self.path.to_string_lossy().into() }
     }
 
     fn noun(&self) -> &'static str {
-        // As before there were backends: the tests read these messages.
         "NAS volume"
     }
 
@@ -96,9 +93,9 @@ impl Backend for File {
     }
 
     fn open(&self, _: OpenOptions) -> Result<(Arc<dyn Storage>, String), String> {
-        let f = FileStorage::open(&self.path, self.sector)
-            .map_err(|e| format!("cannot open {}: {e}", self.path.display()))?;
-        let desc = format!("{} ({}, {}-byte sectors)", self.path.display(), fmt_size(f.size()), self.sector);
+        let (path, sector) = (self.path.display(), self.sector);
+        let f = FileStorage::open(&self.path, sector).map_err(|e| format!("cannot open {path}: {e}"))?;
+        let desc = format!("{path} ({}, {sector}-byte sectors)", fmt_size(f.size()));
         Ok((Arc::new(f), desc))
     }
 
@@ -111,7 +108,7 @@ impl Backend for File {
     }
 
     fn facts(&self) -> Vec<(&'static str, String)> {
-        vec![("nas_path", self.path.to_string_lossy().into_owned())]
+        vec![("nas_path", self.id().value)]
     }
 
     fn as_any(&self) -> &dyn Any {

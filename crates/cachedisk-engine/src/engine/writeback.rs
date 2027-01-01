@@ -36,273 +36,186 @@ use super::*;
 use crate::dirty::RangeSet;
 use crate::index::AddPending;
 use std::collections::VecDeque;
-use std::sync::Weak;
 
-/// What one [`Engine::writeback_step`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Sent a batch of log records to the NAS.
     Sent,
     /// Flushed the SSD so that logged records can be sent.
     Flushed,
-    /// Flushed the NAS and freed log space.
     Verified,
-    /// Nothing to do now.
     Idle,
     /// Waiting for the NAS, or to retry after an error.
     Waiting,
 }
 
-/// One piece of writeback work, for the crash simulator.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SimAction {
-    /// One decision of the driver: start again after an error, queue the
-    /// ready batch if it may go, start a verify the overlap rule or the
-    /// amount sent calls for, or read the next batch.
     Drive,
     /// Run one of the queued NAS writes, chosen by the number.
     Send(u64),
     /// Run the next part of the running verify, or start one.
     Verify,
-    /// Make every completed record durable.
     Flush,
 }
 
-/// Writeback's state; the engine lock guards it.
+/// Guarded by the engine lock.
+#[derive(Default)]
 pub(super) struct Writeback {
-    /// Every record before `sent` was written to the NAS and acknowledged;
-    /// `sent_seq` is the sequence number of the record there.
-    sent: u64,
-    sent_seq: u64,
-    /// Every record before `queued` is in a batch whose writes were queued.
-    queued: u64,
-    queued_seq: u64,
-    /// Queued batches not yet acknowledged as a whole, oldest first. They
-    /// are all of one epoch.
-    flight: VecDeque<Flight>,
-    /// Their NAS writes that no sender has taken yet.
+    /// Every record before it was acknowledged by the NAS.
+    sent: Mark,
+    /// Every record before it is in a batch whose writes were queued.
+    queued: Mark,
+    /// Queued batches not yet acknowledged as a whole, oldest first, all of one epoch.
+    flight: VecDeque<Batch>,
     jobs: VecDeque<Job>,
-    /// NAS writes senders are running.
     running: u32,
-    /// NAS ranges of the batches acknowledged since the running verify
-    /// began (since the verified point while none runs).
+    /// NAS ranges acknowledged since the running verify began, or without one since the verified point.
     acked: RangeSet,
-    /// NAS ranges the running verify covers.
     covered: RangeSet,
-    /// The running verify.
     verify: Option<Verify>,
-    /// The next batch, read and planned, waiting to be queued.
     ready: Option<Batch>,
     /// Why writeback must start again from the verified point.
     halt: Option<Halt>,
-    /// Counts starts from the verified point: a batch read before one is
-    /// not used.
+    /// Counts those starts: a batch read before one is not used.
     gen: u64,
     /// Callers running writeback inline: the threads start nothing new.
     paused: u32,
-    /// Read-cache blocks copied from batches no verify covers yet.
+    /// Blocks copied into the read cache from batches no verify covers yet.
     copies: Vec<CacheCopy>,
-    /// The NAS connection and the link's up epoch when writeback last
-    /// started from the verified point. If either changes, the NAS may have
-    /// lost what was sent since.
+    /// The NAS connection and the link's up epoch at the last start from the verified point. If either
+    /// changes, the NAS may have lost what was sent since.
     conn: Option<String>,
     link_epoch: u64,
-    /// When the last verify began, and its target.
-    last_verify: Instant,
+    last_verify: Option<Instant>,
     last_target: u64,
     last_sent: Option<Instant>,
     last_flush: Option<Instant>,
     failures: u32,
     retry_at: Option<Instant>,
-    /// Waits counted for the ready batch (bit 0: an epoch boundary, bit 1:
-    /// a running verify).
-    counted: u8,
 }
 
-/// A queued batch.
-struct Flight {
-    end: u64,
-    next_seq: u64,
+/// Log records of one epoch, and the NAS writes they merge into.
+struct Batch {
+    start: u64,
+    end: Mark,
     epoch: u64,
-    /// Its writes not yet acknowledged.
+    jobs: Vec<Job>,
+    /// Queued writes not yet acknowledged.
     left: usize,
-    /// The NAS ranges its writes cover.
+    /// What its writes cover on the virtual disk, in whole NAS sectors.
     ranges: Vec<(u64, u64)>,
-    /// Log bytes it holds.
-    bytes: u64,
+    counted: [bool; 2],
 }
 
-/// One NAS request of a batch.
+/// One NAS write of whole sectors.
 struct Job {
     /// The end of its batch, which names the batch.
     batch: u64,
-    link_epoch: u64,
-    work: Work,
-    data: Arc<AlignedBuf>,
-}
-
-enum Work {
-    Write(Unit),
-    Trim(u64, u64),
-}
-
-/// Records read from the log for one batch, and the NAS writes planned.
-struct Batch {
     start: u64,
     end: u64,
-    next_seq: u64,
-    epoch: u64,
+    /// The new data, sorted; sectors it covers in part are read from the NAS first. Empty for a TRIM.
+    pieces: Vec<Extent>,
+    /// The log from LSN `data_at` on.
     data: Arc<AlignedBuf>,
-    plan: Plan,
+    data_at: u64,
 }
 
-/// A verify: what it covers, and how far it got.
 #[derive(Clone)]
 struct Verify {
-    target: u64,
-    target_seq: u64,
-    /// The epoch new writes join, saved in the superblock.
+    target: Mark,
+    /// The epoch new writes join, for the superblock.
     log_epoch: u64,
     link_epoch: u64,
     conn: Option<String>,
     began: Instant,
-    /// A thread is running it.
     taken: bool,
-    /// Parts done (the simulator runs them one at a time).
+    /// Parts done; the simulator runs them one at a time.
     done: u8,
-    /// The volume header it wrote.
+    /// Sequence number of the volume header it wrote.
     header_seq: u64,
 }
 
-/// Parts of a verify: see [`Engine::verify_part`].
 const VERIFY_PARTS: u8 = 3;
 
 enum Halt {
-    /// A NAS write or a verify failed.
     Failed(io::Error),
     /// The NAS link went down and came back.
     Reconnected,
 }
 
-/// Blocks a sender copied into a read-cache slot for the batch ending at
-/// `tag`.
 struct CacheCopy {
     slot: u32,
-    /// The slot's allocation when they were copied.
+    /// The slot's allocation then.
     epoch: u32,
     line: u64,
     tag: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blocker {
+    /// It begins a new epoch, and earlier writes are in flight.
+    Epoch,
+    /// It touches sectors that writes in flight cover.
+    Flight,
+    /// It touches sectors the running verify covers.
+    Covered,
+    /// It touches sectors a verify must cover first.
+    Acked,
+    Room,
+}
+
 impl Writeback {
-    pub(super) fn new(sent: u64, sent_seq: u64, conn: Option<String>, link_epoch: u64) -> Self {
+    pub(super) fn new(verified: Mark, conn: Option<String>, link_epoch: u64) -> Self {
         Writeback {
-            sent,
-            sent_seq,
-            queued: sent,
-            queued_seq: sent_seq,
-            flight: VecDeque::new(),
-            jobs: VecDeque::new(),
-            running: 0,
-            acked: RangeSet::default(),
-            covered: RangeSet::default(),
-            verify: None,
-            ready: None,
-            halt: None,
-            gen: 0,
-            paused: 0,
-            copies: Vec::new(),
+            sent: verified,
+            queued: verified,
             conn,
             link_epoch,
-            last_verify: Instant::now(),
-            last_target: sent,
-            last_sent: None,
-            last_flush: None,
-            failures: 0,
-            retry_at: None,
-            counted: 0,
+            last_verify: Some(Instant::now()),
+            last_target: verified.lsn,
+            ..Default::default()
         }
+    }
+
+    pub(super) fn sent(&self) -> u64 {
+        self.sent.lsn
     }
 
     /// Log bytes queued and not yet counted as sent.
     pub(super) fn in_flight(&self) -> u64 {
-        self.queued - self.sent
-    }
-
-    fn flight_bytes(&self) -> u64 {
-        self.flight.iter().map(|f| f.bytes).sum()
+        self.queued.lsn - self.sent.lsn
     }
 
     fn quiet(&self) -> bool {
         self.running == 0 && self.verify.is_none()
     }
 
-    /// Why the ready batch may not be queued yet, if it may not.
     fn blocker(&self, b: &Batch, max_flight: u64) -> Option<Blocker> {
+        let touches = |set: &RangeSet| !set.is_empty() && b.ranges.iter().any(|&(s, e)| set.overlaps(s, e));
+        let crosses = |f: &Batch| f.ranges.iter().any(|&(s, e)| b.ranges.iter().any(|&(s2, e2)| s2 < e && s < e2));
         if self.flight.front().is_some_and(|f| f.epoch != b.epoch) {
-            return Some(Blocker::Epoch);
+            Some(Blocker::Epoch)
+        } else if self.flight.iter().any(crosses) {
+            Some(Blocker::Flight)
+        } else if touches(&self.covered) {
+            Some(Blocker::Covered)
+        } else if touches(&self.acked) {
+            Some(Blocker::Acked)
+        } else if !self.flight.is_empty() && self.in_flight() >= max_flight {
+            Some(Blocker::Room)
+        } else {
+            None
         }
-        if self.flight.iter().any(|f| f.ranges.iter().any(|&(s, e)| b.plan.overlaps_range(s, e))) {
-            return Some(Blocker::Flight);
-        }
-        if b.plan.overlaps(&self.covered) {
-            return Some(Blocker::Covered);
-        }
-        if b.plan.overlaps(&self.acked) {
-            return Some(Blocker::Acked);
-        }
-        if !self.flight.is_empty() && self.flight_bytes() >= max_flight {
-            return Some(Blocker::Room);
-        }
-        None
     }
 
-    /// Queues the ready batch's writes.
-    fn queue_ready(&mut self) {
-        let Some(b) = self.ready.take() else { return };
-        let ranges: Vec<(u64, u64)> = b.plan.ranges().collect();
-        let mut left = 0;
-        for u in b.plan.units {
-            self.jobs.push_back(Job {
-                batch: b.end,
-                link_epoch: self.link_epoch,
-                work: Work::Write(u),
-                data: b.data.clone(),
-            });
-            left += 1;
-        }
-        for (a0, a1) in b.plan.trims {
-            self.jobs.push_back(Job {
-                batch: b.end,
-                link_epoch: self.link_epoch,
-                work: Work::Trim(a0, a1),
-                data: b.data.clone(),
-            });
-            left += 1;
-        }
-        self.flight.push_back(Flight {
-            end: b.end,
-            next_seq: b.next_seq,
-            epoch: b.epoch,
-            left,
-            ranges,
-            bytes: b.end - b.start,
-        });
-        self.queued = b.end;
-        self.queued_seq = b.next_seq;
-        self.counted = 0;
-    }
-
-    /// Counts batches whose writes were all acknowledged, in order, as sent.
-    /// Returns how many.
+    /// Counts batches whose writes were all acknowledged, in order, as sent. Returns how many.
     fn pop_acked(&mut self, now: Instant) -> u64 {
         let mut n = 0;
-        while self.flight.front().is_some_and(|f| f.left == 0) {
-            let f = self.flight.pop_front().expect("a flight");
-            self.sent = f.end;
-            self.sent_seq = f.next_seq;
-            for (s, e) in f.ranges {
+        while self.flight.front().is_some_and(|b| b.left == 0) {
+            let b = self.flight.pop_front().expect("a batch");
+            self.sent = b.end;
+            for (s, e) in b.ranges {
                 self.acked.insert(s, e);
             }
             self.last_sent = Some(now);
@@ -311,133 +224,93 @@ impl Writeback {
         n
     }
 
-    /// Where writeback stands, for an error message.
+    /// Begins a verify of everything sent so far. Without `taken` the verify thread runs it.
+    fn begin_verify(&mut self, log_epoch: u64, now: Instant, taken: bool) {
+        debug_assert!(self.verify.is_none());
+        self.covered = std::mem::take(&mut self.acked);
+        self.verify = Some(Verify {
+            target: self.sent,
+            log_epoch,
+            link_epoch: self.link_epoch,
+            conn: self.conn.clone(),
+            began: now,
+            taken,
+            done: 0,
+            header_seq: 0,
+        });
+        self.last_verify = Some(now);
+        self.last_target = self.sent.lsn;
+    }
+
+    /// Whether there was a verify that nobody runs yet; the caller must then run it.
+    fn take_verify(&mut self) -> bool {
+        self.verify.as_mut().is_some_and(|v| !std::mem::replace(&mut v.taken, true))
+    }
+
     fn describe(&self, log: &LogState, max_flight: u64) -> String {
-        let ready = self.ready.as_ref().map(|b| (b.start, b.end, b.epoch, self.blocker(b, max_flight)));
+        let ready = self.ready.as_ref().map(|b| (b.start, b.end.lsn, b.epoch, self.blocker(b, max_flight)));
         format!(
             "verified {} sent {} queued {} durable {} complete {} head {}; {} batches in flight ({} writes queued, \
              {} running), ready {ready:?}, verify {:?}, halted {}",
-            log.verified,
-            self.sent,
-            self.queued,
+            log.verified.lsn,
+            self.sent.lsn,
+            self.queued.lsn,
             log.durable,
             log.complete,
-            log.head,
+            log.head.lsn,
             self.flight.len(),
             self.jobs.len(),
             self.running,
-            self.verify.as_ref().map(|v| (v.target, v.done, v.taken)),
+            self.verify.as_ref().map(|v| (v.target.lsn, v.done, v.taken)),
             self.halt.is_some()
         )
     }
 
-    /// Checks the positions (tests).
     #[cfg(test)]
     pub(super) fn check(&self, log: &LogState) {
-        assert!(log.verified <= self.sent && self.sent <= self.queued && self.queued <= log.durable);
-        assert_eq!(log.sent, self.sent);
-        assert!(self.verify.as_ref().map_or(true, |v| v.target > log.verified && v.target <= self.sent));
-        let mut at = self.sent;
-        for f in &self.flight {
-            assert!(f.end > at && f.end <= self.queued);
-            at = f.end;
+        let (verified, sent, queued) = (log.verified.lsn, self.sent.lsn, self.queued.lsn);
+        assert!(verified <= sent && sent <= queued && queued <= log.durable);
+        assert!(self.verify.as_ref().map_or(true, |v| v.target.lsn > verified && v.target.lsn <= sent));
+        let mut at = sent;
+        for b in &self.flight {
+            assert!(b.end.lsn > at);
+            at = b.end.lsn;
         }
-        assert_eq!(at, self.queued, "queued batches end where writeback queued up to");
+        assert_eq!(at, queued, "queued batches end where writeback queued up to");
     }
 }
 
-/// Why the ready batch waits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Blocker {
-    /// It begins a new epoch, and earlier writes are in flight.
-    Epoch,
-    /// It touches sectors writes in flight cover.
-    Flight,
-    /// It touches sectors the running verify covers.
-    Covered,
-    /// It touches sectors sent since the running verify began (since the
-    /// verified point while none runs): a verify must cover them first.
-    Acked,
-    /// Enough is in flight.
-    Room,
-}
-
-enum Piece {
-    /// Bytes at this offset of the batch buffer.
-    Data(usize),
-    Zero,
-}
-
-/// One NAS write: whole NAS sectors `[start, end)` of the virtual disk.
-struct Unit {
-    start: u64,
-    end: u64,
-    /// Sorted, disjoint pieces of new data.
-    pieces: Vec<(u64, u64, Piece)>,
-    /// Sector ranges not fully covered by pieces: read from the NAS first.
-    gaps: Vec<(u64, u64)>,
-}
-
-struct Plan {
-    units: Vec<Unit>,
-    /// Whole NAS sectors to trim.
-    trims: Vec<(u64, u64)>,
-}
-
-impl Plan {
-    fn ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.units.iter().map(|u| (u.start, u.end)).chain(self.trims.iter().copied())
-    }
-
-    fn overlaps(&self, set: &RangeSet) -> bool {
-        !set.is_empty() && self.ranges().any(|(s, e)| set.overlaps(s, e))
-    }
-
-    fn overlaps_range(&self, s: u64, e: u64) -> bool {
-        self.ranges().any(|(a, b)| a < e && s < b)
-    }
-}
-
-/// Largest NAS write a batch is coalesced into.
 const MAX_UNIT: u64 = 1 << 20;
 
-/// How a caller runs writeback.
 #[derive(Clone, Copy)]
 struct Mode {
-    /// Flush the SSD as soon as there is something to flush, verify as
-    /// soon as nothing is left to send, and ignore the pause after an error
-    /// (drain).
+    /// Flush the SSD and verify as soon as there is cause to, and ignore the pause after an error.
     eager: bool,
-    /// Follow the timers that batch up SSD and NAS flushes (not in the
-    /// simulator, whose runs must depend on their seed only).
+    /// Follow the timers that batch up flushes. The simulator's runs must depend on their seed only.
     timers: bool,
-    /// Read the next batch while others are in flight (the threads, and
-    /// the simulator).
+    /// Read the next batch while others are in flight, and leave verifies to another thread.
     ahead: bool,
-    /// The caller runs the verifies it begins (else the verify thread or
-    /// the simulator does).
-    runs_verify: bool,
 }
 
-const THREADS: Mode = Mode { eager: false, timers: true, ahead: true, runs_verify: false };
-const STEP: Mode = Mode { eager: false, timers: true, ahead: false, runs_verify: true };
-const DRAIN: Mode = Mode { eager: true, timers: true, ahead: false, runs_verify: true };
+const THREADS: Mode = Mode { eager: false, timers: true, ahead: true };
+const STEP: Mode = Mode { eager: false, timers: true, ahead: false };
+const DRAIN: Mode = Mode { eager: true, timers: true, ahead: false };
 
-/// What writeback does next.
 enum Action {
     /// Make the log durable up to here.
     Flush(u64),
-    /// Read and plan the batch at `start`.
-    Plan { start: u64, seq: u64, durable: u64, gen: u64 },
-    /// A verify began.
+    Plan {
+        from: Mark,
+        durable: u64,
+        gen: u64,
+    },
     Verify,
-    /// Start again from the verified point.
     Restart,
     /// The NAS is unreachable: look for it.
     Probe,
-    /// Nothing to do until then (or until something happens).
+    /// Nothing to do until then, or until something happens.
     Wait(Option<Instant>),
-    /// Waiting for the NAS, or to retry after an error, until then.
+    /// Waiting for the NAS, or to retry, until then.
     Waiting(Instant),
 }
 
@@ -457,80 +330,76 @@ impl Drop for Paused<'_> {
 
 /// An error like `e`, for a second report of it.
 fn again(e: &io::Error) -> io::Error {
-    match crate::link::fault_of(e) {
+    match fault_of(e) {
         Some(f) => fault_error(f, e.to_string()),
         None => io::Error::new(e.kind(), e.to_string()),
     }
 }
 
 impl Engine {
-    /// Starts writeback's threads: a driver, a verify thread and
-    /// `writeback_parallel` senders. Does nothing for a write-through cache
-    /// or if they run already. They stop at [`Engine::close`], or soon after
-    /// the engine is dropped.
+    /// Starts writeback's threads, unless they run or the cache is write-through. They stop at
+    /// [`Engine::close`], or soon after the engine is dropped.
     pub fn start_writeback(self: &Arc<Self>) -> io::Result<()> {
-        if self.wlog.is_none() {
+        let mut threads = lock_any(&self.wb_threads);
+        if self.wlog.is_none() || !threads.is_empty() {
             return Ok(());
         }
-        let mut threads = self.wb_threads.lock().unwrap_or_else(|e| e.into_inner());
-        if !threads.is_empty() {
-            return Ok(());
-        }
-        let spawn = |name: &str, f: fn(Weak<Engine>)| {
-            let weak = Arc::downgrade(self);
-            std::thread::Builder::new().name(name.into()).spawn(move || f(weak))
+        // A thread holds the engine only for one round, so that dropping the engine ends it.
+        let mut spawn = |name: &str, round: fn(&Engine, &LogCfg) -> bool| -> io::Result<()> {
+            let engine = Arc::downgrade(self);
+            let run = move || while engine.upgrade().is_some_and(|e| e.wlog.as_ref().is_some_and(|c| round(&e, c))) {};
+            threads.push(std::thread::Builder::new().name(name.into()).spawn(run)?);
+            Ok(())
         };
-        threads.push(spawn("cachedisk-writeback", driver)?);
-        threads.push(spawn("cachedisk-wb-verify", verifier)?);
-        for _ in 0..self.opts.writeback_parallel.max(1) {
-            threads.push(spawn("cachedisk-wb-send", sender)?);
+        spawn("cachedisk-writeback", Engine::drive)?;
+        spawn("cachedisk-wb-verify", Engine::verify_next)?;
+        for _ in 0..self.senders() {
+            spawn("cachedisk-wb-send", Engine::send_next)?;
         }
         Ok(())
     }
 
-    /// Stops writeback's threads once they have finished what they run.
-    /// Queued writes stay unsent; a verify begun and not yet taken stays
-    /// for [`Engine::final_verify`].
+    /// Stops the threads once they have finished what they run. Queued writes stay unsent, and a verify
+    /// that began but was not taken stays for [`Engine::final_verify`].
     pub(super) fn stop_writeback(&self) {
         self.lock().log.stop = true;
         self.progress.notify_all();
         self.wb_work.notify_all();
-        let threads = std::mem::take(&mut *self.wb_threads.lock().unwrap_or_else(|e| e.into_inner()));
-        for h in threads {
-            let _ = h.join();
+        let threads = std::mem::take(&mut *lock_any(&self.wb_threads));
+        for t in threads {
+            let _ = t.join();
         }
     }
 
-    /// Does one piece of writeback work on the caller's thread: sends a
-    /// batch, flushes the SSD so that logged data can be sent, or verifies.
-    /// After an error writeback starts again from the verified point, after
-    /// a pause that grows with repeated errors.
+    fn senders(&self) -> u32 {
+        self.opts.writeback_parallel.max(1)
+    }
+
+    fn batch_size(&self) -> u64 {
+        self.opts.writeback_batch.max(LOG_ALIGN)
+    }
+
+    /// Does one piece of writeback work on the caller's thread. After an error writeback starts again from
+    /// the verified point, after a pause that grows with repeated errors.
     pub fn writeback_step(&self) -> io::Result<Step> {
         let Some(cfg) = &self.wlog else { return Ok(Step::Idle) };
         let _paused = self.pause();
-        self.step_inline(cfg, STEP)
+        self.step(cfg, STEP)
     }
 
-    /// Writes back and verifies everything logged so far, on the caller's
-    /// thread. Errors are returned, not retried.
+    /// Writes back and verifies everything logged so far, on the caller's thread. Errors are returned,
+    /// not retried.
     pub fn drain(&self) -> io::Result<()> {
         let Some(cfg) = &self.wlog else { return Ok(()) };
-        let target = self.lock().log.head;
+        let target = self.lock().log.head.lsn;
         self.make_durable(target)?;
         let _paused = self.pause();
-        // An error from before this call was the threads': they would have
-        // started again from the verified point.
-        if self.lock().wb.halt.is_some() {
-            self.restart();
-        }
-        loop {
-            if self.lock().log.verified >= target {
-                return Ok(());
-            }
-            match self.step_inline(cfg, DRAIN)? {
+        self.clear_halt();
+        while self.lock().log.verified.lsn < target {
+            match self.step(cfg, DRAIN)? {
                 Step::Idle => {
                     let st = self.lock();
-                    let why = st.wb.describe(&st.log, 2 * self.opts.writeback_batch.max(LOG_ALIGN));
+                    let why = st.wb.describe(&st.log, 2 * self.batch_size());
                     return Err(io::Error::other(format!("writeback made no progress: {why}")));
                 }
                 Step::Waiting => {
@@ -543,719 +412,522 @@ impl Engine {
                 _ => {}
             }
         }
+        Ok(())
     }
 
-    /// At close, with the threads stopped: finishes a verify they began,
-    /// and verifies what was sent.
+    /// At close, with the threads stopped: verifies what was sent.
     pub(super) fn final_verify(&self) -> io::Result<()> {
-        if self.wlog.is_none() {
+        let _paused = self.pause();
+        self.clear_halt();
+        let mut st = self.lock();
+        if st.wb.sent.lsn <= st.log.verified.lsn {
             return Ok(());
         }
-        let _paused = self.pause();
+        let epoch = st.log.epoch;
+        st.wb.begin_verify(epoch, Instant::now(), true);
+        drop(st);
+        self.run_verify()
+    }
+
+    /// Starts again after an error that the threads met before the caller took over.
+    fn clear_halt(&self) {
         if self.lock().wb.halt.is_some() {
             self.restart();
         }
-        {
-            let mut st = self.lock();
-            if st.wb.sent <= st.log.verified {
-                return Ok(());
-            }
-            self.begin_verify(&mut st, Instant::now(), true);
-        }
-        self.run_verify_inline()
     }
 
-    /// Pauses the threads (they finish the writes and the verify they run)
-    /// so that the caller can run writeback itself. A verify begun and not
-    /// taken by a thread is run here.
+    /// Pauses the threads so that the caller can run writeback itself: waits for what they run, and runs
+    /// a verify none has taken.
     fn pause(&self) -> Paused<'_> {
-        let exec = self.wb_exec.lock().unwrap_or_else(|e| e.into_inner());
+        let exec = lock_any(&self.wb_exec);
         let mut st = self.lock();
         st.wb.paused += 1;
-        loop {
-            if st.wb.running > 0 || st.wb.verify.as_ref().is_some_and(|v| v.taken) {
-                st = self.progress.wait(st).expect("cache engine lock poisoned");
-                continue;
+        while !st.wb.quiet() {
+            if st.wb.running == 0 && st.wb.take_verify() {
+                drop(st);
+                // Its error, if any, halts writeback; the caller sees it.
+                let _ = self.run_verify();
+                st = self.lock();
+            } else {
+                st = wait(&self.progress, st);
             }
-            if st.wb.verify.is_none() {
-                break;
-            }
-            st.wb.verify.as_mut().expect("a verify").taken = true;
-            drop(st);
-            // Its error, if any, halts writeback; the caller sees it.
-            let _ = self.run_verify_inline();
-            st = self.lock();
         }
         Paused { engine: self, _exec: exec }
     }
 
-    /// Runs writeback one step on the caller's thread (the threads are
-    /// paused).
-    fn step_inline(&self, cfg: &LogCfg, mode: Mode) -> io::Result<Step> {
+    /// Runs writeback one step on the caller's thread, with the threads paused.
+    fn step(&self, cfg: &LogCfg, mode: Mode) -> io::Result<Step> {
+        let start_again = || Err(self.restart().unwrap_or_else(|| io::Error::other("writeback started again")));
         loop {
-            if !self.lock().wb.jobs.is_empty() {
-                self.run_queued_inline();
-                let halted = self.lock().wb.halt.is_some();
-                return match halted {
-                    true => Err(self.restart().unwrap_or_else(|| io::Error::other("writeback started again"))),
-                    false => Ok(Step::Sent),
-                };
+            let mut st = self.lock();
+            let mut action = Action::Wait(None);
+            if st.wb.jobs.is_empty() {
+                action = self.next_action(cfg, &mut st, mode, Instant::now());
             }
-            let action = {
-                let mut st = self.lock();
-                self.next_action(cfg, &mut st, mode, Instant::now())
-            };
+            // The decision may have queued a batch.
+            let queued = !st.wb.jobs.is_empty();
+            drop(st);
             match action {
-                Action::Flush(c) => {
-                    self.make_durable(c)?;
-                    return Ok(Step::Flushed);
+                Action::Wait(_) if queued => {
+                    self.send_queued();
+                    let halted = self.lock().wb.halt.is_some();
+                    return if halted { start_again() } else { Ok(Step::Sent) };
                 }
-                Action::Plan { start, seq, durable, gen } => self.plan(cfg, start, seq, durable, gen),
-                Action::Verify => {
-                    return match self.run_verify_inline() {
-                        Ok(()) => Ok(Step::Verified),
-                        Err(_) => Err(self.restart().unwrap_or_else(|| io::Error::other("writeback started again"))),
-                    };
-                }
-                Action::Restart => {
-                    if let Some(e) = self.restart() {
-                        return Err(e);
-                    }
-                }
-                Action::Probe => {
-                    if self.link.probe_if_due() != LinkState::Up {
-                        return Ok(Step::Waiting);
-                    }
-                }
-                // The decision may have queued the ready batch.
-                Action::Wait(_) if !self.lock().wb.jobs.is_empty() => {}
                 Action::Wait(_) => return Ok(Step::Idle),
                 Action::Waiting(_) => return Ok(Step::Waiting),
+                Action::Verify => {
+                    return match self.run_verify() {
+                        Ok(()) => Ok(Step::Verified),
+                        Err(_) => start_again(),
+                    };
+                }
+                _ if !self.perform(cfg, &action)? => return Ok(Step::Waiting),
+                Action::Flush(_) => return Ok(Step::Flushed),
+                _ => {}
             }
         }
     }
 
-    /// Runs every queued write on the caller's thread and up to
-    /// `writeback_parallel - 1` helpers.
-    fn run_queued_inline(&self) {
-        let jobs: Vec<Job> = {
-            let mut st = self.lock();
-            st.wb.running += st.wb.jobs.len() as u32;
-            st.wb.jobs.drain(..).collect()
-        };
-        let threads = (self.opts.writeback_parallel.max(1) as usize).min(jobs.len());
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let slots: Vec<Mutex<Option<Job>>> = jobs.into_iter().map(|j| Mutex::new(Some(j))).collect();
-        let work = || loop {
-            let i = next.fetch_add(1, Relaxed);
-            let Some(slot) = slots.get(i) else { break };
-            let job = slot.lock().unwrap_or_else(|e| e.into_inner()).take().expect("a job");
-            let t0 = Instant::now();
-            let halted = self.lock().wb.halt.is_some();
-            let r = match halted {
-                true => Err(io::Error::other("skipped after an earlier failure")),
-                false => self.run_job(&job),
-            };
-            let mut st = self.lock();
-            self.job_done(&mut st, job, r, t0.elapsed());
-        };
-        if threads <= 1 {
-            work();
-        } else {
-            std::thread::scope(|sc| {
-                for _ in 1..threads {
-                    sc.spawn(work);
+    /// Does what was decided, unless that is to wait or to verify. False if the NAS is still away.
+    fn perform(&self, cfg: &LogCfg, action: &Action) -> io::Result<bool> {
+        match *action {
+            Action::Flush(end) => self.make_durable(end)?,
+            Action::Plan { from, durable, gen } => {
+                let batch = self.read_batch(cfg, from, durable);
+                let wb = &mut self.lock().wb;
+                match batch {
+                    // Unless writeback moved on meanwhile.
+                    Ok(b) if wb.ready.is_none() && wb.gen == gen && wb.queued == from && wb.halt.is_none() => {
+                        wb.ready = Some(b);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        wb.halt.get_or_insert(Halt::Failed(e));
+                    }
                 }
-                work();
-            });
+            }
+            Action::Restart => {
+                if let Some(e) = self.restart() {
+                    return Err(e);
+                }
+            }
+            Action::Probe => return Ok(self.link.probe_if_due() == LinkState::Up),
+            Action::Verify | Action::Wait(_) | Action::Waiting(_) => {}
         }
+        Ok(true)
+    }
+
+    /// Runs every queued write, on the caller's thread and helpers, until one fails.
+    fn send_queued(&self) {
+        let threads = self.senders().min(self.lock().wb.jobs.len() as u32);
+        let work = || loop {
+            let mut st = self.lock();
+            if st.wb.halt.is_some() {
+                break;
+            }
+            let Some(job) = st.wb.jobs.pop_front() else { break };
+            st.wb.running += 1;
+            drop(st);
+            self.send(job);
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                scope.spawn(work);
+            }
+            work();
+        });
         self.progress.notify_all();
     }
 
-    /// Runs the remaining parts of the verify this thread took, and ends it.
-    fn run_verify_inline(&self) -> io::Result<()> {
+    /// Runs the parts of the verify this thread took, and ends it.
+    fn run_verify(&self) -> io::Result<()> {
         let mut v = self.lock().wb.verify.clone().expect("a verify");
         let mut r = Ok(());
         while r.is_ok() && v.done < VERIFY_PARTS {
             r = self.verify_part(&mut v);
         }
-        let err = r.as_ref().err().map(again);
-        let moved = {
-            let mut st = self.lock();
-            self.end_verify(&mut st, &v, r)
-        };
-        if moved {
-            self.space.notify_all();
-        }
-        self.progress.notify_all();
-        match err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        self.end_verify(&v, r)
     }
 
-    /// Decides what writeback does next, under the engine lock. Queuing the
-    /// ready batch and starting a verify happen here; the rest is for the
-    /// caller.
+    /// Decides what writeback does next. Queuing the ready batch and starting a verify happen here; the
+    /// rest is for the caller.
     fn next_action(&self, cfg: &LogCfg, st: &mut State, mode: Mode, now: Instant) -> Action {
-        if st.wb.halt.is_some() {
-            return if st.wb.quiet() { Action::Restart } else { Action::Wait(None) };
-        }
-        if !mode.eager {
-            if let Some(t) = st.wb.retry_at {
-                if now < t {
+        let State { log, wb, .. } = st;
+        let opts = &self.opts;
+        if wb.halt.is_none() {
+            if !mode.eager {
+                if let Some(t) = wb.retry_at.filter(|&t| now < t) {
                     return Action::Waiting(t);
                 }
-                st.wb.retry_at = None;
+                wb.retry_at = None;
+            }
+            match self.link.state() {
+                LinkState::Up => {}
+                LinkState::Down => return Action::Probe,
+                LinkState::Fenced => return Action::Waiting(now + Duration::from_secs(1)),
+            }
+            if self.link.up_epoch() != wb.link_epoch {
+                // The NAS may have lost what it had not flushed.
+                wb.halt = Some(Halt::Reconnected);
             }
         }
-        match self.link.state() {
-            LinkState::Up => {}
-            LinkState::Down => return Action::Probe,
-            LinkState::Fenced => return Action::Waiting(now + Duration::from_secs(1)),
+        if wb.halt.is_some() {
+            return if wb.quiet() { Action::Restart } else { Action::Wait(None) };
         }
-        if self.link.up_epoch() != st.wb.link_epoch {
-            // The NAS was unreachable since writeback started from the
-            // verified point: it may have lost what it had not flushed.
-            st.wb.halt = Some(Halt::Reconnected);
-            return if st.wb.quiet() { Action::Restart } else { Action::Wait(None) };
-        }
-        let pressure = (st.log.head - st.log.tail) * 2 > cfg.ring.size;
-        let max_flight = 2 * self.opts.writeback_batch.max(LOG_ALIGN);
+        let pressure = (log.head.lsn - log.tail) * 2 > cfg.ring.size;
+        let max_flight = 2 * self.batch_size();
 
-        // Queue the ready batch if it may go.
-        let mut blocked = None;
-        if let Some(b) = &st.wb.ready {
-            blocked = st.wb.blocker(b, max_flight);
-            match blocked {
-                None => {
-                    st.wb.queue_ready();
-                    let n = st.wb.pop_acked(now);
-                    self.note_sent(st, n);
-                    self.wb_work.notify_all();
+        let blocked = wb.ready.as_ref().and_then(|b| wb.blocker(b, max_flight));
+        if let Some(mut b) = wb.ready.take() {
+            let waits = match blocked {
+                Some(Blocker::Epoch) => Some((0, &self.count.wb_epoch_waits)),
+                Some(Blocker::Covered | Blocker::Acked) if wb.verify.is_some() => {
+                    Some((1, &self.count.wb_verify_waits))
                 }
-                Some(Blocker::Epoch) if st.wb.counted & 1 == 0 => {
-                    st.wb.counted |= 1;
-                    self.st.wb_epoch_waits.fetch_add(1, Relaxed);
-                }
-                Some(Blocker::Covered | Blocker::Acked) if st.wb.verify.is_some() && st.wb.counted & 2 == 0 => {
-                    st.wb.counted |= 2;
-                    self.st.wb_verify_waits.fetch_add(1, Relaxed);
-                }
-                _ => {}
+                _ => None,
+            };
+            if let Some((kind, counter)) = waits {
+                add(counter, !std::mem::replace(&mut b.counted[kind], true) as u64);
+            }
+            if blocked.is_some() {
+                wb.ready = Some(b);
+            } else {
+                b.left = b.jobs.len();
+                wb.jobs.extend(b.jobs.drain(..));
+                wb.queued = b.end;
+                wb.flight.push_back(b);
+                self.wb_work.notify_all();
             }
         }
 
-        // Start a verify.
-        let verified = st.log.verified;
-        let wb = &st.wb;
-        let all_sent = wb.ready.is_none() && wb.flight.is_empty() && wb.queued >= st.log.durable;
-        let idle = all_sent && st.log.complete == st.log.durable;
-        if wb.verify.is_none() && wb.sent > verified {
+        let unverified = wb.verify.is_none() && wb.sent.lsn > log.verified.lsn;
+        let all_sent = wb.ready.is_none() && wb.flight.is_empty() && wb.queued.lsn >= log.durable;
+        let idle = all_sent && log.complete == log.durable;
+        // When the timers call for a verify.
+        let mut verify_at = wb.last_verify.unwrap_or(now) + opts.verify_interval;
+        if idle {
+            verify_at = verify_at.min(wb.last_sent.map_or(now, |t| t + opts.idle_verify));
+        }
+        if unverified {
             let overlap = blocked == Some(Blocker::Acked);
-            let verify_bytes = self.opts.verify_bytes.min(cfg.ring.size / 4).max(LOG_ALIGN);
-            let due = overlap
+            let verify_bytes = opts.verify_bytes.min(cfg.ring.size / 4).max(LOG_ALIGN);
+            if overlap
                 || pressure
-                || wb.sent - wb.last_target >= verify_bytes
+                || wb.sent.lsn - wb.last_target >= verify_bytes
                 || mode.eager && all_sent
-                || mode.timers
-                    && (now >= wb.last_verify + self.opts.verify_interval
-                        || idle && wb.last_sent.map_or(true, |t| now >= t + self.opts.idle_verify));
-            if due {
-                if overlap {
-                    self.st.wb_overlap_verifies.fetch_add(1, Relaxed);
-                }
-                self.begin_verify(st, now, mode.runs_verify);
+                || mode.timers && now >= verify_at
+            {
+                add(&self.count.wb_overlap_verifies, overlap as u64);
+                wb.begin_verify(log.epoch, now, !mode.ahead);
                 return Action::Verify;
             }
         }
 
-        // Read the next batch.
-        let wb = &st.wb;
-        let room = if mode.ahead { wb.flight_bytes() < max_flight } else { wb.flight.is_empty() && wb.jobs.is_empty() };
-        if wb.ready.is_none() && wb.queued < st.log.durable && room {
-            return Action::Plan { start: wb.queued, seq: wb.queued_seq, durable: st.log.durable, gen: wb.gen };
+        let room = wb.flight.is_empty() || mode.ahead && wb.in_flight() < max_flight;
+        if wb.ready.is_none() && wb.queued.lsn < log.durable && room {
+            return Action::Plan { from: wb.queued, durable: log.durable, gen: wb.gen };
         }
 
-        // Make logged data durable so that it can be sent.
-        let mut wake: Option<Instant> = None;
-        if st.log.complete > st.log.durable && (mode.timers || mode.eager) {
-            let next = st.wb.last_flush.map(|t| t + self.opts.writeback_flush_interval);
-            if mode.eager || pressure || next.map_or(true, |t| now >= t) {
-                st.wb.last_flush = Some(now);
-                return Action::Flush(st.log.complete);
+        let mut wake = (mode.timers && unverified).then_some(verify_at);
+        if log.complete > log.durable && mode.timers {
+            // Logged data must be durable before it is sent.
+            let flush_at = wb.last_flush.map_or(now, |t| t + opts.writeback_flush_interval);
+            if mode.eager || pressure || now >= flush_at {
+                wb.last_flush = Some(now);
+                return Action::Flush(log.complete);
             }
-            wake = next;
-        }
-        let wb = &st.wb;
-        if mode.timers && wb.verify.is_none() && wb.sent > verified {
-            let mut t = wb.last_verify + self.opts.verify_interval;
-            if idle {
-                t = t.min(wb.last_sent.map_or(now, |s| s + self.opts.idle_verify));
-            }
-            wake = Some(wake.map_or(t, |w| w.min(t)));
+            wake = Some(wake.map_or(flush_at, |t| t.min(flush_at)));
         }
         Action::Wait(wake)
     }
 
-    /// Notes batches counted as sent.
-    fn note_sent(&self, st: &mut State, batches: u64) {
-        if batches > 0 {
-            st.log.sent = st.wb.sent;
-            self.st.wb_batches.fetch_add(batches, Relaxed);
-        }
-    }
-
-    /// Reads and plans the batch at `start`, and makes it the ready batch
-    /// unless writeback moved on meanwhile. A failure halts writeback.
-    fn plan(&self, cfg: &LogCfg, start: u64, seq: u64, durable: u64, gen: u64) {
-        let r = self.read_batch(cfg, start, seq, durable);
-        let mut st = self.lock();
-        match r {
-            Ok(b) => {
-                let wb = &mut st.wb;
-                if wb.ready.is_none() && wb.gen == gen && wb.queued == start && wb.halt.is_none() {
-                    wb.ready = Some(b);
-                    wb.counted = 0;
-                }
-            }
-            Err(e) => {
-                st.wb.halt.get_or_insert(Halt::Failed(e));
-            }
-        }
-    }
-
-    /// Reads durable records from `start`: those of one epoch that start
-    /// before the next multiple of the batch size. Batch ends depend only on
-    /// the log's contents (and on how much of it is durable), so a batch
-    /// sent again from the verified point is always a union of whole
-    /// batches sent before. Records here are durable, so any damage is an
-    /// error.
-    fn read_batch(&self, cfg: &LogCfg, start: u64, seq0: u64, durable: u64) -> io::Result<Batch> {
-        let grid = self.opts.writeback_batch.max(LOG_ALIGN);
-        let starts_before = (start / grid + 1) * grid - start;
+    /// Reads durable records from `from` on: those of one epoch that start before the next multiple of the
+    /// batch size. Batch ends depend only on the log's contents and on how much of it is durable, so a
+    /// batch sent again is always a union of whole batches sent before. The records are durable, so any damage
+    /// is an error.
+    fn read_batch(&self, cfg: &LogCfg, from: Mark, durable: u64) -> io::Result<Batch> {
+        let start = from.lsn;
+        let starts_before = self.batch_size() - start % self.batch_size();
         let len = (durable - start).min(starts_before + RECORD_HEADER + cfg.max_data) as usize;
         let mut buf = self.wb_bufs.take(len);
         cfg.ring.read(&*self.ssd, start, &mut buf)?;
-        let corrupt = |lsn: u64, why: &str| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("write log record at {lsn}: {why}"))
-        };
-        let (mut records, mut at, mut seq, mut epoch) = (Vec::new(), 0usize, seq0, None);
-        while at + RECORD_HEADER as usize <= len && (at as u64) < starts_before {
-            let lsn = start + at as u64;
-            let h = Header::decode(&buf[at..]).map_err(|why| corrupt(lsn, why))?;
-            if h.cache_uuid != cfg.cache_uuid || h.lsn != lsn || h.seq != seq {
-                return Err(corrupt(lsn, "not the record expected there"));
-            }
-            if epoch.is_some_and(|e| e != h.epoch) {
+        let mut merged = DirtyMap::new();
+        let mut end = from;
+        let mut epoch = None;
+        loop {
+            let lsn = end.lsn;
+            let corrupt = |why: &str| damaged(format!("write log record at {lsn}: {why}"));
+            let rest = &buf[(lsn - start) as usize..];
+            if rest.len() < RECORD_HEADER as usize || lsn - start >= starts_before {
                 break;
             }
-            let rl = h.record_len() as usize;
-            if at + rl > len {
-                return Err(corrupt(lsn, "record runs past the durable log"));
+            let h = Header::decode(rest).map_err(corrupt)?;
+            if h.cache_uuid != cfg.cache_uuid || h.lsn != lsn || h.seq != end.seq {
+                return Err(corrupt("not the record expected there"));
             }
-            if crc32c::crc32c(&buf[at + RECORD_HEADER as usize..at + rl]) != h.data_crc {
-                return Err(corrupt(lsn, "data checksum mismatch"));
+            if *epoch.get_or_insert(h.epoch) != h.epoch {
+                break;
             }
-            epoch = Some(h.epoch);
-            records.push((at, h));
-            at += rl;
-            seq += 1;
+            let Some(data) = rest.get(RECORD_HEADER as usize..h.record_len() as usize) else {
+                return Err(corrupt("record runs past the durable log"));
+            };
+            if crc32c::crc32c(data) != h.data_crc {
+                return Err(corrupt("data checksum mismatch"));
+            }
+            note_record(&mut merged, &h);
+            end = Mark { lsn: lsn + h.record_len(), seq: end.seq + 1 };
         }
-        let Some(epoch) = epoch else { return Err(corrupt(start, "no record")) };
-        let plan = self.plan_batch(&records, &buf);
-        Ok(Batch { start, end: start + at as u64, next_seq: seq, epoch, data: Arc::new(buf), plan })
+        let epoch = epoch.ok_or_else(|| damaged(format!("write log record at {start}: no record")))?;
+        let jobs = self.plan_jobs(&merged, start, end.lsn, Arc::new(buf));
+        let ranges = jobs.iter().map(|j| (j.start, j.end)).collect();
+        Ok(Batch { start, end, epoch, jobs, left: 0, ranges, counted: [false; 2] })
     }
 
-    /// Merges a batch (later entries win) into NAS writes of whole sectors,
-    /// coalesced up to [`MAX_UNIT`], and whole-sector trims. Parts of a TRIM
-    /// that cover only part of a sector are written as zeros.
-    fn plan_batch(&self, records: &[(usize, Header)], buf: &[u8]) -> Plan {
-        let mut merged = DirtyMap::new();
-        let mut order = 0u64;
-        for (at, h) in records {
-            let mut data_at = *at as u64 + RECORD_HEADER;
-            for e in &h.entries {
-                order += 1;
-                match e.kind {
-                    Kind::Write => {
-                        merged.insert(e.off, e.off + e.len, order, Src::Log { pos: data_at });
-                        data_at += e.len;
-                    }
-                    Kind::Trim => merged.insert(e.off, e.off + e.len, order, Src::Zero),
-                }
-            }
-        }
-        debug_assert!(merged.extents().all(|x| match x.src {
-            Src::Log { pos } => pos + (x.end - x.start) <= buf.len() as u64,
-            Src::Zero => true,
-        }));
-        let s = self.nas_sector;
+    /// The NAS writes for a batch. Parts of a TRIM that cover only part of a sector are written as zeros.
+    fn plan_jobs(&self, merged: &DirtyMap, data_at: u64, batch: u64, data: Arc<AlignedBuf>) -> Vec<Job> {
+        let sector = self.nas_sector;
+        let job = |start, end, pieces| Job { batch, start, end, pieces, data: data.clone(), data_at };
         let mut pieces = Vec::new();
-        let mut trims: Vec<(u64, u64)> = Vec::new();
+        let mut trims = Vec::new();
         for x in merged.extents() {
-            match x.src {
-                Src::Log { pos } => pieces.push((x.start, x.end, Piece::Data(pos as usize))),
-                Src::Zero => {
-                    let (a0, a1) = (x.start.div_ceil(s) * s, x.end / s * s);
-                    if a1 <= a0 {
-                        pieces.push((x.start, x.end, Piece::Zero));
-                        continue;
-                    }
-                    if x.start < a0 {
-                        pieces.push((x.start, a0, Piece::Zero));
-                    }
-                    match trims.last_mut() {
-                        Some(t) if t.1 == a0 => t.1 = a1,
-                        _ => trims.push((a0, a1)),
-                    }
-                    if a1 < x.end {
-                        pieces.push((a1, x.end, Piece::Zero));
-                    }
-                }
+            let (s, e) = narrow(x.start, x.end, sector);
+            if x.src != Src::Zero || s >= e {
+                pieces.push(x);
+                continue;
+            }
+            if x.start < s {
+                pieces.push(Extent { end: s, ..x });
+            }
+            trims.push((s, e));
+            if e < x.end {
+                pieces.push(Extent { start: e, ..x });
             }
         }
-        let mut units: Vec<Unit> = Vec::new();
-        for (ps, pe, p) in pieces {
-            let (a0, a1) = (ps / s * s, pe.div_ceil(s) * s);
-            match units.last_mut() {
-                // Pieces sharing a sector must go in one write; neighbours
-                // may, up to the size limit.
-                Some(u) if a0 < u.end || (a0 == u.end && a1 - u.start <= MAX_UNIT) => {
-                    u.end = u.end.max(a1);
-                    u.pieces.push((ps, pe, p));
+        let mut jobs: Vec<Job> = Vec::new();
+        for x in pieces {
+            let (s, e) = widen(x.start, x.end, sector);
+            match jobs.last_mut() {
+                // Pieces that share a sector must go in one write; neighbors may, up to the size limit.
+                Some(j) if s < j.end || s == j.end && e - j.start <= MAX_UNIT => {
+                    j.end = e;
+                    j.pieces.push(x);
                 }
-                _ => units.push(Unit { start: a0, end: a1, pieces: vec![(ps, pe, p)], gaps: Vec::new() }),
+                _ => jobs.push(job(s, e, vec![x])),
             }
         }
-        for u in &mut units {
-            let mut cursor = u.start;
-            let mut holes = Vec::new();
-            for &(ps, pe, _) in &u.pieces {
-                if ps > cursor {
-                    holes.push((cursor, ps));
-                }
-                cursor = pe;
-            }
-            if cursor < u.end {
-                holes.push((cursor, u.end));
-            }
-            for (h0, h1) in holes {
-                let (r0, r1) = (h0 / s * s, h1.div_ceil(s) * s);
-                match u.gaps.last_mut() {
-                    Some(g) if g.1 >= r0 => g.1 = g.1.max(r1),
-                    _ => u.gaps.push((r0, r1)),
-                }
-            }
-        }
-        Plan { units, trims }
+        jobs.extend(merge_ranges(trims).into_iter().map(|(s, e)| job(s, e, Vec::new())));
+        jobs
     }
 
-    /// How many NAS writes may be in flight: fewer while foreground reads
-    /// wait for the NAS, unless the log is filling up.
-    fn send_limit(&self, cfg: &LogCfg, st: &State) -> u32 {
-        let n = self.opts.writeback_parallel.max(1);
-        let used = st.log.head - st.log.tail;
-        if self.nas_readers.load(Relaxed) > 0 && used * 4 < cfg.ring.size * 3 {
-            n.min(2)
-        } else {
-            n
+    /// Runs a NAS write that is counted as running, and records its result. A failure halts writeback.
+    fn send(&self, job: Job) {
+        let t0 = Instant::now();
+        let r = self.run_job(&job);
+        add(&self.count.wb_send_ns, nanos(t0));
+        let wb = &mut self.lock().wb;
+        wb.running -= 1;
+        if let Ok(buf) = Arc::try_unwrap(job.data) {
+            self.wb_bufs.put(buf);
+        }
+        if let Err(e) = r {
+            wb.halt.get_or_insert(Halt::Failed(e));
+        } else if let Some(b) = wb.flight.iter_mut().find(|b| b.end.lsn == job.batch) {
+            b.left -= 1;
+            add(&self.count.wb_batches, wb.pop_acked(Instant::now()));
         }
     }
 
     fn run_job(&self, job: &Job) -> io::Result<()> {
-        match &job.work {
-            Work::Write(u) => self.send_unit(u, &job.data, job.batch, job.link_epoch),
-            &Work::Trim(a0, a1) => self.send_trim(a0, a1, job.link_epoch),
+        let &Job { start, end, .. } = job;
+        let link_epoch = self.lock().wb.link_epoch;
+        let due = |class| self.link.due(class).in_epoch(link_epoch);
+        if job.pieces.is_empty() {
+            return self.send_trim(start, end, due);
         }
-    }
-
-    /// Records a NAS write's result, under the engine lock. A failure halts
-    /// writeback; it starts again from the verified point once nothing
-    /// runs.
-    fn job_done(&self, st: &mut State, job: Job, r: io::Result<()>, took: Duration) {
-        st.wb.running -= 1;
-        self.st.wb_send_ns.fetch_add(took.as_nanos() as u64, Relaxed);
-        if let Ok(b) = Arc::try_unwrap(job.data) {
-            self.wb_bufs.put(b);
+        let due = due(Class::Writeback);
+        let mut t = self.bufs.get((end - start) as usize);
+        let mut gaps = Vec::new();
+        let mut at = start;
+        for x in &job.pieces {
+            gaps.push((at, x.start));
+            at = x.end;
         }
-        if let Err(e) = r {
-            st.wb.halt.get_or_insert(Halt::Failed(e));
-            return;
+        gaps.push((at, end));
+        let gaps = gaps.into_iter().filter(|(s, e)| s < e).map(|(s, e)| widen(s, e, self.nas_sector));
+        for (s, e) in merge_ranges(gaps) {
+            self.link.read(self.nas_base + s, &mut t[within(s, e, start)], due)?;
+            add(&self.count.wb_rmw_reads, 1);
         }
-        if let Some(f) = st.wb.flight.iter_mut().find(|f| f.end == job.batch) {
-            f.left -= 1;
-            let n = st.wb.pop_acked(Instant::now());
-            self.note_sent(st, n);
-        }
-    }
-
-    fn send_unit(&self, u: &Unit, buf: &[u8], batch: u64, epoch: u64) -> io::Result<()> {
-        let mut t = self.bufs.get((u.end - u.start) as usize);
-        let due = self.link.due(Class::Writeback).in_epoch(epoch);
-        for &(g0, g1) in &u.gaps {
-            self.link.read(self.nas_base + g0, &mut t[(g0 - u.start) as usize..(g1 - u.start) as usize], due)?;
-            self.st.wb_rmw_reads.fetch_add(1, Relaxed);
-        }
-        for (ps, pe, p) in &u.pieces {
-            let dst = &mut t[(ps - u.start) as usize..(pe - u.start) as usize];
-            match p {
-                Piece::Data(at) => dst.copy_from_slice(&buf[*at..*at + dst.len()]),
-                Piece::Zero => dst.fill(0),
+        for x in &job.pieces {
+            let dst = &mut t[within(x.start, x.end, start)];
+            match x.src {
+                Src::Log { pos } => dst.copy_from_slice(&job.data[(pos - job.data_at) as usize..][..dst.len()]),
+                Src::Zero => dst.fill(0),
             }
         }
         if self.opts.cache_writes {
-            self.copy_to_cache(u.start, u.end, &t, batch);
+            self.copy_to_cache(start, &t, job.batch);
         }
-        self.link.write(self.nas_base + u.start, &t, due)?;
-        self.st.wb_writes.fetch_add(1, Relaxed);
-        self.st.wb_bytes.fetch_add(u.end - u.start, Relaxed);
+        self.send_data(start, &t, due)
+    }
+
+    fn send_data(&self, off: u64, data: &[u8], due: Due) -> io::Result<()> {
+        self.link.write(self.nas_base + off, data, due)?;
+        add(&self.count.wb_writes, 1);
+        add(&self.count.wb_bytes, data.len() as u64);
         Ok(())
     }
 
-    /// Trims whole NAS sectors `[a0, a1)` of the virtual disk. A trim is
-    /// never skipped: the range read as zeros from the log, and must on the
-    /// NAS too, or the NAS image would not be a state the disk was in (a
-    /// trim that replaced earlier writes of its batch would bring back data
-    /// older than them, next to later epochs). So a NAS that refuses the
-    /// trim gets zeros written there instead (ZFS keeps compressed zero
-    /// blocks as holes, which frees the space as well), and an unreachable
-    /// NAS fails the job like a failed write.
-    fn send_trim(&self, a0: u64, a1: u64, epoch: u64) -> io::Result<()> {
-        let e = match self.link.trim(self.nas_base + a0, a1 - a0, self.link.due(Class::Advisory).in_epoch(epoch)) {
-            Ok(()) => {
-                self.st.wb_trims.fetch_add(1, Relaxed);
-                return Ok(());
-            }
-            Err(e) if crate::link::fault_of(&e).is_some() => return Err(e),
-            Err(e) => e,
+    /// Trims whole NAS sectors of the virtual disk. A trim is never skipped: the range read as zeros from
+    /// the log, and must on the NAS too, or the NAS image would not be a state the disk was in (a trim that
+    /// replaced earlier writes of its batch would bring back data older than them, next to later epochs).
+    /// So a NAS that refuses the trim gets zeros written there instead (ZFS keeps compressed zero blocks as
+    /// holes, which frees the space as well), and an unreachable NAS fails the job like a failed write.
+    fn send_trim(&self, start: u64, end: u64, due: impl Fn(Class) -> Due) -> io::Result<()> {
+        let len = end - start;
+        let Err(e) = self.link.trim(self.nas_base + start, len, due(Class::Advisory)) else {
+            add(&self.count.wb_trims, 1);
+            return Ok(());
         };
-        self.st.trim_errors.fetch_add(1, Relaxed);
-        self.warn(|| {
-            format!(
-                "{} trim of {} bytes at {a0} failed ({e}); writing zeros there instead",
-                self.opts.names.place,
-                a1 - a0
-            )
-        });
-        let zeros = AlignedBuf::zeroed((a1 - a0).min(MAX_UNIT) as usize);
-        let mut at = a0;
-        while at < a1 {
-            let n = (a1 - at).min(MAX_UNIT);
-            let due = self.link.due(Class::Writeback).in_epoch(epoch);
-            self.link.write(self.nas_base + at, &zeros[..n as usize], due)?;
-            self.st.wb_writes.fetch_add(1, Relaxed);
-            self.st.wb_bytes.fetch_add(n, Relaxed);
-            at += n;
+        if fault_of(&e).is_some() {
+            return Err(e);
+        }
+        add(&self.count.trim_errors, 1);
+        let place = self.opts.names.place;
+        self.warn(format_args!("{place} trim of {len} bytes at {start} failed ({e}); writing zeros there instead"));
+        let zeros = AlignedBuf::zeroed(len.min(MAX_UNIT) as usize);
+        for at in (start..end).step_by(MAX_UNIT as usize) {
+            self.send_data(at, &zeros[..(end - at).min(MAX_UNIT) as usize], due(Class::Writeback))?;
         }
         Ok(())
     }
 
-    /// Copies the whole 4 KiB blocks of a NAS write into the read cache, as
-    /// pending blocks of the batch ending at `batch`. Blocks are claimed
-    /// like a fill claims them, so that reads wait for them and no fill
-    /// writes them meanwhile, and they are kept only if no write to their
-    /// line started or ended while they were copied.
-    fn copy_to_cache(&self, start: u64, end: u64, data: &[u8], batch: u64) {
-        let block = 1u64 << BLOCK_SHIFT;
-        let (b0, b1) = (start.div_ceil(block) * block, end / block * block);
-        if b1 <= b0 {
+    /// Copies the whole blocks of a NAS write into the read cache, as pending blocks of the batch ending
+    /// at `batch`. Claimed like a read's fill, so that reads wait for them and a write to their line
+    /// voids them.
+    fn copy_to_cache(&self, start: u64, data: &[u8], batch: u64) {
+        let (s, e) = narrow(start, start + data.len() as u64, BLOCK);
+        if s >= e {
             return;
         }
-        struct Claim {
-            line: u64,
-            slot: u32,
-            blocks: u64,
-            gen: u64,
-            written: u64,
-        }
-        let mut claims = Vec::new();
-        {
-            let mut st = self.lock();
-            let idx = &mut st.index;
-            for line in b0 >> LINE_SHIFT..=(b1 - 1) >> LINE_SHIFT {
-                if idx.busy(line).is_some_and(|b| b.writes > 0) {
-                    continue;
-                }
-                let Some(slot) = idx.lookup(line).or_else(|| idx.allocate(line)) else { continue };
-                idx.pin(slot);
-                let want = block_mask(line, b0, b1) & !idx.slot(slot).valid;
-                let b = idx.busy_mut(line);
-                let blocks = want & !b.filling;
-                if blocks == 0 {
-                    idx.busy_done(line);
-                    idx.unpin(slot);
-                    continue;
-                }
-                b.fills += 1;
-                b.filling |= blocks;
-                claims.push(Claim { line, slot, blocks, gen: b.gen, written: 0 });
+        let mut fills = Vec::new();
+        let mut st = self.lock();
+        let idx = &mut st.index;
+        for line in lines(s, e) {
+            if idx.busy(line).is_some_and(|b| b.writes > 0) {
+                continue;
             }
+            let Some(slot) = idx.lookup(line).or_else(|| idx.allocate(line)) else { continue };
+            let blocks = block_mask(line, s, e) & !idx.slot(slot).valid;
+            fills.extend(begin_fill(idx, line, slot, blocks));
         }
-        for c in &mut claims {
-            let base = c.line << LINE_SHIFT;
-            for (r0, r1) in runs(c.blocks) {
-                let (vs, ve) = (base + (r0 << BLOCK_SHIFT), base + (r1 << BLOCK_SHIFT));
-                let at = self.slot_offset(c.slot, r0);
-                match self.ssd.write_at(at, &data[(vs - start) as usize..(ve - start) as usize]) {
-                    Ok(()) => c.written |= bits(r0, r1),
-                    Err(e) => {
-                        self.st.ssd_write_errors.fetch_add(1, Relaxed);
-                        self.warn(|| format!("cache write of {} bytes at {at} failed: {e}", ve - vs));
-                    }
+        drop(st);
+        for f in &mut fills {
+            self.write_fill(f, start, data);
+        }
+        let (mut copied, mut dropped) = (0, 0);
+        let mut st = self.lock();
+        let State { index, wb, .. } = &mut *st;
+        for f in &fills {
+            let blocks = f.done.count_ones();
+            if !end_fill(index, f) {
+                dropped += blocks;
+            } else if blocks != 0 {
+                copied += blocks;
+                let added = index.add_pending(f.slot, f.done, batch);
+                match added {
+                    AddPending::Replaced(old) => dropped += old.count_ones(),
+                    AddPending::Refused => dropped += blocks,
+                    AddPending::New | AddPending::Added => {}
+                }
+                if matches!(added, AddPending::New | AddPending::Replaced(_)) {
+                    let epoch = index.slot(f.slot).epoch;
+                    wb.copies.push(CacheCopy { slot: f.slot, epoch, line: f.line, tag: batch });
                 }
             }
+            index.unpin(f.slot);
         }
-        let (mut copied, mut dropped) = (0u64, 0u64);
-        {
-            let mut st = self.lock();
-            let st = &mut *st;
-            for c in &claims {
-                let b = st.index.busy_mut(c.line);
-                b.filling &= !c.blocks;
-                b.fills -= 1;
-                let current = b.writes == 0 && b.gen == c.gen;
-                st.index.busy_done(c.line);
-                if current && c.written != 0 {
-                    copied += c.written.count_ones() as u64;
-                    let epoch = st.index.slot(c.slot).epoch;
-                    let copy = CacheCopy { slot: c.slot, epoch, line: c.line, tag: batch };
-                    match st.index.add_pending(c.slot, c.written, batch) {
-                        AddPending::New => st.wb.copies.push(copy),
-                        AddPending::Added => {}
-                        AddPending::Replaced(old) => {
-                            dropped += old.count_ones() as u64;
-                            st.wb.copies.push(copy);
-                        }
-                        AddPending::Refused => dropped += c.written.count_ones() as u64,
-                    }
-                } else {
-                    dropped += c.written.count_ones() as u64;
-                }
-                st.index.unpin(c.slot);
-            }
-        }
-        self.st.wb_cache_bytes.fetch_add(copied << BLOCK_SHIFT, Relaxed);
-        self.st.wb_cache_dropped.fetch_add(dropped << BLOCK_SHIFT, Relaxed);
+        drop(st);
+        add(&self.count.wb_cache_bytes, copied as u64 * BLOCK);
+        add(&self.count.wb_cache_dropped, dropped as u64 * BLOCK);
         self.filled.notify_all();
     }
 
-    /// Settles the read-cache copies of the batches before `upto` (all of
-    /// them with `None`, after which none is valid). The first verify that
-    /// covers a batch settles its copies: blocks no write is in flight on
-    /// and with no newer data in the log become valid, the rest are dropped.
+    /// Settles the read-cache copies of the batches that a verify up to `upto` covers: blocks with no
+    /// write in flight and no newer data in the log become valid, the rest are dropped. With `None` all
+    /// copies are dropped.
     ///
-    /// That is safe because a write to a block after it was copied drops
-    /// the copy, and one logged before but newer than the batch is still in
-    /// the log at that verify: the overlap rule kept its batch from being
-    /// sent before a verify covered this one.
+    /// This is safe because a write to a block after it was copied drops the copy, and one logged before
+    /// but newer than the batch is still in the log: the overlap rule kept it from being sent before.
     fn settle_copies(&self, st: &mut State, upto: Option<u64>) {
         let State { index, dirty, wb, .. } = st;
-        let mut dropped = 0u64;
-        let mut keep = Vec::new();
-        for c in wb.copies.drain(..) {
+        let mut dropped = 0;
+        wb.copies.retain(|c| {
             if upto.is_some_and(|u| c.tag > u) {
-                keep.push(c);
-                continue;
+                return true;
             }
             let pending = index.pending_of(c.slot, c.epoch, c.line, c.tag);
-            if pending == 0 {
-                continue;
+            if pending != 0 {
+                let settles = upto.is_some() && index.busy(c.line).map_or(true, |b| b.writes == 0);
+                let valid = if settles { pending & !dirty_blocks(dirty, c.line) } else { 0 };
+                dropped += (pending & !valid).count_ones() as u64;
+                index.settle_pending(c.slot, valid);
             }
-            let valid = match upto {
-                Some(_) if index.busy(c.line).map_or(true, |b| b.writes == 0) => {
-                    let base = c.line << LINE_SHIFT;
-                    let (_, any) = dirty_masks(c.line, &dirty.overlapping(base, base + LINE));
-                    pending & !any
-                }
-                _ => 0,
-            };
-            dropped += (pending & !valid).count_ones() as u64;
-            index.settle_pending(c.slot, valid);
-        }
-        wb.copies = keep;
-        self.st.wb_cache_dropped.fetch_add(dropped << BLOCK_SHIFT, Relaxed);
-    }
-
-    /// Begins a verify of everything sent so far. `taken`: the caller runs
-    /// it (else the verify thread does).
-    fn begin_verify(&self, st: &mut State, now: Instant, taken: bool) {
-        let wb = &mut st.wb;
-        debug_assert!(wb.verify.is_none() && wb.sent > st.log.verified);
-        wb.covered = std::mem::take(&mut wb.acked);
-        wb.verify = Some(Verify {
-            target: wb.sent,
-            target_seq: wb.sent_seq,
-            log_epoch: st.log.epoch,
-            link_epoch: wb.link_epoch,
-            conn: wb.conn.clone(),
-            began: now,
-            taken,
-            done: 0,
-            header_seq: 0,
+            false
         });
-        wb.last_verify = now;
-        wb.last_target = wb.sent;
+        add(&self.count.wb_cache_dropped, dropped * BLOCK);
     }
 
-    /// Runs part `v.done` of a verify, which makes everything before its
-    /// target durable on the NAS and records the new verified point on the
-    /// SSD:
+    /// Runs part `v.done` of a verify, which makes everything before its target durable on the NAS and
+    /// records the new verified point on the SSD. The order matters:
     ///
-    /// 0. The volume header is read back (it must still be the one this
-    ///    process wrote) and written again with the target as its marker,
-    ///    so that the flush makes both durable.
+    /// 0. The volume header is read back (it must still be the one this process wrote) and written again
+    ///    with the target as its marker, so that the flush makes both durable.
     /// 1. The NAS is flushed.
-    /// 2. The NAS connection must be the one writeback started from: if the
-    ///    NAS restarted meanwhile, it may have lost writes it had
-    ///    acknowledged without any error showing, and writeback sends again
-    ///    from the verified point. Then the superblock gets the new verified
-    ///    point.
+    /// 2. The NAS connection must be the one writeback started from: if the NAS restarted meanwhile, it may
+    ///    have lost writes it had acknowledged without any error showing, and writeback sends again from
+    ///    the verified point. Only then the superblock gets the new verified point.
     ///
-    /// [`Engine::end_verify`] then forgets the dirty ranges the NAS now holds
-    /// and frees their log space.
+    /// [`Engine::end_verify`] then forgets the dirty ranges the NAS now holds and frees their log space.
     fn verify_part(&self, v: &mut Verify) -> io::Result<()> {
         let due = self.link.due_flush(Class::Writeback).in_epoch(v.link_epoch);
         match v.done {
             0 => {
                 self.link.check_header(due)?;
-                let target = v.target;
-                v.header_seq = self.link.write_header(|h| h.marker = target, due)?.sequence;
+                v.header_seq = self.link.write_header(|h| h.marker = v.target.lsn, due)?.sequence;
             }
             1 => {
                 let t0 = Instant::now();
                 self.link.flush(due)?;
-                self.st.wb_flush_ns.fetch_add(nanos(t0), Relaxed);
+                add(&self.count.wb_flush_ns, nanos(t0));
             }
             _ => {
                 let conn = self.link.connection();
-                let link_epoch = self.link.up_epoch();
-                if conn != v.conn || link_epoch != v.link_epoch {
-                    self.st.wb_reconnects.fetch_add(1, Relaxed);
-                    let msg = if conn != v.conn {
-                        format!(
-                            "the {} connection changed since writeback last verified ({} -> {})",
-                            self.opts.names.place,
-                            v.conn.as_deref().unwrap_or("unknown"),
-                            conn.as_deref().unwrap_or("unknown")
-                        )
-                    } else {
-                        format!("the {} was unreachable since writeback last verified", self.opts.names.place)
-                    };
-                    return Err(io::Error::other(format!("{msg}: it may have lost writes, so they are sent again")));
+                let place = self.opts.names.place;
+                let mut lost = None;
+                if conn != v.conn {
+                    let name = |c: &Option<String>| c.clone().unwrap_or_else(|| "unknown".into());
+                    let (old, new) = (name(&v.conn), name(&conn));
+                    lost =
+                        Some(format!("the {place} connection changed since writeback last verified ({old} -> {new})"));
+                } else if self.link.up_epoch() != v.link_epoch {
+                    lost = Some(format!("the {place} was unreachable since writeback last verified"));
+                }
+                if let Some(why) = lost {
+                    add(&self.count.wb_reconnects, 1);
+                    return Err(io::Error::other(format!("{why}: it may have lost writes, so they are sent again")));
                 }
                 self.link.header_durable(v.header_seq);
+                let cfg = self.wlog.as_ref().expect("verify without a write log");
                 let mut sb = self.sb.lock().expect("superblock lock poisoned");
                 let mut next = sb.clone();
                 next.sequence += 1;
-                next.log_tail = v.target;
-                next.log_tail_seq = v.target_seq;
+                next.log_tail = v.target.lsn;
+                next.log_tail_seq = v.target.seq;
                 next.log_epoch = v.log_epoch;
-                // A record at the new tail is this boot's unless it was
-                // found at open; whatever sits there from an earlier boot
+                // A record at the new tail is this boot's unless it was found at open; an older one there
                 // (when the log is empty) is stale.
-                let cfg = self.wlog.as_ref().expect("verify without a write log");
-                if v.target >= cfg.recovered_head {
+                if v.target.lsn >= cfg.recovered_head {
                     next.log_tail_boot = cfg.boot;
                 }
                 format::write_superblock(&*self.ssd, &next)?;
@@ -1267,274 +939,203 @@ impl Engine {
         Ok(())
     }
 
-    /// Ends a verify, under the engine lock. Returns true if log space was
-    /// freed. A failure halts writeback.
-    fn end_verify(&self, st: &mut State, v: &Verify, r: io::Result<()>) -> bool {
+    /// Ends a verify with its result: frees the log space it covered, or halts writeback.
+    fn end_verify(&self, v: &Verify, r: io::Result<()>) -> io::Result<()> {
+        add(&self.count.wb_verify_ns, nanos(v.began));
+        let mut st = self.lock();
         st.wb.verify = None;
-        self.st.wb_verify_ns.fetch_add(nanos(v.began), Relaxed);
+        let reported = r.as_ref().map_err(again).copied();
         if let Err(e) = r {
             st.wb.halt.get_or_insert(Halt::Failed(e));
-            return false;
+        } else {
+            st.log.verified = v.target;
+            st.dirty.remove_before(v.target.lsn);
+            self.settle_copies(&mut st, Some(v.target.lsn));
+            st.wb.covered.clear();
+            st.wb.failures = 0;
+            add(&self.count.wb_verifies, 1);
+            if st.log.update_tail() {
+                self.space.notify_all();
+            }
         }
-        debug_assert!(v.target > st.log.verified);
-        st.log.verified = v.target;
-        st.log.verified_seq = v.target_seq;
-        st.dirty.remove_before(v.target);
-        self.settle_copies(st, Some(v.target));
-        st.wb.covered.clear();
-        st.wb.failures = 0;
-        self.st.wb_verifies.fetch_add(1, Relaxed);
-        st.log.update_tail()
+        drop(st);
+        self.progress.notify_all();
+        reported
     }
 
-    /// Goes back to the verified point once nothing runs: the NAS may have
-    /// lost what was sent after it. Notes the connection and link epoch to
-    /// compare at the next verify. Returns the error that stopped
-    /// writeback, if one did; it is counted, and the next attempt waits a
-    /// little longer after each.
+    /// Goes back to the verified point once nothing runs. Returns the error that stopped writeback, if one
+    /// did; it is counted, and the next attempt waits longer after each.
     fn restart(&self) -> Option<io::Error> {
         let (conn, link_epoch) = (self.link.connection(), self.link.up_epoch());
         let mut st = self.lock();
-        let st = &mut *st;
         debug_assert!(st.wb.quiet());
-        self.settle_copies(st, None);
-        let log = &mut st.log;
-        let wb = &mut st.wb;
-        log.resend_until = log.resend_until.max(wb.queued);
-        wb.sent = log.verified;
-        wb.sent_seq = log.verified_seq;
-        wb.queued = wb.sent;
-        wb.queued_seq = wb.sent_seq;
-        log.sent = wb.sent;
-        wb.flight.clear();
-        wb.jobs.clear();
-        wb.acked.clear();
-        wb.covered.clear();
-        wb.ready = None;
-        wb.gen += 1;
-        wb.last_target = wb.sent;
-        wb.conn = conn;
-        wb.link_epoch = link_epoch;
-        match wb.halt.take() {
-            Some(Halt::Failed(e)) => {
-                self.st.wb_errors.fetch_add(1, Relaxed);
-                wb.failures = (wb.failures + 1).min(16);
-                let delay = Duration::from_millis(100u64 << wb.failures.min(9)).min(Duration::from_secs(30));
-                wb.retry_at = Some(Instant::now() + delay);
-                self.warn(|| {
-                    format!("writeback failed; retrying from the last verified point in {} ms: {e}", delay.as_millis())
-                });
-                Some(e)
-            }
-            Some(Halt::Reconnected) | None => None,
-        }
+        self.settle_copies(&mut st, None);
+        let State { log, wb, .. } = &mut *st;
+        log.resend_until = log.resend_until.max(wb.queued.lsn);
+        let halt = wb.halt.take();
+        let failures = wb.failures;
+        *wb = Writeback {
+            gen: wb.gen + 1,
+            paused: wb.paused,
+            last_verify: wb.last_verify,
+            last_sent: wb.last_sent,
+            last_flush: wb.last_flush,
+            failures,
+            retry_at: wb.retry_at,
+            ..Writeback::new(log.verified, conn, link_epoch)
+        };
+        let Some(Halt::Failed(e)) = halt else { return None };
+        add(&self.count.wb_errors, 1);
+        wb.failures = (failures + 1).min(16);
+        let delay = Duration::from_millis(100 << wb.failures.min(9)).min(Duration::from_secs(30));
+        wb.retry_at = Some(Instant::now() + delay);
+        self.warn(format_args!(
+            "writeback failed; retrying from the last verified point in {} ms: {e}",
+            delay.as_millis()
+        ));
+        Some(e)
     }
 
-    /// Lets the crash simulator drive writeback one piece at a time. A
-    /// failure is returned when it happens; writeback starts again from the
-    /// verified point at a later [`SimAction::Drive`].
+    /// Lets the crash simulator drive writeback one piece at a time. False if there was nothing to do. A
+    /// failure is returned when it happens; a later [`SimAction::Drive`] starts again.
     #[cfg(test)]
     pub(crate) fn sim_writeback(&self, action: SimAction) -> io::Result<bool> {
         let Some(cfg) = &self.wlog else { return Ok(false) };
-        const SIM: Mode = Mode { eager: false, timers: false, ahead: true, runs_verify: false };
+        const SIM: Mode = Mode { eager: false, timers: false, ahead: true };
+        let failure = |done: bool| match &self.lock().wb.halt {
+            Some(Halt::Failed(e)) => Err(again(e)),
+            _ => Ok(done),
+        };
+        let mut st = self.lock();
         match action {
             SimAction::Flush => {
-                let complete = self.lock().log.complete;
+                let complete = st.log.complete;
+                drop(st);
                 self.make_durable(complete).map(|()| true)
             }
             SimAction::Drive => {
-                let action = {
-                    let mut st = self.lock();
-                    self.next_action(cfg, &mut st, SIM, Instant::now())
-                };
+                let action = self.next_action(cfg, &mut st, SIM, Instant::now());
+                drop(st);
                 match action {
-                    Action::Plan { start, seq, durable, gen } => {
-                        self.plan(cfg, start, seq, durable, gen);
-                        match &self.lock().wb.halt {
-                            Some(Halt::Failed(e)) => Err(again(e)),
-                            _ => Ok(true),
-                        }
-                    }
-                    Action::Flush(c) => self.make_durable(c).map(|()| true),
-                    Action::Verify => Ok(true),
+                    Action::Wait(_) | Action::Waiting(_) => Ok(false),
                     // The failure was reported when it happened.
                     Action::Restart => {
                         self.restart();
                         Ok(true)
                     }
-                    Action::Probe => Ok(self.link.probe_if_due() == LinkState::Up),
-                    Action::Wait(_) | Action::Waiting(_) => Ok(false),
+                    _ => failure(self.perform(cfg, &action)?),
                 }
             }
             SimAction::Send(n) => {
-                let job = {
-                    let mut st = self.lock();
-                    if st.wb.halt.is_some() || st.wb.jobs.is_empty() {
-                        return Ok(false);
-                    }
-                    let i = (n % st.wb.jobs.len() as u64) as usize;
-                    st.wb.running += 1;
-                    st.wb.jobs.remove(i).expect("a job")
-                };
-                let r = self.run_job(&job);
-                let err = r.as_ref().err().map(again);
-                self.job_done(&mut self.lock(), job, r, Duration::ZERO);
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok(true),
+                if st.wb.halt.is_some() || st.wb.jobs.is_empty() {
+                    return Ok(false);
                 }
+                let i = (n % st.wb.jobs.len() as u64) as usize;
+                let job = st.wb.jobs.remove(i).expect("a job");
+                st.wb.running += 1;
+                drop(st);
+                self.send(job);
+                failure(true)
             }
             SimAction::Verify => {
-                let mut st = self.lock();
                 let Some(mut v) = st.wb.verify.clone() else {
-                    if st.wb.halt.is_none() && st.wb.sent > st.log.verified {
-                        self.begin_verify(&mut st, Instant::now(), false);
-                        return Ok(true);
+                    let begins = st.wb.halt.is_none() && st.wb.sent.lsn > st.log.verified.lsn;
+                    if begins {
+                        let epoch = st.log.epoch;
+                        st.wb.begin_verify(epoch, Instant::now(), false);
                     }
-                    return Ok(false);
+                    return Ok(begins);
                 };
                 drop(st);
                 let r = self.verify_part(&mut v);
-                let mut st = self.lock();
                 if r.is_ok() && v.done < VERIFY_PARTS {
-                    st.wb.verify = Some(v);
+                    self.lock().wb.verify = Some(v);
                     return Ok(true);
                 }
-                let err = r.as_ref().err().map(again);
-                let moved = self.end_verify(&mut st, &v, r);
-                drop(st);
-                if moved {
-                    self.space.notify_all();
-                }
-                match err {
-                    Some(e) => Err(e),
-                    None => Ok(true),
-                }
+                self.end_verify(&v, r).map(|()| true)
             }
         }
     }
-}
 
-/// The driver thread: reads and plans batches, queues their writes, makes
-/// logged data durable and begins verifies. It holds the engine only while
-/// working, so that dropping the engine ends it.
-fn driver(weak: Weak<Engine>) {
-    loop {
-        let Some(e) = weak.upgrade() else { return };
-        if !e.drive() {
-            return;
-        }
-    }
-}
-
-impl Engine {
-    /// Works until there is nothing to do, then waits a little for
-    /// something to happen. False once writeback stops.
-    fn drive(&self) -> bool {
-        let cfg = self.wlog.as_ref().expect("writeback without a write log");
+    /// The driver thread's round: works until there is nothing to do, then waits a little for something to
+    /// happen. False once writeback stops, here and in the other threads' rounds.
+    fn drive(&self, cfg: &LogCfg) -> bool {
+        const LONGEST: Duration = Duration::from_millis(50);
         loop {
-            let exec = self.wb_exec.lock().unwrap_or_else(|e| e.into_inner());
+            let exec = lock_any(&self.wb_exec);
             let mut st = self.lock();
             if st.log.stop {
                 return false;
             }
             let now = Instant::now();
-            let action =
-                if st.wb.paused > 0 { Action::Wait(None) } else { self.next_action(cfg, &mut st, THREADS, now) };
-            match action {
-                Action::Wait(t) => {
-                    drop(exec);
-                    let d = t.map_or(Duration::from_millis(50), |t| t.saturating_duration_since(now));
-                    let d = d.clamp(Duration::from_micros(200), Duration::from_millis(50));
-                    let _ = self.progress.wait_timeout(st, d);
-                    return true;
-                }
-                Action::Waiting(t) => {
-                    drop(exec);
-                    let d = t.saturating_duration_since(now).clamp(Duration::from_millis(1), Duration::from_millis(50));
-                    let _ = self.progress.wait_timeout(st, d);
-                    return true;
-                }
-                Action::Probe => {
-                    drop(st);
-                    let up = self.link.probe_if_due() == LinkState::Up;
-                    drop(exec);
-                    if !up {
-                        let st = self.lock();
-                        let _ = self.progress.wait_timeout(st, Duration::from_millis(50));
-                        return true;
-                    }
-                }
+            let mut action = Action::Wait(None);
+            if st.wb.paused == 0 {
+                action = self.next_action(cfg, &mut st, THREADS, now);
+            }
+            let (until, least) = match action {
+                Action::Wait(t) => (t, Duration::from_micros(200)),
+                Action::Waiting(t) => (Some(t), Duration::from_millis(1)),
                 Action::Verify => {
-                    drop(st);
                     self.wb_work.notify_all();
-                }
-                Action::Flush(c) => {
-                    drop(st);
-                    // A failure stops the log; what is durable is still sent.
-                    let _ = self.make_durable(c);
-                }
-                Action::Plan { start, seq, durable, gen } => {
-                    drop(st);
-                    self.plan(cfg, start, seq, durable, gen);
-                }
-                Action::Restart => {
-                    drop(st);
-                    self.restart();
-                }
-            }
-        }
-    }
-}
-
-/// A sender thread: runs queued NAS writes.
-fn sender(weak: Weak<Engine>) {
-    loop {
-        let Some(e) = weak.upgrade() else { return };
-        let cfg = e.wlog.as_ref().expect("writeback without a write log");
-        let job = {
-            let mut st = e.lock();
-            if st.log.stop {
-                return;
-            }
-            let limit = e.send_limit(cfg, &st);
-            let wb = &mut st.wb;
-            if wb.paused == 0 && wb.halt.is_none() && !wb.jobs.is_empty() && wb.running < limit {
-                wb.running += 1;
-                wb.jobs.pop_front().expect("a job")
-            } else {
-                // Held back for reads: look again soon.
-                let wait = if !wb.jobs.is_empty() && wb.running >= limit { 2 } else { 100 };
-                let _ = e.wb_work.wait_timeout(st, Duration::from_millis(wait));
-                continue;
-            }
-        };
-        let t0 = Instant::now();
-        let r = e.run_job(&job);
-        e.job_done(&mut e.lock(), job, r, t0.elapsed());
-        e.progress.notify_all();
-        e.wb_work.notify_one();
-    }
-}
-
-/// The verify thread: runs the verifies the driver begins.
-fn verifier(weak: Weak<Engine>) {
-    loop {
-        let Some(e) = weak.upgrade() else { return };
-        {
-            let mut st = e.lock();
-            if st.log.stop {
-                return;
-            }
-            match st.wb.verify.as_mut() {
-                Some(v) if !v.taken => v.taken = true,
-                _ => {
-                    let _ = e.wb_work.wait_timeout(st, Duration::from_millis(100));
                     continue;
                 }
-            }
+                _ => {
+                    drop(st);
+                    // Errors were noted: a failed flush stops the log, and what is durable is still sent.
+                    if self.perform(cfg, &action).unwrap_or(true) {
+                        continue;
+                    }
+                    st = self.lock();
+                    (None, LONGEST)
+                }
+            };
+            drop(exec);
+            let d = until.map_or(LONGEST, |t| t.saturating_duration_since(now)).clamp(least, LONGEST);
+            drop(wait_for(&self.progress, st, d));
+            return true;
         }
-        // Its error, if any, halts writeback.
-        let _ = e.run_verify_inline();
+    }
+
+    /// A sender's round: runs a queued NAS write. Fewer are in flight while foreground reads wait for the
+    /// NAS, unless the log is filling up.
+    fn send_next(&self, cfg: &LogCfg) -> bool {
+        let mut st = self.lock();
+        if st.log.stop {
+            return false;
+        }
+        let used = st.log.head.lsn - st.log.tail;
+        let yields = self.nas_readers.load(Relaxed) > 0 && used * 4 < cfg.ring.size * 3;
+        let limit = if yields { self.senders().min(2) } else { self.senders() };
+        let wb = &mut st.wb;
+        let held = wb.running >= limit && !wb.jobs.is_empty();
+        let free = wb.paused == 0 && wb.halt.is_none() && !held;
+        let Some(job) = free.then(|| wb.jobs.pop_front()).flatten() else {
+            // Held back for reads: look again soon.
+            let ms = if held { 2 } else { 100 };
+            drop(wait_for(&self.wb_work, st, Duration::from_millis(ms)));
+            return true;
+        };
+        wb.running += 1;
+        drop(st);
+        self.send(job);
+        self.progress.notify_all();
+        self.wb_work.notify_one();
+        true
+    }
+
+    /// The verify thread's round: runs a verify the driver began.
+    fn verify_next(&self, _: &LogCfg) -> bool {
+        let mut st = self.lock();
+        if st.log.stop {
+            return false;
+        }
+        if st.wb.take_verify() {
+            drop(st);
+            // Its error, if any, halts writeback.
+            let _ = self.run_verify();
+        } else {
+            drop(wait_for(&self.wb_work, st, Duration::from_millis(100)));
+        }
+        true
     }
 }

@@ -13,16 +13,19 @@
 use crate::admin::fmt_size;
 use crate::{parse_size, value};
 use cachedisk_engine::align::AlignedBuf;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::thread;
 use std::time::Instant;
 
 struct Opts {
     threads: usize,
+    /// Bytes read at once.
     block: usize,
+    /// Past Windows' file cache.
     unbuffered: bool,
 }
 
@@ -32,13 +35,11 @@ pub fn read_tree(args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--threads" => {
-                o.threads = value(&mut it, a)?.parse().map_err(|_| format!("{a} needs a number"))?;
-            }
+            "--threads" => o.threads = value(&mut it, a)?.parse().map_err(|_| format!("{a} needs a number"))?,
             "--block" => o.block = parse_size(value(&mut it, a)?)? as usize,
             "--unbuffered" => o.unbuffered = true,
-            s if s.starts_with('-') => return Err(format!("unknown option {s:?}")),
-            s => dirs.push(PathBuf::from(s)),
+            _ if a.starts_with('-') => return Err(format!("unknown option {a:?}")),
+            _ => dirs.push(Path::new(a)),
         }
     }
     if dirs.is_empty() {
@@ -53,13 +54,12 @@ pub fn read_tree(args: &[String]) -> Result<(), String> {
     if o.unbuffered && !cfg!(windows) {
         return Err("--unbuffered is only available on Windows".into());
     }
-    for dir in &dirs {
+    for dir in dirs {
         let files = list_files(dir).map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
         let r = run(files, &o);
         println!(
-            "read-tree {}: {} with {} thread{}, {} {} reads",
+            "read-tree {}: {r} with {} thread{}, {} {} reads",
             dir.display(),
-            r,
             o.threads,
             if o.threads == 1 { "" } else { "s" },
             if o.unbuffered { "unbuffered" } else { "buffered" },
@@ -72,29 +72,25 @@ pub fn read_tree(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Every regular file under `dir` with its size, in directory order.
+/// The regular files under `dir` with their sizes: a folder's files by name, then its folders' by name.
 fn list_files(dir: &Path) -> io::Result<Vec<(PathBuf, u64)>> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let mut entries: Vec<_> = std::fs::read_dir(&d)?.collect::<Result<_, _>>()?;
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
         entries.sort_by_key(|e| e.file_name());
-        // Folders are pushed in reverse so they are visited in name order.
-        let mut subdirs = Vec::new();
+        let above = dirs.len();
         for e in entries {
             let t = e.file_type()?;
-            if t.is_symlink() {
-                continue;
-            }
             if t.is_dir() {
-                subdirs.push(e.path());
+                dirs.push(e.path());
             } else if t.is_file() {
-                out.push((e.path(), e.metadata()?.len()));
+                files.push((e.path(), e.metadata()?.len()));
             }
         }
-        stack.extend(subdirs.into_iter().rev());
+        dirs[above..].reverse();
     }
-    Ok(out)
+    Ok(files)
 }
 
 struct Report {
@@ -103,27 +99,28 @@ struct Report {
     secs: f64,
     errors: u64,
     first_error: Option<String>,
-    /// Time to read each file, in units of 10 us, sorted.
+    /// How long each file took, in units of 10 us, sorted.
     per_file: Vec<u32>,
 }
 
 impl std::fmt::Display for Report {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let pct = |p: f64| {
-            self.per_file
-                .get(((self.per_file.len() as f64 * p) as usize).min(self.per_file.len().saturating_sub(1)))
-                .map_or(0.0, |&v| v as f64 / 100.0)
+        let n = self.per_file.len();
+        let ms = |part: f64| {
+            let at = ((n as f64 * part) as usize).min(n.saturating_sub(1));
+            self.per_file.get(at).map_or(0.0, |&t| f64::from(t) / 100.0)
         };
+        let secs = self.secs.max(1e-9);
         write!(
             f,
             "{} files, {} in {:.1} s: {:.0} MiB/s, {:.0} files/s; per file p50 {:.2} ms, p99 {:.2} ms",
             self.files,
             fmt_size(self.bytes),
             self.secs,
-            self.bytes as f64 / (1u64 << 20) as f64 / self.secs.max(1e-9),
-            self.files as f64 / self.secs.max(1e-9),
-            pct(0.50),
-            pct(0.99)
+            self.bytes as f64 / (1 << 20) as f64 / secs,
+            self.files as f64 / secs,
+            ms(0.50),
+            ms(0.99)
         )?;
         if self.errors > 0 {
             write!(f, "; {} FILES FAILED", self.errors)?;
@@ -133,66 +130,48 @@ impl std::fmt::Display for Report {
 }
 
 fn run(files: Vec<(PathBuf, u64)>, o: &Opts) -> Report {
-    let files = Arc::new(files);
-    let next = Arc::new(AtomicUsize::new(0));
-    let bytes = Arc::new(AtomicU64::new(0));
-    let first_error = Arc::new(Mutex::new(None::<String>));
-    let t0 = Instant::now();
-    let workers: Vec<_> = (0..o.threads.min(files.len().max(1)))
-        .map(|_| {
-            let (files, next, bytes, first_error) = (files.clone(), next.clone(), bytes.clone(), first_error.clone());
-            let (block, unbuffered) = (o.block, o.unbuffered);
-            std::thread::spawn(move || {
-                let mut buf = AlignedBuf::zeroed(block);
-                let mut per_file = Vec::new();
-                let mut errors = 0u64;
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some((path, _)) = files.get(i) else { break };
-                    let t = Instant::now();
-                    match read_whole(path, unbuffered, &mut buf) {
-                        Ok(n) => {
-                            bytes.fetch_add(n, Ordering::Relaxed);
-                            per_file.push((t.elapsed().as_micros() / 10).min(u32::MAX as u128) as u32);
-                        }
-                        Err(e) => {
-                            errors += 1;
-                            let mut fe = first_error.lock().unwrap();
-                            if fe.is_none() {
-                                *fe = Some(format!("{}: {e}", path.display()));
-                            }
-                        }
-                    }
+    let (next, bytes) = (AtomicUsize::new(0), AtomicU64::new(0));
+    let first_error = Mutex::new(None);
+    let read_files = || {
+        let mut buf = AlignedBuf::zeroed(o.block);
+        let (mut times, mut errors) = (Vec::new(), 0);
+        while let Some((path, _)) = files.get(next.fetch_add(1, Relaxed)) {
+            let start = Instant::now();
+            match read_whole(path, o.unbuffered, &mut buf) {
+                Ok(n) => {
+                    bytes.fetch_add(n, Relaxed);
+                    times.push(u32::try_from(start.elapsed().as_micros() / 10).unwrap_or(u32::MAX));
                 }
-                (per_file, errors)
-            })
-        })
-        .collect();
-    let mut per_file = Vec::with_capacity(files.len());
-    let mut errors = 0;
-    for w in workers {
-        let (p, e) = w.join().expect("a read-tree thread panicked");
-        per_file.extend(p);
-        errors += e;
-    }
-    let secs = t0.elapsed().as_secs_f64();
+                Err(e) => {
+                    errors += 1;
+                    first_error.lock().unwrap().get_or_insert_with(|| format!("{}: {e}", path.display()));
+                }
+            }
+        }
+        (times, errors)
+    };
+    let start = Instant::now();
+    let done: Vec<(Vec<u32>, u64)> = thread::scope(|s| {
+        let threads: Vec<_> = (0..o.threads.min(files.len().max(1))).map(|_| s.spawn(read_files)).collect();
+        threads.into_iter().map(|t| t.join().expect("a read-tree thread panicked")).collect()
+    });
+    let secs = start.elapsed().as_secs_f64();
+    let errors = done.iter().map(|d| d.1).sum();
+    let mut per_file: Vec<u32> = done.into_iter().flat_map(|d| d.0).collect();
     per_file.sort_unstable();
-    let first_error = first_error.lock().unwrap().take();
-    Report { files: files.len(), bytes: bytes.load(Ordering::Relaxed), secs, errors, first_error, per_file }
+    let first_error = first_error.into_inner().unwrap();
+    Report { files: files.len(), bytes: bytes.into_inner(), secs, errors, first_error, per_file }
 }
 
-/// Reads `path` to its end in `buf`-sized pieces and returns its length.
+/// Reads a file to its end, and returns its length.
 fn read_whole(path: &Path, unbuffered: bool, buf: &mut [u8]) -> io::Result<u64> {
     let mut f = open(path, unbuffered)?;
-    let mut total = 0u64;
+    let mut total = 0;
     loop {
-        // Unbuffered reads need whole sectors into an aligned buffer; at the
-        // end of the file Windows returns the bytes that are left.
-        let n = f.read(buf)?;
-        if n == 0 {
-            return Ok(total);
+        match f.read(buf)? {
+            0 => return Ok(total),
+            n => total += n as u64,
         }
-        total += n as u64;
     }
 }
 
@@ -201,10 +180,8 @@ fn open(path: &Path, unbuffered: bool) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
     const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-    let mut oo = std::fs::OpenOptions::new();
-    oo.read(true);
-    oo.custom_flags(if unbuffered { FILE_FLAG_NO_BUFFERING } else { FILE_FLAG_SEQUENTIAL_SCAN });
-    oo.open(path)
+    let flags = if unbuffered { FILE_FLAG_NO_BUFFERING } else { FILE_FLAG_SEQUENTIAL_SCAN };
+    fs::OpenOptions::new().read(true).custom_flags(flags).open(path)
 }
 
 #[cfg(not(windows))]

@@ -16,26 +16,23 @@
 
 use crate::align::AlignedBuf;
 use crate::crc32c::crc32c;
-use crate::format::Uuid;
+use crate::format::{get, get_u32, get_u64, put, seal, sealed, Uuid};
 use crate::storage::Storage;
 use std::io;
 
 pub const LOG_MAGIC: [u8; 16] = *b"nasdisk log\0\0\0\0\0";
 const LOG_VERSION: u32 = 1;
-/// Size of a record header.
 pub const RECORD_HEADER: u64 = 4096;
 const ENTRY_AT: usize = 80;
+/// Offset with bit 0 set for a TRIM (8 bytes), length in sectors (4), reserved (4).
 const ENTRY_SIZE: usize = 16;
-const CRC_AT: usize = 4092;
-/// Most entries one record holds.
-pub const MAX_ENTRIES: usize = (CRC_AT - ENTRY_AT) / ENTRY_SIZE;
-/// Largest data area of one record.
+/// Of one record; the header's CRC follows them.
+pub const MAX_ENTRIES: usize = (RECORD_HEADER as usize - 4 - ENTRY_AT) / ENTRY_SIZE;
 pub const MAX_RECORD_DATA: u64 = 8 << 20;
-/// Granularity of entries: the virtual disk's logical block.
+/// The virtual disk's logical block; entries are whole sectors.
 pub const SECTOR: u64 = 512;
 /// Records start on, and their data is padded to, this boundary.
 pub const LOG_ALIGN: u64 = 4096;
-/// Longest TRIM one entry describes.
 pub const MAX_TRIM: u64 = u32::MAX as u64 * SECTOR;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,8 +41,7 @@ pub enum Kind {
     Trim,
 }
 
-/// One write or TRIM of a record. Offsets and lengths are bytes of the
-/// virtual disk, multiples of [`SECTOR`].
+/// In bytes of the virtual disk, whole [`SECTOR`]s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub off: u64,
@@ -53,116 +49,87 @@ pub struct Entry {
     pub kind: Kind,
 }
 
-/// A record header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
     pub cache_uuid: Uuid,
-    /// One more than the previous record's.
     pub seq: u64,
-    /// The record's own position in the log.
     pub lsn: u64,
-    /// Records of one epoch may reach the NAS in any order; epochs reach it
-    /// in order.
+    /// Records of one epoch may reach the NAS in any order; epochs reach it in order.
     pub epoch: u64,
-    /// The open count of the cache when the record was written.
+    /// The cache's open count when the record was written.
     pub boot: u64,
-    /// Bytes of data after the header: the write entries' data, padded to
-    /// [`LOG_ALIGN`].
+    /// With the padding to [`LOG_ALIGN`], as `data_crc`.
     pub data_len: u64,
-    /// CRC-32C of all `data_len` bytes.
     pub data_crc: u32,
     pub entries: Vec<Entry>,
 }
 
-fn put_u32(b: &mut [u8], at: usize, v: u32) {
-    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-}
-
-fn put_u64(b: &mut [u8], at: usize, v: u64) {
-    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
-}
-
-fn get_u32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
-}
-
-fn get_u64(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
-}
-
-/// Bytes of data that write entries of these sizes take, padded.
 pub fn data_len_for(bytes: u64) -> u64 {
     bytes.next_multiple_of(LOG_ALIGN)
 }
 
 impl Header {
-    /// Size of the whole record.
     pub fn record_len(&self) -> u64 {
         RECORD_HEADER + self.data_len
     }
 
-    /// Writes the header into the first 4 KiB of `b`.
+    /// Fills the first 4 KiB of `b`.
     pub fn encode(&self, b: &mut [u8]) {
         assert!(self.entries.len() <= MAX_ENTRIES && self.data_len <= MAX_RECORD_DATA);
         let b = &mut b[..RECORD_HEADER as usize];
         b.fill(0);
-        b[..16].copy_from_slice(&LOG_MAGIC);
-        put_u32(b, 16, LOG_VERSION);
-        put_u32(b, 20, self.entries.len() as u32);
-        put_u64(b, 24, self.seq);
-        put_u64(b, 32, self.lsn);
-        put_u64(b, 40, self.epoch);
-        put_u64(b, 48, self.boot);
-        b[56..72].copy_from_slice(&self.cache_uuid.0);
-        put_u32(b, 72, self.data_len as u32);
-        put_u32(b, 76, self.data_crc);
-        for (i, e) in self.entries.iter().enumerate() {
-            let at = ENTRY_AT + i * ENTRY_SIZE;
+        put(b, 0, LOG_MAGIC);
+        put(b, 16, LOG_VERSION.to_le_bytes());
+        put(b, 20, (self.entries.len() as u32).to_le_bytes());
+        put(b, 24, self.seq.to_le_bytes());
+        put(b, 32, self.lsn.to_le_bytes());
+        put(b, 40, self.epoch.to_le_bytes());
+        put(b, 48, self.boot.to_le_bytes());
+        put(b, 56, self.cache_uuid.0);
+        put(b, 72, (self.data_len as u32).to_le_bytes());
+        put(b, 76, self.data_crc.to_le_bytes());
+        for (e, raw) in self.entries.iter().zip(b[ENTRY_AT..].chunks_exact_mut(ENTRY_SIZE)) {
             debug_assert!(e.off % SECTOR == 0 && e.len % SECTOR == 0 && e.len > 0);
-            put_u64(b, at, e.off | (e.kind == Kind::Trim) as u64);
-            put_u32(b, at + 8, (e.len / SECTOR) as u32);
+            put(raw, 0, (e.off | (e.kind == Kind::Trim) as u64).to_le_bytes());
+            put(raw, 8, ((e.len / SECTOR) as u32).to_le_bytes());
         }
-        let crc = crc32c(&b[..CRC_AT]);
-        put_u32(b, CRC_AT, crc);
+        seal(b);
     }
 
-    /// Decodes and checks a header (not its data).
     pub fn decode(b: &[u8]) -> Result<Header, &'static str> {
         if b.len() < RECORD_HEADER as usize || b[..16] != LOG_MAGIC {
             return Err("no record header");
         }
-        if get_u32(b, CRC_AT) != crc32c(&b[..CRC_AT]) {
+        if !sealed(b) {
             return Err("record header checksum mismatch");
         }
         if get_u32(b, 16) != LOG_VERSION {
             return Err("unknown record version");
         }
-        let n = get_u32(b, 20) as usize;
+        let count = get_u32(b, 20) as usize;
         let data_len = get_u32(b, 72) as u64;
-        if n == 0 || n > MAX_ENTRIES || data_len > MAX_RECORD_DATA || data_len % LOG_ALIGN != 0 {
+        if !(1..=MAX_ENTRIES).contains(&count) || data_len > MAX_RECORD_DATA || data_len % LOG_ALIGN != 0 {
             return Err("record header out of range");
         }
-        let mut entries = Vec::with_capacity(n);
-        let mut write_bytes = 0u64;
-        for i in 0..n {
-            let at = ENTRY_AT + i * ENTRY_SIZE;
-            let raw = get_u64(b, at);
-            let len = get_u32(b, at + 8) as u64 * SECTOR;
-            let kind = if raw & 1 != 0 { Kind::Trim } else { Kind::Write };
-            let off = raw & !(SECTOR - 1);
-            if raw & (SECTOR - 2) != 0 || len == 0 || off.checked_add(len).is_none() {
+        let mut entries = Vec::with_capacity(count);
+        let mut written = 0;
+        for raw in b[ENTRY_AT..].chunks_exact(ENTRY_SIZE).take(count) {
+            let (tagged, len) = (get_u64(raw, 0), get_u32(raw, 8) as u64 * SECTOR);
+            let off = tagged & !1;
+            if off % SECTOR != 0 || len == 0 || off.checked_add(len).is_none() {
                 return Err("bad record entry");
             }
+            let kind = if tagged != off { Kind::Trim } else { Kind::Write };
             if kind == Kind::Write {
-                write_bytes += len;
+                written += len;
             }
             entries.push(Entry { off, len, kind });
         }
-        if data_len_for(write_bytes) != data_len {
+        if data_len_for(written) != data_len {
             return Err("record data length does not match its entries");
         }
         Ok(Header {
-            cache_uuid: Uuid(b[56..72].try_into().unwrap()),
+            cache_uuid: Uuid(get(b, 56)),
             seq: get_u64(b, 24),
             lsn: get_u64(b, 32),
             epoch: get_u64(b, 40),
@@ -173,85 +140,73 @@ impl Header {
         })
     }
 
-    /// The entries with the position of each write entry's data in the log.
+    /// The entries, each with the LSN where its data starts (a TRIM has none).
     pub fn placed(&self) -> impl Iterator<Item = (Entry, u64)> + '_ {
-        let mut at = self.lsn + RECORD_HEADER;
-        self.entries.iter().map(move |e| {
-            let pos = at;
+        let mut next = self.lsn + RECORD_HEADER;
+        self.entries.iter().map(move |&e| {
+            let at = next;
             if e.kind == Kind::Write {
-                at += e.len;
+                next += e.len;
             }
-            (*e, pos)
+            (e, at)
         })
     }
 }
 
-/// The log region of the cache device.
+/// The log region of the cache device, a multiple of [`LOG_ALIGN`] long.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ring {
-    /// Start of the region on the device.
     pub offset: u64,
-    /// Size of the region, a multiple of [`LOG_ALIGN`].
     pub size: u64,
 }
 
 impl Ring {
-    /// The device ranges that hold `len` bytes of the log from `lsn`, as
-    /// (device offset, offset into the bytes, length).
+    /// Where `len` bytes from `lsn` are: (device offset, offset into the bytes, length), twice if they wrap.
     pub fn pieces(&self, lsn: u64, len: u64) -> impl Iterator<Item = (u64, usize, usize)> {
         debug_assert!(len <= self.size);
         let at = lsn % self.size;
         let first = len.min(self.size - at);
-        let a = (self.offset + at, 0usize, first as usize);
-        let b = (len > first).then_some((self.offset, first as usize, (len - first) as usize));
-        std::iter::once(a).chain(b)
+        let split = first as usize;
+        [(self.offset + at, 0, split), (self.offset, split, len as usize - split)]
+            .into_iter()
+            .take(1 + (len > first) as usize)
     }
 
-    /// Writes `buf` (aligned, a multiple of 4 KiB) at log position `lsn`.
+    /// `buf` and `lsn` are aligned to 4 KiB, here and in [`Ring::read`].
     pub fn write(&self, dev: &dyn Storage, lsn: u64, buf: &[u8]) -> io::Result<()> {
-        for (dev_off, at, n) in self.pieces(lsn, buf.len() as u64) {
-            dev.write_at(dev_off, &buf[at..at + n])?;
+        for (off, at, n) in self.pieces(lsn, buf.len() as u64) {
+            dev.write_at(off, &buf[at..at + n])?;
         }
         Ok(())
     }
 
-    /// Reads `buf.len()` bytes at log position `lsn` (both aligned).
     pub fn read(&self, dev: &dyn Storage, lsn: u64, buf: &mut [u8]) -> io::Result<()> {
-        for (dev_off, at, n) in self.pieces(lsn, buf.len() as u64) {
-            dev.read_at(dev_off, &mut buf[at..at + n])?;
+        for (off, at, n) in self.pieces(lsn, buf.len() as u64) {
+            dev.read_at(off, &mut buf[at..at + n])?;
         }
         Ok(())
     }
 }
 
-/// Where a [`scan`] stopped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanEnd {
-    /// End of the last valid record: the log's head.
     pub head: u64,
-    /// Sequence number the next record gets.
     pub next_seq: u64,
-    /// Valid records found.
     pub records: u64,
     pub last_epoch: Option<u64>,
-    /// Why the scan stopped at `head`.
     pub reason: &'static str,
 }
 
-/// Where a scan starts: the log's tail, the sequence number of the record
-/// expected there, and the lowest boot number it may carry.
 #[derive(Clone, Copy, Debug)]
 pub struct Tail {
     pub lsn: u64,
     pub seq: u64,
+    /// The lowest boot the record here may carry.
     pub boot: u64,
 }
 
-/// Reads the records of a log from its tail, calling `f` for each valid
-/// one, and stops at the first that is not: torn, stale, from another
-/// cache, or written at an earlier boot than the record before it (or, for
-/// the first, than `tail.boot`). Records must also have been written before
-/// boot `boot_limit`.
+/// Calls `f` for each valid record from the tail on, and stops at the first that is torn, stale, from
+/// another cache, or not in order of boot and epoch. All must be from before boot `boot_limit`.
 pub fn scan(
     dev: &dyn Storage,
     ring: Ring,
@@ -260,27 +215,28 @@ pub fn scan(
     boot_limit: u64,
     mut f: impl FnMut(&Header),
 ) -> io::Result<ScanEnd> {
-    const CHUNK: u64 = 16 << 20;
+    const CHUNK: u64 = 16 << 20; // holds the largest record
     let limit = tail.lsn + ring.size; // records never reach a full lap
     let mut buf = AlignedBuf::with_capacity(CHUNK as usize);
-    let mut buf_at = tail.lsn; // log position of buf[0]
-    let (mut lsn, mut seq, mut records) = (tail.lsn, tail.seq, 0u64);
-    let (mut prev_boot, mut prev_epoch, mut last_epoch) = (tail.boot, 0u64, None);
-    let load = |buf: &mut AlignedBuf, buf_at: &mut u64, at: u64| -> io::Result<()> {
-        let n = CHUNK.min(limit - at);
-        buf.set_len(n as usize);
-        ring.read(dev, at, buf)?;
-        *buf_at = at;
-        Ok(())
+    let mut buf_lsn = tail.lsn;
+    // Makes `buf` hold the log from `lsn` to `end`; returns the index of `lsn` in it.
+    let mut load = |buf: &mut AlignedBuf, lsn: u64, end: u64| -> io::Result<usize> {
+        if end > buf_lsn + buf.len() as u64 {
+            buf.set_len(CHUNK.min(limit - lsn) as usize);
+            ring.read(dev, lsn, buf)?;
+            buf_lsn = lsn;
+        }
+        Ok((lsn - buf_lsn) as usize)
     };
-    let reason = loop {
-        if lsn + RECORD_HEADER > limit {
+    let mut end = ScanEnd { head: tail.lsn, next_seq: tail.seq, records: 0, last_epoch: None, reason: "" };
+    let mut boot = tail.boot;
+    end.reason = loop {
+        let lsn = end.head;
+        let data_lsn = lsn + RECORD_HEADER;
+        if data_lsn > limit {
             break "the log is full";
         }
-        if lsn + RECORD_HEADER > buf_at + buf.len() as u64 {
-            load(&mut buf, &mut buf_at, lsn)?;
-        }
-        let at = (lsn - buf_at) as usize;
+        let at = load(&mut buf, lsn, data_lsn)?;
         let h = match Header::decode(&buf[at..]) {
             Ok(h) => h,
             Err(why) => break why,
@@ -288,32 +244,28 @@ pub fn scan(
         if h.cache_uuid != cache_uuid {
             break "record of another cache";
         }
-        if h.lsn != lsn || h.seq != seq {
+        if h.lsn != lsn || h.seq != end.next_seq {
             break "stale record";
         }
-        if h.boot < prev_boot || h.boot >= boot_limit || h.epoch < prev_epoch {
+        if !(boot..boot_limit).contains(&h.boot) || Some(h.epoch) < end.last_epoch {
             break "record out of order";
         }
-        let end = lsn + h.record_len();
-        if end > limit {
+        let next = lsn + h.record_len();
+        if next > limit {
             break "record overruns the log";
         }
-        if end > buf_at + buf.len() as u64 {
-            load(&mut buf, &mut buf_at, lsn)?;
-        }
-        let at = (lsn - buf_at) as usize + RECORD_HEADER as usize;
-        if crc32c(&buf[at..at + h.data_len as usize]) != h.data_crc {
+        let at = load(&mut buf, lsn, next)?;
+        if crc32c(&buf[at..][RECORD_HEADER as usize..h.record_len() as usize]) != h.data_crc {
             break "record data checksum mismatch";
         }
         f(&h);
-        records += 1;
-        prev_boot = h.boot;
-        prev_epoch = h.epoch;
-        last_epoch = Some(h.epoch);
-        lsn = end;
-        seq += 1;
+        boot = h.boot;
+        end.last_epoch = Some(h.epoch);
+        end.records += 1;
+        end.next_seq += 1;
+        end.head = next;
     };
-    Ok(ScanEnd { head: lsn, next_seq: seq, records, last_epoch, reason })
+    Ok(end)
 }
 
 #[cfg(test)]

@@ -1,13 +1,12 @@
-//! SCSI command emulation for one direct-access logical unit: the SPC-4 and
-//! SBC-3 subset that Windows, Linux and libiscsi use.
+//! The SCSI commands of one direct-access logical unit: what Windows, Linux and libiscsi use of SPC-4
+//! and SBC-3.
 
 use crate::device::{BlockDevice, DeviceFailure};
 use aligned_buf::AlignedBuf;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
-/// SCSI status codes.
 pub mod status {
     pub const GOOD: u8 = 0x00;
     pub const CHECK_CONDITION: u8 = 0x02;
@@ -15,7 +14,6 @@ pub mod status {
     pub const TASK_SET_FULL: u8 = 0x28;
 }
 
-/// Sense key with additional sense code and qualifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sense {
     pub key: u8,
@@ -23,29 +21,33 @@ pub struct Sense {
     pub ascq: u8,
 }
 
-impl Sense {
-    pub const NO_SENSE: Sense = Sense { key: 0x0, asc: 0x00, ascq: 0x00 };
-    pub const NOT_READY: Sense = Sense { key: 0x2, asc: 0x04, ascq: 0x00 };
-    pub const NOT_READY_IN_PROGRESS: Sense = Sense { key: 0x2, asc: 0x04, ascq: 0x07 };
-    pub const UNRECOVERED_READ_ERROR: Sense = Sense { key: 0x3, asc: 0x11, ascq: 0x00 };
-    pub const WRITE_ERROR: Sense = Sense { key: 0x3, asc: 0x0c, ascq: 0x00 };
-    pub const INTERNAL_TARGET_FAILURE: Sense = Sense { key: 0x4, asc: 0x44, ascq: 0x00 };
-    pub const PARAMETER_LIST_LENGTH_ERROR: Sense = Sense { key: 0x5, asc: 0x1a, ascq: 0x00 };
-    pub const INVALID_OPCODE: Sense = Sense { key: 0x5, asc: 0x20, ascq: 0x00 };
-    pub const LBA_OUT_OF_RANGE: Sense = Sense { key: 0x5, asc: 0x21, ascq: 0x00 };
-    pub const INVALID_FIELD_IN_CDB: Sense = Sense { key: 0x5, asc: 0x24, ascq: 0x00 };
-    pub const LUN_NOT_SUPPORTED: Sense = Sense { key: 0x5, asc: 0x25, ascq: 0x00 };
-    pub const INVALID_FIELD_IN_PARAMETER_LIST: Sense = Sense { key: 0x5, asc: 0x26, ascq: 0x00 };
-    pub const SAVING_PARAMETERS_NOT_SUPPORTED: Sense = Sense { key: 0x5, asc: 0x39, ascq: 0x00 };
-    pub const WRITE_PROTECTED: Sense = Sense { key: 0x7, asc: 0x27, ascq: 0x00 };
-    pub const MISCOMPARE_DURING_VERIFY: Sense = Sense { key: 0xe, asc: 0x1d, ascq: 0x00 };
-    // iSCSI conditions (RFC 7143, 11.4.7.2), sense key ABORTED COMMAND.
-    pub const UNEXPECTED_UNSOLICITED_DATA: Sense = Sense { key: 0xb, asc: 0x0c, ascq: 0x0c };
-    pub const PROTOCOL_SERVICE_CRC_ERROR: Sense = Sense { key: 0xb, asc: 0x47, ascq: 0x05 };
+const fn sense(key: u8, asc: u8, ascq: u8) -> Sense {
+    Sense { key, asc, ascq }
+}
 
-    /// Fixed-format sense data (SPC-4 4.5.3).
+impl Sense {
+    pub const NO_SENSE: Sense = sense(0x0, 0x00, 0x00);
+    pub const NOT_READY: Sense = sense(0x2, 0x04, 0x00);
+    pub const NOT_READY_IN_PROGRESS: Sense = sense(0x2, 0x04, 0x07);
+    pub const UNRECOVERED_READ_ERROR: Sense = sense(0x3, 0x11, 0x00);
+    pub const WRITE_ERROR: Sense = sense(0x3, 0x0c, 0x00);
+    pub const INTERNAL_TARGET_FAILURE: Sense = sense(0x4, 0x44, 0x00);
+    pub const PARAMETER_LIST_LENGTH_ERROR: Sense = sense(0x5, 0x1a, 0x00);
+    pub const INVALID_OPCODE: Sense = sense(0x5, 0x20, 0x00);
+    pub const LBA_OUT_OF_RANGE: Sense = sense(0x5, 0x21, 0x00);
+    pub const INVALID_FIELD_IN_CDB: Sense = sense(0x5, 0x24, 0x00);
+    pub const LUN_NOT_SUPPORTED: Sense = sense(0x5, 0x25, 0x00);
+    pub const INVALID_FIELD_IN_PARAMETER_LIST: Sense = sense(0x5, 0x26, 0x00);
+    pub const SAVING_PARAMETERS_NOT_SUPPORTED: Sense = sense(0x5, 0x39, 0x00);
+    pub const WRITE_PROTECTED: Sense = sense(0x7, 0x27, 0x00);
+    pub const MISCOMPARE_DURING_VERIFY: Sense = sense(0xe, 0x1d, 0x00);
+    /// The iSCSI conditions of RFC 7143, 11.4.7.2.
+    pub const UNEXPECTED_UNSOLICITED_DATA: Sense = sense(0xb, 0x0c, 0x0c);
+    pub const PROTOCOL_SERVICE_CRC_ERROR: Sense = sense(0xb, 0x47, 0x05);
+
+    /// Fixed-format sense data (SPC-4, 4.5.3).
     pub fn fixed(&self) -> [u8; 18] {
-        let mut b = [0u8; 18];
+        let mut b = [0; 18];
         b[0] = 0x70;
         b[2] = self.key & 0x0f;
         b[7] = 10;
@@ -55,7 +57,6 @@ impl Sense {
     }
 }
 
-/// Result of a command. Data-In, if any, is written to the caller's buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub status: u8,
@@ -70,7 +71,6 @@ impl Outcome {
     }
 }
 
-/// INQUIRY identity of the logical unit.
 #[derive(Clone, Debug)]
 pub struct Identity {
     pub vendor: String,
@@ -79,30 +79,22 @@ pub struct Identity {
     pub serial: String,
 }
 
-/// A direct-access logical unit backed by a [`BlockDevice`].
 pub struct LogicalUnit {
     dev: Arc<dyn BlockDevice>,
-    vendor: [u8; 8],
-    product: [u8; 16],
-    revision: [u8; 4],
-    serial: String,
-    naa: [u8; 8],
-    /// Largest READ/WRITE accepted, in blocks.
+    id: Identity,
+    /// The most blocks a READ, WRITE or VERIFY may ask for.
     pub max_transfer_blocks: u32,
     pub optimal_transfer_blocks: u32,
     pub max_unmap_blocks: u32,
     pub max_unmap_descriptors: u32,
-    /// What the initiator has sent, for diagnostics.
     pub stats: CommandStats,
 }
 
-/// Counts of the commands a logical unit has been sent, by operation code.
-/// They show, for example, whether an initiator sends cache flushes or FUA
-/// writes at all.
+/// Counts of the commands a logical unit has been sent, by operation code. They show, for example, whether an
+/// initiator sends cache flushes or FUA writes at all.
 pub struct CommandStats {
     ops: [AtomicU64; 256],
     fua_writes: AtomicU64,
-    /// Commands that failed because the device was not ready.
     not_ready: AtomicU64,
     /// Commands that failed with a medium or hardware error.
     errors: AtomicU64,
@@ -111,48 +103,40 @@ pub struct CommandStats {
 impl Default for CommandStats {
     fn default() -> Self {
         CommandStats {
-            ops: std::array::from_fn(|_| AtomicU64::new(0)),
-            fua_writes: AtomicU64::new(0),
-            not_ready: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
+            ops: std::array::from_fn(|_| AtomicU64::default()),
+            fua_writes: AtomicU64::default(),
+            not_ready: AtomicU64::default(),
+            errors: AtomicU64::default(),
         }
     }
 }
 
 impl CommandStats {
     pub(crate) fn record(&self, cdb: &[u8; 16]) {
-        self.ops[cdb[0] as usize].fetch_add(1, Ordering::Relaxed);
-        // WRITE(10), WRITE(12) and WRITE(16) carry FUA in bit 3 of byte 1.
+        self.ops[cdb[0] as usize].fetch_add(1, Relaxed);
         if matches!(cdb[0], 0x2a | 0xaa | 0x8a) && cdb[1] & 0x08 != 0 {
-            self.fua_writes.fetch_add(1, Ordering::Relaxed);
+            self.fua_writes.fetch_add(1, Relaxed);
         }
     }
 
-    /// The nonzero counters, such as `WRITE(10) 300, SYNCHRONIZE CACHE(10)
-    /// 200, FUA writes 100`, or an empty string.
+    /// The counters above zero, such as `WRITE(10) 300, FUA writes 100`.
     pub fn summary(&self) -> String {
+        let ops = self.ops.iter().enumerate().map(|(op, n)| (op as u8, "", n));
+        let rest = [("FUA writes", &self.fua_writes), ("not ready", &self.not_ready), ("errors", &self.errors)];
         let mut parts = Vec::new();
-        for (op, n) in self.ops.iter().enumerate() {
-            let n = n.load(Ordering::Relaxed);
-            if n > 0 {
-                match op_name(op as u8) {
-                    Some(name) => parts.push(format!("{name} {n}")),
-                    None => parts.push(format!("opcode {op:#04x} {n}")),
-                }
-            }
-        }
-        for (name, n) in [("FUA writes", &self.fua_writes), ("not ready", &self.not_ready), ("errors", &self.errors)] {
-            let n = n.load(Ordering::Relaxed);
-            if n > 0 {
-                parts.push(format!("{name} {n}"));
+        for (op, name, n) in ops.chain(rest.map(|(name, n)| (0, name, n))) {
+            match (n.load(Relaxed), name) {
+                (0, _) => {}
+                (n, "") => parts.push(format!("{} {n}", op_name(op))),
+                (n, name) => parts.push(format!("{name} {n}")),
             }
         }
         parts.join(", ")
     }
 }
 
-fn op_name(op: u8) -> Option<&'static str> {
-    Some(match op {
+fn op_name(op: u8) -> String {
+    let name = match op {
         0x00 => "TEST UNIT READY",
         0x03 => "REQUEST SENSE",
         0x08 => "READ(6)",
@@ -183,10 +167,24 @@ fn op_name(op: u8) -> Option<&'static str> {
         0xaa => "WRITE(12)",
         0xae => "WRITE AND VERIFY(12)",
         0xaf => "VERIFY(12)",
-        _ => return None,
-    })
+        _ => return format!("opcode {op:#04x}"),
+    };
+    name.to_string()
 }
 
+pub fn be16(b: &[u8]) -> u16 {
+    u16::from_be_bytes([b[0], b[1]])
+}
+
+pub fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes(b[..4].try_into().unwrap())
+}
+
+pub fn be64(b: &[u8]) -> u64 {
+    u64::from_be_bytes(b[..8].try_into().unwrap())
+}
+
+/// The printable ASCII of `s`, cut or filled with spaces to N bytes.
 fn padded<const N: usize>(s: &str) -> [u8; N] {
     let mut out = [b' '; N];
     for (o, c) in out.iter_mut().zip(s.bytes().filter(|c| (0x20..0x7f).contains(c))) {
@@ -195,83 +193,44 @@ fn padded<const N: usize>(s: &str) -> [u8; N] {
     out
 }
 
-/// FNV-1a, used to derive a stable locally assigned NAA from the serial.
-fn fnv1a64(data: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in data {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-fn be16(b: &[u8]) -> u16 {
-    u16::from_be_bytes([b[0], b[1]])
-}
-
-fn be32(b: &[u8]) -> u32 {
-    u32::from_be_bytes(b[..4].try_into().unwrap())
-}
-
-fn be64(b: &[u8]) -> u64 {
-    u64::from_be_bytes(b[..8].try_into().unwrap())
-}
-
-/// Decoded READ/WRITE/VERIFY addressing.
+/// The fields that READ, WRITE, VERIFY, and WRITE AND VERIFY have in common.
 struct Rw {
     lba: u64,
     blocks: u32,
     fua: bool,
+    /// RDPROTECT, WRPROTECT or VRPROTECT. We report no protection information, so it must be 0.
+    protect: u8,
 }
 
-/// RDPROTECT, WRPROTECT or VRPROTECT of a 10, 12 or 16-byte CDB. We report
-/// no protection information support, so any non-zero value is invalid.
-fn protect_field(cdb: &[u8]) -> u8 {
-    match cdb[0] {
-        0x08 | 0x0a => 0, // 6-byte CDBs have no such field
-        _ => cdb[1] >> 5,
+impl Rw {
+    fn parse(cdb: &[u8]) -> Rw {
+        let (lba, blocks) = match cdb[0] {
+            0x08 | 0x0a => {
+                // A 21-bit LBA, and 0 means 256 blocks.
+                let blocks = if cdb[4] == 0 { 256 } else { cdb[4] as u32 };
+                return Rw { lba: be32(cdb) as u64 & 0x1f_ffff, blocks, fua: false, protect: 0 };
+            }
+            0x28 | 0x2a | 0x2e | 0x2f => (be32(&cdb[2..]) as u64, be16(&cdb[7..]) as u32),
+            0xa8 | 0xaa | 0xae | 0xaf => (be32(&cdb[2..]) as u64, be32(&cdb[6..])),
+            _ => (be64(&cdb[2..]), be32(&cdb[10..])),
+        };
+        Rw { lba, blocks, fua: cdb[1] & 0x08 != 0, protect: cdb[1] >> 5 }
     }
 }
 
-/// BYTCHK of VERIFY and WRITE AND VERIFY (SBC-3: 0 no data, 1 compare the
-/// whole range, 3 compare one block against every block in the range).
+/// BYTCHK of the VERIFY commands: 0 compares nothing, 1 the whole range, 3 one block with every block.
 fn bytchk(cdb: &[u8]) -> u8 {
     (cdb[1] >> 1) & 0x3
 }
 
-fn rw_fields(cdb: &[u8]) -> Option<Rw> {
-    let fua = cdb[1] & 0x08 != 0;
-    Some(match cdb[0] {
-        // 6-byte CDBs: 21-bit LBA, 0 blocks means 256.
-        0x08 | 0x0a => Rw {
-            lba: (((cdb[1] & 0x1f) as u64) << 16) | be16(&cdb[2..4]) as u64,
-            blocks: if cdb[4] == 0 { 256 } else { cdb[4] as u32 },
-            fua: false,
-        },
-        0x28 | 0x2a | 0x2e | 0x2f => Rw { lba: be32(&cdb[2..6]) as u64, blocks: be16(&cdb[7..9]) as u32, fua },
-        0xa8 | 0xaa | 0xae | 0xaf => Rw { lba: be32(&cdb[2..6]) as u64, blocks: be32(&cdb[6..10]), fua },
-        0x88 | 0x8a | 0x8e | 0x8f => Rw { lba: be64(&cdb[2..10]), blocks: be32(&cdb[10..14]), fua },
-        _ => return None,
-    })
-}
-
 impl LogicalUnit {
     pub fn new(dev: Arc<dyn BlockDevice>, id: &Identity) -> Self {
-        let h = fnv1a64(id.serial.as_bytes());
-        // NAA 3: locally assigned, 60 bits of our choosing.
-        let naa = ((3u64 << 60) | (h & 0x0fff_ffff_ffff_ffff)).to_be_bytes();
         LogicalUnit {
             dev,
-            vendor: padded(&id.vendor),
-            product: padded(&id.product),
-            revision: padded(&id.revision),
-            serial: id.serial.clone(),
-            naa,
+            id: id.clone(),
             max_transfer_blocks: 16384,
             optimal_transfer_blocks: 2048,
-            // 512 MiB per UNMAP at 512-byte blocks; initiators split larger
-            // ranges themselves.
-            max_unmap_blocks: 1024 * 1024,
+            max_unmap_blocks: 1 << 20,
             max_unmap_descriptors: 256,
             stats: CommandStats::default(),
         }
@@ -285,121 +244,101 @@ impl LogicalUnit {
         self.dev.block_size() as usize
     }
 
-    /// Bytes of Data-Out a write-type command expects according to its CDB,
-    /// or `None` for commands that take no Data-Out.
+    /// The bytes of Data-Out the CDB asks for; `None` for a command that takes none.
     pub fn expected_data_out(&self, cdb: &[u8]) -> Option<usize> {
+        let range = || Rw::parse(cdb).blocks as usize * self.block_size();
         match cdb[0] {
-            0x0a | 0x2a | 0xaa | 0x8a | 0x2e | 0xae | 0x8e => {
-                rw_fields(cdb).map(|rw| rw.blocks as usize * self.block_size())
-            }
+            0x0a | 0x2a | 0xaa | 0x8a | 0x2e | 0xae | 0x8e => Some(range()),
             0x2f | 0xaf | 0x8f => match bytchk(cdb) {
-                1 => rw_fields(cdb).map(|rw| rw.blocks as usize * self.block_size()),
+                1 => Some(range()),
                 3 => Some(self.block_size()),
                 _ => None,
             },
-            0x42 => Some(be16(&cdb[7..9]) as usize),
+            0x42 | 0x55 => Some(be16(&cdb[7..]) as usize),
             0x15 => Some(cdb[4] as usize),
-            0x55 => Some(be16(&cdb[7..9]) as usize),
             _ => None,
         }
     }
 
-    /// Executes a command addressed to `lun`. `dout` holds the Data-Out
-    /// buffer; any Data-In is written to `din` (which is cleared first).
+    /// Runs a command sent to `lun` with the Data-Out in `dout`; `din` becomes the Data-In.
     pub fn execute(&self, lun: Option<u16>, cdb: &[u8; 16], dout: &[u8], din: &mut AlignedBuf) -> Outcome {
         din.clear();
-        let op = cdb[0];
         self.stats.record(cdb);
-        if lun != Some(0) {
-            return match op {
-                0x12 => {
-                    // Peripheral qualifier 3: no logical unit here.
-                    let mut b = [0u8; 36];
-                    b[0] = 0x7f;
-                    b[2] = 0x06;
-                    b[3] = 0x02;
-                    b[4] = 31;
-                    let alloc = be16(&cdb[3..5]) as usize;
-                    din.extend_from_slice(&b[..alloc.min(b.len())]);
-                    Outcome::GOOD
-                }
-                0xa0 => self.finish(self.report_luns(cdb, din), din),
-                0x03 => self.finish(self.request_sense(cdb, din), din),
-                _ => Outcome::check(Sense::LUN_NOT_SUPPORTED),
-            };
-        }
-        let r = match op {
-            0x00 => Ok(()), // TEST UNIT READY
-            0x03 => self.request_sense(cdb, din),
-            0x12 => self.inquiry(cdb, din),
-            0x1a => self.mode_sense6(cdb, din),
-            0x5a => self.mode_sense10(cdb, din),
-            0x15 | 0x55 => Ok(()), // MODE SELECT: nothing is changeable; accept
-            0x1b | 0x1e => Ok(()), // START STOP UNIT, PREVENT ALLOW MEDIUM REMOVAL
-            0x25 => self.read_capacity10(din),
-            0x9e if cdb[1] & 0x1f == 0x10 => self.read_capacity16(cdb, din),
-            0x08 | 0x28 | 0xa8 | 0x88 => self.read(cdb, din),
-            0x0a | 0x2a | 0xaa | 0x8a | 0x2e | 0xae | 0x8e => self.write(cdb, dout),
-            0x2f | 0xaf | 0x8f => self.verify(cdb, dout),
-            0x35 | 0x91 => self.sync_cache(cdb),
-            0x42 => self.unmap(cdb, dout),
-            0xa0 => self.report_luns(cdb, din),
-            0x9e | 0xa3 => Err(Sense::INVALID_FIELD_IN_CDB), // unsupported service actions
-            _ => Err(Sense::INVALID_OPCODE),
-        };
-        self.finish(r, din)
-    }
-
-    fn finish(&self, r: Result<(), Sense>, din: &mut AlignedBuf) -> Outcome {
-        match r {
+        match self.dispatch(lun == Some(0), cdb, dout, din) {
             Ok(()) => Outcome::GOOD,
-            Err(s) => {
+            Err(sense) => {
                 din.clear();
-                Outcome::check(s)
+                Outcome::check(sense)
             }
         }
     }
 
-    /// The sense data for a failed device request: the failure the device
-    /// asked to report, or `default` (a medium error).
-    fn failed(&self, e: &io::Error, default: Sense, what: impl FnOnce() -> String) -> Sense {
-        match DeviceFailure::of(e) {
-            Some(f @ (DeviceFailure::NotReadyRetry | DeviceFailure::NotReady)) => {
-                // The device reports outages itself; one line per command
-                // would flood the log while one lasts.
-                self.stats.not_ready.fetch_add(1, Ordering::Relaxed);
-                crate::debug!("{} failed (not ready): {}", what(), e);
-                f.sense()
+    fn dispatch(&self, exists: bool, cdb: &[u8; 16], dout: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
+        // The reply, and the allocation length that cuts it.
+        let (reply, alloc) = match cdb[0] {
+            0x03 if cdb[1] & 0x01 != 0 => (vec![0x72, 0, 0, 0, 0, 0, 0, 0], cdb[4] as usize),
+            0x03 => (Sense::NO_SENSE.fixed().to_vec(), cdb[4] as usize),
+            0xa0 => {
+                let alloc = be32(&cdb[6..]) as usize;
+                if alloc < 16 {
+                    return Err(Sense::INVALID_FIELD_IN_CDB);
+                }
+                // An 8-byte list: LUN 0.
+                (vec![0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], alloc)
             }
-            Some(f) => {
-                self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                crate::warn!("{} failed: {}", what(), e);
-                f.sense()
+            0x12 if !exists => {
+                // Peripheral qualifier 3: no logical unit here.
+                let mut b = vec![0x7f, 0, 0x06, 0x02, 31];
+                b.resize(36, 0);
+                (b, be16(&cdb[3..]) as usize)
             }
-            None => {
-                self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                crate::warn!("{} failed: {}", what(), e);
-                default
+            _ if !exists => return Err(Sense::LUN_NOT_SUPPORTED),
+            0x12 => (self.inquiry(cdb)?, be16(&cdb[3..]) as usize),
+            0x1a => (self.mode_sense(cdb)?, cdb[4] as usize),
+            0x5a => (self.mode_sense(cdb)?, be16(&cdb[7..]) as usize),
+            0x25 => {
+                let last = self.dev.num_blocks().saturating_sub(1).min(0xffff_ffff) as u32;
+                ([last.to_be_bytes(), self.dev.block_size().to_be_bytes()].concat(), 8)
             }
-        }
+            0x9e if cdb[1] & 0x1f == 0x10 => (self.read_capacity16(), be32(&cdb[10..]) as usize),
+            // TEST UNIT READY, START STOP UNIT, PREVENT ALLOW MEDIUM REMOVAL, and MODE SELECT, which has
+            // nothing to change.
+            0x00 | 0x1b | 0x1e | 0x15 | 0x55 => return Ok(()),
+            0x08 | 0x28 | 0xa8 | 0x88 => return self.read(cdb, din),
+            0x0a | 0x2a | 0xaa | 0x8a | 0x2e | 0xae | 0x8e => return self.write(cdb, dout),
+            0x2f | 0xaf | 0x8f => return self.verify(cdb, dout),
+            0x35 | 0x91 => return self.sync_cache(cdb),
+            0x42 => return self.unmap(cdb, dout),
+            0x9e | 0xa3 => return Err(Sense::INVALID_FIELD_IN_CDB), // another service action
+            _ => return Err(Sense::INVALID_OPCODE),
+        };
+        din.extend_from_slice(&reply[..alloc.min(reply.len())]);
+        Ok(())
     }
 
-    /// The blocks a READ asks for, if the target may serve it straight from
-    /// the device's file ([`BlockDevice::direct`]): to LUN 0, asking for no
-    /// protection information, within the disk, at least one block and at
-    /// most `max_transfer_blocks`, with an Expected Data Transfer Length of
-    /// exactly its data. Any other command goes to
-    /// [`LogicalUnit::execute`], which answers it as it should.
+    /// Counts and logs a failed device request; returns the sense the device asks for, or `medium`.
+    fn failed(&self, e: &io::Error, medium: Sense, what: std::fmt::Arguments<'_>) -> Sense {
+        let failure = DeviceFailure::of(e);
+        if let Some(DeviceFailure::NotReadyRetry | DeviceFailure::NotReady) = failure {
+            // The device reports outages itself; a warning per command would flood the log.
+            self.stats.not_ready.fetch_add(1, Relaxed);
+            crate::debug!("{} failed (not ready): {}", what, e);
+        } else {
+            self.stats.errors.fetch_add(1, Relaxed);
+            crate::warn!("{} failed: {}", what, e);
+        }
+        failure.map_or(medium, DeviceFailure::sense)
+    }
+
+    /// The LBA and blocks of a READ that needs no error answer and whose Expected Data Transfer Length
+    /// `edtl` is exactly its data, so that it may bypass [`LogicalUnit::execute`].
     pub(crate) fn plain_read(&self, lun: Option<u16>, cdb: &[u8; 16], edtl: u32) -> Option<(u64, u32)> {
-        if lun != Some(0) || !matches!(cdb[0], 0x08 | 0x28 | 0xa8 | 0x88) || protect_field(cdb) != 0 {
+        if lun != Some(0) || !matches!(cdb[0], 0x08 | 0x28 | 0xa8 | 0x88) {
             return None;
         }
-        let rw = rw_fields(cdb)?;
-        if rw.blocks == 0 || rw.blocks > self.max_transfer_blocks || self.check_range(rw.lba, rw.blocks as u64).is_err()
-        {
-            return None;
-        }
-        (rw.blocks as u64 * self.block_size() as u64 == edtl as u64).then_some((rw.lba, rw.blocks))
+        let rw = self.checked_rw(cdb, false).ok()?;
+        let bytes = rw.blocks as u64 * self.block_size() as u64;
+        (rw.blocks > 0 && bytes == edtl as u64).then_some((rw.lba, rw.blocks))
     }
 
     fn check_range(&self, lba: u64, blocks: u64) -> Result<(), Sense> {
@@ -409,98 +348,80 @@ impl LogicalUnit {
         }
     }
 
-    fn read(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
-        let rw = rw_fields(cdb).ok_or(Sense::INVALID_OPCODE)?;
-        if protect_field(cdb) != 0 {
+    fn checked_rw(&self, cdb: &[u8], writes: bool) -> Result<Rw, Sense> {
+        let rw = Rw::parse(cdb);
+        if rw.protect != 0 {
             return Err(Sense::INVALID_FIELD_IN_CDB);
         }
         self.check_range(rw.lba, rw.blocks as u64)?;
-        if rw.blocks > self.max_transfer_blocks {
-            return Err(Sense::INVALID_FIELD_IN_CDB);
-        }
-        if rw.blocks == 0 {
-            return Ok(());
-        }
-        // No need to zero the buffer: the device fills all of it, and a
-        // failed read sends none of it.
-        din.set_len(rw.blocks as usize * self.block_size());
-        self.dev.read(rw.lba, din).map_err(|e| {
-            self.failed(&e, Sense::UNRECOVERED_READ_ERROR, || format!("read of {} blocks at {}", rw.blocks, rw.lba))
-        })
-    }
-
-    /// WRITE and WRITE AND VERIFY. If the transport delivered less Data-Out
-    /// than the CDB asks for (an iSCSI Expected Data Transfer Length below
-    /// the CDB's length), only the whole blocks received are written and the
-    /// transport reports the rest as an overflow residual, as SAM and RFC
-    /// 7143 (11.4.5.1) describe.
-    fn write(&self, cdb: &[u8], dout: &[u8]) -> Result<(), Sense> {
-        let rw = rw_fields(cdb).ok_or(Sense::INVALID_OPCODE)?;
-        if protect_field(cdb) != 0 {
-            return Err(Sense::INVALID_FIELD_IN_CDB);
-        }
-        self.check_range(rw.lba, rw.blocks as u64)?;
-        if self.dev.read_only() {
+        if writes && self.dev.read_only() {
             return Err(Sense::WRITE_PROTECTED);
         }
         if rw.blocks > self.max_transfer_blocks {
             return Err(Sense::INVALID_FIELD_IN_CDB);
         }
+        Ok(rw)
+    }
+
+    fn read(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
+        let Rw { lba, blocks, .. } = self.checked_rw(cdb, false)?;
+        if blocks == 0 {
+            return Ok(());
+        }
+        // Not zeroed: the device fills all of it, and a failed read sends none of it.
+        din.set_len(blocks as usize * self.block_size());
+        self.dev.read(lba, din).map_err(|e| {
+            self.failed(&e, Sense::UNRECOVERED_READ_ERROR, format_args!("read of {blocks} blocks at {lba}"))
+        })
+    }
+
+    /// If the transport delivered less than the CDB asks for, writes the whole blocks received; the
+    /// transport reports the rest as a residual overflow (RFC 7143, 11.4.5.1).
+    fn write(&self, cdb: &[u8], dout: &[u8]) -> Result<(), Sense> {
+        let Rw { lba, blocks, fua, .. } = self.checked_rw(cdb, true)?;
         let bs = self.block_size();
-        let blocks = (rw.blocks as usize).min(dout.len() / bs);
+        let blocks = (blocks as usize).min(dout.len() / bs);
         if blocks == 0 {
             return Ok(());
         }
         self.dev
-            .write(rw.lba, &dout[..blocks * bs], rw.fua)
-            .map_err(|e| self.failed(&e, Sense::WRITE_ERROR, || format!("write of {blocks} blocks at {}", rw.lba)))
+            .write(lba, &dout[..blocks * bs], fua)
+            .map_err(|e| self.failed(&e, Sense::WRITE_ERROR, format_args!("write of {blocks} blocks at {lba}")))
     }
 
     fn verify(&self, cdb: &[u8], dout: &[u8]) -> Result<(), Sense> {
-        let rw = rw_fields(cdb).ok_or(Sense::INVALID_OPCODE)?;
-        if protect_field(cdb) != 0 {
-            return Err(Sense::INVALID_FIELD_IN_CDB);
-        }
-        self.check_range(rw.lba, rw.blocks as u64)?;
-        if rw.blocks > self.max_transfer_blocks {
-            return Err(Sense::INVALID_FIELD_IN_CDB);
-        }
+        let Rw { lba, blocks, .. } = self.checked_rw(cdb, false)?;
         let bs = self.block_size();
         let check = bytchk(cdb);
-        // As for writes, compare only the whole blocks the transport delivered.
+        // As for writes, only the whole blocks received are compared.
         let blocks = match check {
-            0 => return Ok(()), // nothing to compare; the medium is fine
-            1 => (rw.blocks as usize).min(dout.len() / bs),
-            3 if dout.len() >= bs => rw.blocks as usize,
-            3 => 0,
+            0 => 0,
+            1 => (blocks as usize).min(dout.len() / bs),
+            3 if dout.len() < bs => 0,
+            3 => blocks as usize,
             _ => return Err(Sense::INVALID_FIELD_IN_CDB),
         };
         if blocks == 0 {
             return Ok(());
         }
-        let mut cur = vec![0u8; blocks * bs];
-        self.dev.read(rw.lba, &mut cur).map_err(|e| {
-            self.failed(&e, Sense::UNRECOVERED_READ_ERROR, || format!("verify of {blocks} blocks at {}", rw.lba))
+        let mut stored = vec![0; blocks * bs];
+        self.dev.read(lba, &mut stored).map_err(|e| {
+            self.failed(&e, Sense::UNRECOVERED_READ_ERROR, format_args!("verify of {blocks} blocks at {lba}"))
         })?;
         let same = match check {
-            1 => cur[..] == dout[..blocks * bs],
-            _ => cur.chunks_exact(bs).all(|b| b == &dout[..bs]),
+            1 => stored[..] == dout[..stored.len()],
+            _ => stored.chunks_exact(bs).all(|b| b == &dout[..bs]),
         };
-        if same {
-            Ok(())
-        } else {
-            Err(Sense::MISCOMPARE_DURING_VERIFY)
-        }
+        same.then_some(()).ok_or(Sense::MISCOMPARE_DURING_VERIFY)
     }
 
     fn sync_cache(&self, cdb: &[u8]) -> Result<(), Sense> {
-        let (lba, blocks) = if cdb[0] == 0x35 {
-            (be32(&cdb[2..6]) as u64, be16(&cdb[7..9]) as u64)
-        } else {
-            (be64(&cdb[2..10]), be32(&cdb[10..14]) as u64)
+        let (lba, blocks) = match cdb[0] {
+            0x35 => (be32(&cdb[2..]) as u64, be16(&cdb[7..]) as u64),
+            _ => (be64(&cdb[2..]), be32(&cdb[10..]) as u64),
         };
         self.check_range(lba, blocks)?;
-        self.dev.flush().map_err(|e| self.failed(&e, Sense::WRITE_ERROR, || "flush".to_string()))
+        self.dev.flush().map_err(|e| self.failed(&e, Sense::WRITE_ERROR, format_args!("flush")))
     }
 
     fn unmap(&self, cdb: &[u8], dout: &[u8]) -> Result<(), Sense> {
@@ -510,296 +431,172 @@ impl LogicalUnit {
         if self.dev.read_only() {
             return Err(Sense::WRITE_PROTECTED);
         }
-        let plen = be16(&cdb[7..9]) as usize;
-        if plen == 0 {
+        let len = be16(&cdb[7..]) as usize;
+        if len == 0 {
             return Ok(());
         }
-        if plen < 8 || dout.len() < plen {
+        if len < 8 || dout.len() < len {
             return Err(Sense::PARAMETER_LIST_LENGTH_ERROR);
         }
-        let p = &dout[..plen];
-        let bd_len = (be16(&p[2..4]) as usize).min(plen - 8);
-        let count = bd_len / 16;
-        if count as u32 > self.max_unmap_descriptors {
+        let list = &dout[8..len];
+        let list = &list[..list.len().min(be16(&dout[2..]) as usize)];
+        if list.len() / 16 > self.max_unmap_descriptors as usize {
             return Err(Sense::INVALID_FIELD_IN_PARAMETER_LIST);
         }
-        let descs: Vec<(u64, u64)> = (0..count)
-            .map(|i| {
-                let d = &p[8 + 16 * i..8 + 16 * (i + 1)];
-                (be64(&d[0..8]), be32(&d[8..12]) as u64)
-            })
-            .collect();
-        for &(lba, n) in &descs {
-            self.check_range(lba, n)?;
-            if n > self.max_unmap_blocks as u64 {
+        let ranges = || list.chunks_exact(16).map(|d| (be64(d), be32(&d[8..]) as u64));
+        // Nothing is unmapped unless every range is valid.
+        for (lba, blocks) in ranges() {
+            self.check_range(lba, blocks)?;
+            if blocks > self.max_unmap_blocks as u64 {
                 return Err(Sense::INVALID_FIELD_IN_PARAMETER_LIST);
             }
         }
-        for &(lba, n) in &descs {
-            if n > 0 {
-                self.dev
-                    .unmap(lba, n)
-                    .map_err(|e| self.failed(&e, Sense::WRITE_ERROR, || format!("unmap of {n} blocks at {lba}")))?;
-            }
+        for (lba, blocks) in ranges().filter(|r| r.1 > 0) {
+            self.dev
+                .unmap(lba, blocks)
+                .map_err(|e| self.failed(&e, Sense::WRITE_ERROR, format_args!("unmap of {blocks} blocks at {lba}")))?;
         }
         Ok(())
     }
 
-    fn report_luns(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
-        let alloc = be32(&cdb[6..10]) as usize;
-        if alloc < 16 {
-            return Err(Sense::INVALID_FIELD_IN_CDB);
-        }
-        let mut b = [0u8; 16];
-        b[3] = 8; // one LUN, number 0
-        din.extend_from_slice(&b[..alloc.min(16)]);
-        Ok(())
-    }
-
-    fn request_sense(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
-        let alloc = cdb[4] as usize;
-        if cdb[1] & 0x01 != 0 {
-            // Descriptor format, no descriptors.
-            let b = [0x72u8, 0, 0, 0, 0, 0, 0, 0];
-            din.extend_from_slice(&b[..alloc.min(b.len())]);
-        } else {
-            let b = Sense::NO_SENSE.fixed();
-            din.extend_from_slice(&b[..alloc.min(b.len())]);
-        }
-        Ok(())
-    }
-
-    fn read_capacity10(&self, din: &mut AlignedBuf) -> Result<(), Sense> {
-        let last = self.dev.num_blocks().saturating_sub(1).min(0xffff_ffff) as u32;
-        din.extend_from_slice(&last.to_be_bytes());
-        din.extend_from_slice(&self.dev.block_size().to_be_bytes());
-        Ok(())
-    }
-
-    fn read_capacity16(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
-        let alloc = be32(&cdb[10..14]) as usize;
-        let mut b = [0u8; 32];
-        b[0..8].copy_from_slice(&self.dev.num_blocks().saturating_sub(1).to_be_bytes());
+    fn read_capacity16(&self) -> Vec<u8> {
+        let mut b = vec![0; 32];
+        b[..8].copy_from_slice(&self.dev.num_blocks().saturating_sub(1).to_be_bytes());
         b[8..12].copy_from_slice(&self.dev.block_size().to_be_bytes());
         b[13] = self.dev.physical_exponent() & 0x0f;
-        if self.dev.supports_unmap() {
-            b[14] |= 0x80; // LBPME
-            if self.dev.unmap_reads_zero() {
-                b[14] |= 0x40; // LBPRZ
-            }
-        }
-        din.extend_from_slice(&b[..alloc.min(b.len())]);
-        Ok(())
+        // LBPME and LBPRZ.
+        b[14] = match (self.dev.supports_unmap(), self.dev.unmap_reads_zero()) {
+            (false, _) => 0,
+            (true, zeros) => 0x80 | (zeros as u8) << 6,
+        };
+        b
     }
 
-    fn inquiry(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
-        let evpd = cdb[1] & 0x01 != 0;
-        let page = cdb[2];
-        let alloc = be16(&cdb[3..5]) as usize;
-        if cdb[1] & 0x02 != 0 {
-            return Err(Sense::INVALID_FIELD_IN_CDB); // CMDDT is obsolete
+    fn inquiry(&self, cdb: &[u8]) -> Result<Vec<u8>, Sense> {
+        // Byte 1: EVPD in bit 0, the obsolete CMDDT in bit 1.
+        match (cdb[1] & 0x03, cdb[2]) {
+            (0, 0) => Ok(self.standard_inquiry()),
+            (1, page) => self.vital_product_data(page),
+            _ => Err(Sense::INVALID_FIELD_IN_CDB),
         }
-        let mut b = Vec::with_capacity(96);
-        if !evpd {
-            if page != 0 {
-                return Err(Sense::INVALID_FIELD_IN_CDB);
-            }
-            self.standard_inquiry(&mut b);
-        } else {
-            match page {
-                0x00 => b.extend_from_slice(&[0, 0x00, 0, 6, 0x00, 0x80, 0x83, 0xb0, 0xb1, 0xb2]),
-                0x80 => {
-                    b.extend_from_slice(&[0, 0x80, 0, self.serial.len() as u8]);
-                    b.extend_from_slice(self.serial.as_bytes());
-                }
-                0x83 => self.device_identification(&mut b),
-                0xb0 => self.block_limits(&mut b),
-                0xb1 => {
-                    b.resize(64, 0);
-                    b[1] = 0xb1;
-                    b[3] = 0x3c;
-                    b[4..6].copy_from_slice(&1u16.to_be_bytes()); // non-rotating medium
-                }
-                0xb2 => {
-                    b.resize(8, 0);
-                    b[1] = 0xb2;
-                    b[3] = 4;
-                    if self.dev.supports_unmap() {
-                        b[5] = 0x80; // LBPU
-                        if self.dev.unmap_reads_zero() {
-                            b[5] |= 0x04; // LBPRZ
-                        }
-                        b[6] = 0x02; // thin provisioned
-                    }
-                }
-                _ => return Err(Sense::INVALID_FIELD_IN_CDB),
-            }
-        }
-        b.truncate(alloc);
-        din.extend_from_slice(&b);
-        Ok(())
     }
 
-    fn standard_inquiry(&self, b: &mut Vec<u8>) {
-        b.resize(74, 0);
-        b[0] = 0x00; // connected, direct-access block device
-        b[1] = 0x00; // not removable
-        b[2] = 0x06; // SPC-4
-        b[3] = 0x12; // HiSup, response data format 2
-        b[4] = (74 - 5) as u8;
-        b[7] = 0x02; // CmdQue
-        b[8..16].copy_from_slice(&self.vendor);
-        b[16..32].copy_from_slice(&self.product);
-        b[32..36].copy_from_slice(&self.revision);
+    fn standard_inquiry(&self) -> Vec<u8> {
+        // A fixed disk, SPC-4, HiSup, response data format 2, additional length, CmdQue.
+        let mut b = vec![0, 0, 0x06, 0x12, 74 - 5, 0, 0, 0x02];
+        b.extend_from_slice(&padded::<8>(&self.id.vendor));
+        b.extend_from_slice(&padded::<16>(&self.id.product));
+        b.extend_from_slice(&padded::<4>(&self.id.revision));
+        b.resize(58, 0);
         // Version descriptors: SAM-5, iSCSI, SPC-4, SBC-3.
-        for (i, v) in [0x00a0u16, 0x0960, 0x0460, 0x04c0].iter().enumerate() {
-            b[58 + 2 * i..60 + 2 * i].copy_from_slice(&v.to_be_bytes());
-        }
+        b.extend_from_slice(&[0x00, 0xa0, 0x09, 0x60, 0x04, 0x60, 0x04, 0xc0]);
+        b.resize(74, 0);
+        b
     }
 
-    fn device_identification(&self, b: &mut Vec<u8>) {
-        b.extend_from_slice(&[0, 0x83, 0, 0]);
-        // NAA, binary, associated with the logical unit.
-        b.extend_from_slice(&[0x01, 0x03, 0x00, 0x08]);
-        b.extend_from_slice(&self.naa);
-        // T10 vendor ID, ASCII: vendor followed by the serial number.
-        let t10_len = 8 + self.serial.len();
-        b.extend_from_slice(&[0x02, 0x01, 0x00, t10_len as u8]);
-        b.extend_from_slice(&self.vendor);
-        b.extend_from_slice(self.serial.as_bytes());
-        // Relative target port 1, iSCSI protocol.
-        b.extend_from_slice(&[0x51, 0x94, 0x00, 0x04, 0, 0, 0, 1]);
-        let len = (b.len() - 4) as u16;
-        b[2..4].copy_from_slice(&len.to_be_bytes());
-    }
-
-    fn block_limits(&self, b: &mut Vec<u8>) {
-        let gran = 1u32 << self.dev.physical_exponent();
-        b.resize(64, 0);
-        b[1] = 0xb0;
-        b[3] = 0x3c;
-        b[6..8].copy_from_slice(&(gran as u16).to_be_bytes());
-        b[8..12].copy_from_slice(&self.max_transfer_blocks.to_be_bytes());
-        b[12..16].copy_from_slice(&self.optimal_transfer_blocks.to_be_bytes());
-        if self.dev.supports_unmap() {
-            b[20..24].copy_from_slice(&self.max_unmap_blocks.to_be_bytes());
-            b[24..28].copy_from_slice(&self.max_unmap_descriptors.to_be_bytes());
-            b[28..32].copy_from_slice(&self.dev.optimal_unmap_blocks().max(1).to_be_bytes());
-            // UGAVALID, unmap granularity alignment 0: granules start at
-            // LBA 0.
-            b[32] = 0x80;
-        }
-    }
-
-    /// Mode pages for MODE SENSE. `pc`: 0 current, 1 changeable, 2 default.
-    fn mode_pages(&self, pc: u8, page: u8, subpage: u8, out: &mut Vec<u8>) -> Result<(), Sense> {
-        if pc == 3 {
-            return Err(Sense::SAVING_PARAMETERS_NOT_SUPPORTED);
-        }
-        if subpage != 0 && !(page == 0x3f && subpage == 0xff) {
-            return Err(Sense::INVALID_FIELD_IN_CDB);
-        }
-        let changeable = pc == 1;
-        let caching = |out: &mut Vec<u8>| {
-            let mut p = [0u8; 20];
-            p[0] = 0x08;
-            p[1] = 0x12;
-            if !changeable {
-                p[2] = 0x04; // WCE: writes are cached until SYNCHRONIZE CACHE
-            }
-            out.extend_from_slice(&p);
-        };
-        let control = |out: &mut Vec<u8>| {
-            let mut p = [0u8; 12];
-            p[0] = 0x0a;
-            p[1] = 0x0a;
-            if !changeable {
-                p[3] = 0x10; // unrestricted reordering allowed
-                p[8] = 0xff; // busy timeout: unlimited
-                p[9] = 0xff;
-            }
-            out.extend_from_slice(&p);
-        };
-        let informational = |out: &mut Vec<u8>| {
-            let mut p = [0u8; 12];
-            p[0] = 0x1c;
-            p[1] = 0x0a;
-            out.extend_from_slice(&p);
-        };
+    fn vital_product_data(&self, page: u8) -> Result<Vec<u8>, Sense> {
+        let serial = self.id.serial.as_bytes();
+        let unmap = self.dev.supports_unmap();
+        let mut b = vec![0, page, 0, 0];
         match page {
-            0x08 => caching(out),
-            0x0a => control(out),
-            0x1c => informational(out),
-            0x3f => {
-                caching(out);
-                control(out);
-                informational(out);
+            0x00 => b.extend_from_slice(&[0x00, 0x80, 0x83, 0xb0, 0xb1, 0xb2]),
+            0x80 => b.extend_from_slice(serial),
+            0x83 => {
+                // FNV-1a of the serial gives the 60 bits of a locally assigned NAA (type 3).
+                let hash = serial
+                    .iter()
+                    .fold(0xcbf2_9ce4_8422_2325, |h: u64, &c| (h ^ c as u64).wrapping_mul(0x0000_0100_0000_01b3));
+                b.extend_from_slice(&[0x01, 0x03, 0x00, 0x08]);
+                b.extend_from_slice(&(3 << 60 | hash & (u64::MAX >> 4)).to_be_bytes());
+                b.extend_from_slice(&[0x02, 0x01, 0x00, (8 + serial.len()) as u8]);
+                b.extend_from_slice(&padded::<8>(&self.id.vendor));
+                b.extend_from_slice(serial);
+                b.extend_from_slice(&[0x51, 0x94, 0x00, 0x04, 0, 0, 0, 1]);
+                b[2] = ((b.len() - 4) >> 8) as u8;
             }
+            0xb0 => {
+                b.resize(64, 0);
+                let granularity = 1u32 << self.dev.physical_exponent();
+                b[6..8].copy_from_slice(&(granularity as u16).to_be_bytes());
+                b[8..12].copy_from_slice(&self.max_transfer_blocks.to_be_bytes());
+                b[12..16].copy_from_slice(&self.optimal_transfer_blocks.to_be_bytes());
+                if unmap {
+                    b[20..24].copy_from_slice(&self.max_unmap_blocks.to_be_bytes());
+                    b[24..28].copy_from_slice(&self.max_unmap_descriptors.to_be_bytes());
+                    b[28..32].copy_from_slice(&self.dev.optimal_unmap_blocks().max(1).to_be_bytes());
+                    b[32] = 0x80; // UGAVALID: granules start at LBA 0
+                }
+            }
+            0xb1 => {
+                b.resize(64, 0);
+                b[5] = 1; // non-rotating medium
+            }
+            0xb2 if unmap => {
+                // LBPU, LBPRZ, and thin provisioned.
+                b.extend_from_slice(&[0, 0x80 | (self.dev.unmap_reads_zero() as u8) << 2, 0x02, 0]);
+            }
+            0xb2 => b.resize(8, 0),
             _ => return Err(Sense::INVALID_FIELD_IN_CDB),
         }
-        Ok(())
+        b[3] = (b.len() - 4) as u8;
+        Ok(b)
     }
 
-    fn device_specific(&self) -> u8 {
-        let mut d = 0x10; // DPOFUA
-        if self.dev.read_only() {
-            d |= 0x80;
+    /// MODE SENSE(6) and (10): a header, a block descriptor unless DBD is set, and the pages.
+    fn mode_sense(&self, cdb: &[u8]) -> Result<Vec<u8>, Sense> {
+        const PAGES: [&[u8]; 3] = [
+            // Caching, with WCE: writes are cached until SYNCHRONIZE CACHE.
+            &[0x08, 0x12, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            // Control: unrestricted reordering, unlimited busy timeout.
+            &[0x0a, 0x0a, 0, 0x10, 0, 0, 0, 0, 0xff, 0xff, 0, 0],
+            // Informational exceptions.
+            &[0x1c, 0x0a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        // Page control: 0 current, 1 changeable, 2 default, 3 saved values.
+        let (control, page) = (cdb[2] >> 6, cdb[2] & 0x3f);
+        if control == 3 {
+            return Err(Sense::SAVING_PARAMETERS_NOT_SUPPORTED);
         }
-        d
-    }
-
-    fn mode_sense6(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
-        let dbd = cdb[1] & 0x08 != 0;
-        let (pc, page, sub, alloc) = (cdb[2] >> 6, cdb[2] & 0x3f, cdb[3], cdb[4] as usize);
-        let mut pages = Vec::new();
-        self.mode_pages(pc, page, sub, &mut pages)?;
-        let mut out = vec![0u8; 4];
-        out[2] = self.device_specific();
-        if !dbd {
-            out[3] = 8;
-            let blocks = self.dev.num_blocks().min(0xff_ffff) as u32;
-            out.push(0);
-            out.extend_from_slice(&blocks.to_be_bytes()[1..]);
-            out.push(0);
-            out.extend_from_slice(&self.dev.block_size().to_be_bytes()[1..]);
+        if !(cdb[3] == 0 || page == 0x3f && cdb[3] == 0xff) {
+            return Err(Sense::INVALID_FIELD_IN_CDB);
         }
-        out.extend_from_slice(&pages);
-        out[0] = (out.len() - 1).min(255) as u8;
-        out.truncate(alloc);
-        din.extend_from_slice(&out);
-        Ok(())
-    }
 
-    fn mode_sense10(&self, cdb: &[u8], din: &mut AlignedBuf) -> Result<(), Sense> {
-        let llbaa = cdb[1] & 0x10 != 0;
-        let dbd = cdb[1] & 0x08 != 0;
-        let (pc, page, sub) = (cdb[2] >> 6, cdb[2] & 0x3f, cdb[3]);
-        let alloc = be16(&cdb[7..9]) as usize;
-        let mut pages = Vec::new();
-        self.mode_pages(pc, page, sub, &mut pages)?;
-        let mut out = vec![0u8; 8];
-        out[3] = self.device_specific();
-        if !dbd {
-            if llbaa {
-                out[4] = 0x01; // LONGLBA
-                out[7] = 16;
-                out.extend_from_slice(&self.dev.num_blocks().to_be_bytes());
-                out.extend_from_slice(&[0, 0, 0, 0]);
-                out.extend_from_slice(&self.dev.block_size().to_be_bytes());
+        let ten = cdb[0] == 0x5a;
+        let header = if ten { 8 } else { 4 };
+        let mut b = vec![0; header];
+        // DPOFUA, and WP.
+        b[header / 4 + 1] = 0x10 | (self.dev.read_only() as u8) << 7;
+        if cdb[1] & 0x08 == 0 {
+            let (blocks, bs) = (self.dev.num_blocks(), self.dev.block_size().to_be_bytes());
+            if ten && cdb[1] & 0x10 != 0 {
+                b[4] = 0x01; // LONGLBA, as LLBAA allows
+                b.extend_from_slice(&blocks.to_be_bytes());
+                b.extend_from_slice(&[0; 4]);
+                b.extend_from_slice(&bs);
             } else {
-                out[7] = 8;
-                let blocks = self.dev.num_blocks().min(0xffff_ffff) as u32;
-                out.extend_from_slice(&blocks.to_be_bytes());
-                out.push(0);
-                out.extend_from_slice(&self.dev.block_size().to_be_bytes()[1..]);
+                let most = if ten { 0xffff_ffff } else { 0xff_ffff };
+                b.extend_from_slice(&(blocks.min(most) as u32).to_be_bytes());
+                b.push(0);
+                b.extend_from_slice(&bs[1..]);
             }
+            b[header - 1] = (b.len() - header) as u8;
         }
-        out.extend_from_slice(&pages);
-        let len = (out.len() - 2) as u16;
-        out[0..2].copy_from_slice(&len.to_be_bytes());
-        out.truncate(alloc);
-        din.extend_from_slice(&out);
-        Ok(())
+
+        let before = b.len();
+        for p in PAGES.iter().filter(|p| page == 0x3f || page == p[0]) {
+            b.extend_from_slice(&p[..2]);
+            // Nothing is changeable.
+            b.extend(p[2..].iter().map(|v| if control == 1 { 0 } else { *v }));
+        }
+        if b.len() == before {
+            return Err(Sense::INVALID_FIELD_IN_CDB);
+        }
+        if ten {
+            b[1] = (b.len() - 2) as u8;
+        } else {
+            b[0] = (b.len() - 1) as u8;
+        }
+        Ok(b)
     }
 }
 

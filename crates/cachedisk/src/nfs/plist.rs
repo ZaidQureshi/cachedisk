@@ -1,5 +1,4 @@
-//! Just enough of Apple's XML property lists to read what `hdiutil info
-//! -plist` and `diskutil list -plist` print.
+//! As much of Apple's XML property lists as `hdiutil info -plist` and `diskutil list -plist` print.
 
 use std::collections::BTreeMap;
 
@@ -29,6 +28,7 @@ impl Value {
         }
     }
 
+    /// Empty for other values.
     pub fn array(&self) -> &[Value] {
         match self {
             Value::Array(a) => a,
@@ -44,177 +44,134 @@ impl Value {
         }
     }
 
-    /// Every value under `key`, at any depth, in document order.
+    /// Adds every value under `key` to `out`, at any depth.
     pub fn find_all<'a>(&'a self, key: &str, out: &mut Vec<&'a Value>) {
-        match self {
-            Value::Dict(d) => {
-                for (k, v) in d {
-                    if k == key {
-                        out.push(v);
-                    }
-                    v.find_all(key, out);
+        if let Value::Dict(d) = self {
+            for (k, v) in d {
+                if k == key {
+                    out.push(v);
                 }
+                v.find_all(key, out);
             }
-            Value::Array(a) => a.iter().for_each(|v| v.find_all(key, out)),
-            _ => {}
+        }
+        for v in self.array() {
+            v.find_all(key, out);
         }
     }
 }
 
-/// Parses a property list; `None` if it is not one this reads.
+/// `None` if the text is not a property list, or one that this does not read.
 pub(crate) fn parse(text: &str) -> Option<Value> {
-    let mut p = Parser { s: text, at: 0 };
-    p.skip_to("<plist")?;
-    p.skip_to(">")?;
+    let mut p = Parser(text);
+    p.until("<plist")?;
+    p.until(">")?;
     p.value()
 }
 
-struct Parser<'a> {
-    s: &'a str,
-    at: usize,
-}
+/// Holds the text that is still to be read.
+struct Parser<'a>(&'a str);
 
 impl<'a> Parser<'a> {
-    fn rest(&self) -> &'a str {
-        &self.s[self.at..]
-    }
-
-    /// Moves past the next `pat`.
-    fn skip_to(&mut self, pat: &str) -> Option<()> {
-        let i = self.rest().find(pat)?;
-        self.at += i + pat.len();
-        Some(())
+    /// The text before the next `end`; goes on after that.
+    fn until(&mut self, end: &str) -> Option<&'a str> {
+        let (text, rest) = self.0.split_once(end)?;
+        self.0 = rest;
+        Some(text)
     }
 
     fn skip_space_and_comments(&mut self) {
-        loop {
-            let r = self.rest();
-            let t = r.trim_start();
-            self.at += r.len() - t.len();
-            if t.starts_with("<!--") {
-                if self.skip_to("-->").is_none() {
-                    self.at = self.s.len();
-                }
-            } else {
-                return;
+        self.0 = self.0.trim_start();
+        while self.0.starts_with("<!--") {
+            if self.until("-->").is_none() {
+                self.0 = "";
             }
+            self.0 = self.0.trim_start();
         }
     }
 
-    /// The next tag: its name and whether it closes itself (`<true/>`).
-    fn open_tag(&mut self) -> Option<(&'a str, bool)> {
+    /// The name of the next tag, and whether it closes itself.
+    fn open(&mut self) -> Option<(&'a str, bool)> {
         self.skip_space_and_comments();
-        let r = self.rest();
-        if !r.starts_with('<') || r.starts_with("</") {
+        if !self.0.starts_with('<') || self.0.starts_with("</") {
             return None;
         }
-        let end = r.find('>')?;
-        let inner = &r[1..end];
-        self.at += end + 1;
-        let empty = inner.ends_with('/');
-        let name = inner.trim_end_matches('/').split_whitespace().next()?;
-        Some((name, empty))
+        let tag = &self.until(">")?[1..];
+        Some((tag.trim_end_matches('/').split_whitespace().next()?, tag.ends_with('/')))
     }
 
-    /// Text up to `</name>`, unescaped, and past that tag.
-    fn text_until_close(&mut self, name: &str) -> Option<String> {
-        let close = format!("</{name}>");
-        let i = self.rest().find(&close)?;
-        let raw = &self.rest()[..i];
-        self.at += i + close.len();
-        Some(unescape(raw))
-    }
-
-    /// Whether `</name>` comes next (and moves past it if so).
-    fn close_tag(&mut self, name: &str) -> bool {
+    /// Goes past `</name>` if that is next.
+    fn close(&mut self, name: &str) -> bool {
         self.skip_space_and_comments();
-        let close = format!("</{name}>");
-        if self.rest().starts_with(&close) {
-            self.at += close.len();
-            true
-        } else {
-            false
-        }
+        let rest = self.0.strip_prefix("</").and_then(|r| r.strip_prefix(name)?.strip_prefix('>'));
+        self.0 = rest.unwrap_or(self.0);
+        rest.is_some()
+    }
+
+    /// What an open element without children holds.
+    fn text(&mut self, name: &str) -> Option<String> {
+        self.until(&format!("</{name}>")).map(unescape)
     }
 
     fn value(&mut self) -> Option<Value> {
-        let (name, empty) = self.open_tag()?;
+        let (name, empty) = self.open()?;
         Some(match name {
             "dict" => {
                 let mut d = BTreeMap::new();
-                if !empty {
-                    while !self.close_tag("dict") {
-                        let (k, _) = self.open_tag()?;
-                        if k != "key" {
-                            return None;
-                        }
-                        let key = self.text_until_close("key")?;
-                        let v = self.value()?;
-                        d.insert(key, v);
+                while !empty && !self.close(name) {
+                    if self.open()?.0 != "key" {
+                        return None;
                     }
+                    d.insert(self.text("key")?, self.value()?);
                 }
                 Value::Dict(d)
             }
             "array" => {
                 let mut a = Vec::new();
-                if !empty {
-                    while !self.close_tag("array") {
-                        a.push(self.value()?);
-                    }
+                while !empty && !self.close(name) {
+                    a.push(self.value()?);
                 }
                 Value::Array(a)
             }
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
-            "string" if empty => Value::String(String::new()),
-            _ if empty => Value::Other(String::new()),
-            "string" => Value::String(self.text_until_close("string")?),
-            "integer" => {
-                let t = self.text_until_close("integer")?;
-                Value::Integer(t.trim().parse().ok()?)
-            }
-            other => {
-                let other = other.to_string();
-                Value::Other(self.text_until_close(&other)?)
+            "true" | "false" => Value::Bool(name == "true"),
+            _ => {
+                let text = if empty { String::new() } else { self.text(name)? };
+                match name {
+                    "string" => Value::String(text),
+                    "integer" if !empty => Value::Integer(text.trim().parse().ok()?),
+                    _ => Value::Other(text),
+                }
             }
         })
     }
 }
 
 fn unescape(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_string();
-    }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(i) = rest.find('&') {
-        out.push_str(&rest[..i]);
-        rest = &rest[i..];
-        let Some(end) = rest.find(';') else { break };
-        let ent = &rest[1..end];
-        let c = match ent {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ if ent.starts_with("#x") => u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32),
-            _ if ent.starts_with('#') => ent[1..].parse().ok().and_then(char::from_u32),
-            _ => None,
-        };
-        match c {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
+    while let Some((before, after)) = rest.split_once('&') {
+        out += before;
+        let known = after.split_once(';').and_then(|(name, after)| Some((entity(name)?, after)));
+        let (c, next) = known.unwrap_or(('&', after));
+        out.push(c);
+        rest = next;
     }
-    out.push_str(rest);
-    out
+    out + rest
+}
+
+fn entity(name: &str) -> Option<char> {
+    let code = match name {
+        "amp" => return Some('&'),
+        "lt" => return Some('<'),
+        "gt" => return Some('>'),
+        "quot" => return Some('"'),
+        "apos" => return Some('\''),
+        _ => name.strip_prefix('#')?,
+    };
+    let code = match code.strip_prefix('x') {
+        Some(hex) => u32::from_str_radix(hex, 16),
+        None => code.parse(),
+    };
+    char::from_u32(code.ok()?)
 }
 
 #[cfg(test)]

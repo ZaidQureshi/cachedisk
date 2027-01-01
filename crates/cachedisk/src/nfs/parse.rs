@@ -1,43 +1,37 @@
-//! What macOS's disk tools answer, read: which disk an image is attached
-//! as, and what refused an eject.
-//! Plain text work, so it is tested everywhere.
+//! Reads what macOS's disk tools answer.
 
 use super::plist::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// "disk5" of "/dev/disk5".
 pub(crate) fn disk_id(dev: &str) -> &str {
     dev.trim_start_matches("/dev/")
 }
 
-/// The whole disk (/dev/diskN) of the image at one of `paths`, in `hdiutil
-/// info -plist`'s answer.
+/// The whole disk, /dev/diskN, of the image at one of `paths`. `v` is what `hdiutil info -plist` prints.
 pub(crate) fn disk_of_image(v: &Value, paths: &[PathBuf]) -> Option<String> {
-    for i in v.get("images").map(Value::array).unwrap_or_default() {
-        let path = i.get("image-path").and_then(Value::str).map(PathBuf::from);
-        if !path.is_some_and(|p| paths.contains(&p)) {
-            continue;
-        }
+    let ours = |i: &&Value| {
+        let path = i.get("image-path").and_then(Value::str);
+        path.is_some_and(|p| paths.iter().any(|ours| ours == Path::new(p)))
+    };
+    let whole = |dev: &&str| {
+        let number = dev.strip_prefix("/dev/disk").unwrap_or("");
+        !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+    };
+    v.get("images")?.array().iter().filter(ours).find_map(|i| {
         let mut devs = Vec::new();
         i.find_all("dev-entry", &mut devs);
-        if let Some(d) = devs.iter().filter_map(|d| d.str()).find(|d| {
-            d.strip_prefix("/dev/disk").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        }) {
-            return Some(d.to_string());
-        }
-    }
-    None
+        devs.into_iter().filter_map(Value::str).find(whole).map(String::from)
+    })
 }
 
-/// What stands in the way of an eject, from diskutil's refusal.
+/// Why diskutil refused an eject, from what it printed.
 pub(crate) fn busy_reason(disk: &str, text: &str) -> String {
-    // "Unmount was dissented by PID 5153 (/bin/bash)"
-    if let Some(i) = text.find("dissented by PID ") {
-        let rest = &text[i + "dissented by PID ".len()..];
-        let line = rest.lines().next().unwrap_or("").trim();
-        return format!("{disk} is in use by process {line}; quit it, or close its files on the drive, first");
-    }
-    format!("cannot unmount {disk}: {}", text.trim())
+    let Some((_, by)) = text.split_once("dissented by PID ") else {
+        return format!("cannot unmount {disk}: {}", text.trim());
+    };
+    let process = by.lines().next().unwrap_or("").trim();
+    format!("{disk} is in use by process {process}; quit it, or close its files on the drive, first")
 }
 
 #[cfg(test)]

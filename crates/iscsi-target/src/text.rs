@@ -1,28 +1,13 @@
-//! iSCSI text key=value lists (RFC 7143, section 6): UTF-8 pairs, each
-//! terminated by a NUL byte.
+//! Text data segments (RFC 7143, section 6): `key=value` pairs, each ended by a NUL.
 
-/// Parses a text data segment. Pairs without `=` are ignored.
+/// Skips what has no `=`.
 pub fn parse(data: &[u8]) -> Vec<(String, String)> {
-    data.split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .filter_map(|kv| {
-            let s = String::from_utf8_lossy(kv);
-            let (k, v) = s.split_once('=')?;
-            Some((k.to_string(), v.to_string()))
-        })
-        .collect()
+    let pair = |kv| String::from_utf8_lossy(kv).split_once('=').map(|(k, v)| (k.to_string(), v.to_string()));
+    data.split(|&b| b == 0).filter_map(pair).collect()
 }
 
-/// Encodes pairs as a text data segment.
 pub fn encode<K: AsRef<str>, V: AsRef<str>>(pairs: &[(K, V)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (k, v) in pairs {
-        out.extend_from_slice(k.as_ref().as_bytes());
-        out.push(b'=');
-        out.extend_from_slice(v.as_ref().as_bytes());
-        out.push(0);
-    }
-    out
+    pairs.iter().flat_map(|(k, v)| format!("{}={}\0", k.as_ref(), v.as_ref()).into_bytes()).collect()
 }
 
 #[cfg(test)]

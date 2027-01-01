@@ -21,100 +21,84 @@ use std::thread::{self, Thread};
 
 struct Waiter {
     thread: Thread,
-    /// Set (under the lock) when this worker is taken off the stack.
+    /// Set under the queue's lock when the worker is taken off the stack.
     woken: AtomicBool,
 }
 
 struct State<T> {
     items: VecDeque<T>,
-    /// Workers asleep, the one that went to sleep last at the back.
+    /// The worker that went to sleep last is at the back.
     asleep: VecDeque<Arc<Waiter>>,
-    /// Workers woken that have not taken the lock since, and that no item
-    /// has been given to yet: each will look at the queue before it sleeps
-    /// again, so a push wakes a worker only for items beyond these.
+    /// Woken workers that have not taken the lock since. Each looks at the queue before it sleeps
+    /// again, so a push wakes another only for items beyond these.
     searching: usize,
     closed: bool,
 }
 
-/// A queue of items for a fixed group of worker threads.
+impl<T> State<T> {
+    /// The caller unparks the worker once it has released the lock.
+    fn wake_one(&mut self) -> Option<Arc<Waiter>> {
+        let w = self.asleep.pop_back()?;
+        self.searching += 1;
+        w.woken.store(true, Release);
+        Some(w)
+    }
+}
+
+/// Work for a fixed group of threads.
 pub struct WorkQueue<T> {
     state: Mutex<State<T>>,
 }
 
 impl<T> Default for WorkQueue<T> {
     fn default() -> Self {
-        Self::new()
+        let state = State { items: VecDeque::new(), asleep: VecDeque::new(), searching: 0, closed: false };
+        Self { state: Mutex::new(state) }
     }
 }
 
 impl<T> WorkQueue<T> {
     pub fn new() -> WorkQueue<T> {
-        WorkQueue {
-            state: Mutex::new(State { items: VecDeque::new(), asleep: VecDeque::new(), searching: 0, closed: false }),
-        }
+        Self::default()
     }
 
     fn lock(&self) -> MutexGuard<'_, State<T>> {
-        // No code that can panic runs under the lock, but a poisoned lock
-        // must not take every worker down with it.
+        // No code that can panic runs under the lock, but a poisoned lock must not take every worker down.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Queues an item, waking a worker for it if every worker that will
-    /// look at the queue already has an item waiting for it. After
-    /// [`close`](Self::close) the item is still queued and taken by
-    /// workers that have not finished yet.
+    /// Queues an item, waking a worker for it if every worker that will look at the queue already has an item
+    /// waiting for it. After [`close`](Self::close) the item is still queued and taken by workers that have
+    /// not finished yet.
     pub fn push(&self, item: T) {
-        let woken = {
-            let mut st = self.lock();
-            st.items.push_back(item);
-            if st.items.len() > st.searching {
-                Self::wake_one(&mut st)
-            } else {
-                None
-            }
-        };
-        // Outside the lock, so that the woken worker does not wait for it.
+        let mut st = self.lock();
+        st.items.push_back(item);
+        let woken = if st.items.len() > st.searching { st.wake_one() } else { None };
+        // Unparked outside the lock, so that it does not wait for it.
+        drop(st);
         if let Some(w) = woken {
             w.thread.unpark();
         }
     }
 
-    /// Takes the worker that went to sleep last off the stack and counts it
-    /// as searching; the caller unparks it once the lock is released.
-    fn wake_one(st: &mut State<T>) -> Option<Arc<Waiter>> {
-        let w = st.asleep.pop_back()?;
-        st.searching += 1;
-        w.woken.store(true, Release);
-        Some(w)
-    }
-
     /// Wakes every worker; each returns `None` once the queue is empty.
     pub fn close(&self) {
-        let asleep = {
-            let mut st = self.lock();
-            st.closed = true;
-            let asleep = std::mem::take(&mut st.asleep);
-            st.searching += asleep.len();
-            for w in &asleep {
-                w.woken.store(true, Release);
-            }
-            asleep
-        };
-        for w in asleep {
+        let mut st = self.lock();
+        st.closed = true;
+        let woken: Vec<_> = std::iter::from_fn(|| st.wake_one()).collect();
+        drop(st);
+        for w in woken {
             w.thread.unpark();
         }
     }
 
-    /// Like [`close`](Self::close), and returns the items not taken yet
-    /// instead of leaving them to the workers.
+    /// Like [`close`](Self::close), but returns the waiting items instead of leaving them to the workers.
     pub fn close_and_take(&self) -> Vec<T> {
         let items = self.lock().items.drain(..).collect();
         self.close();
         items
     }
 
-    /// Items waiting for a worker.
     pub fn len(&self) -> usize {
         self.lock().items.len()
     }
@@ -123,42 +107,34 @@ impl<T> WorkQueue<T> {
         self.len() == 0
     }
 
-    /// A handle for the calling thread to take items with. Call it on the
-    /// worker thread itself: a sleeping worker is woken through it.
+    /// Must be called on the worker thread itself, which is woken through it.
     pub fn worker(&self) -> Worker<'_, T> {
         Worker { queue: self, me: Arc::new(Waiter { thread: thread::current(), woken: AtomicBool::new(false) }) }
     }
 }
 
-/// A worker thread's handle on a [`WorkQueue`].
 pub struct Worker<'a, T> {
     queue: &'a WorkQueue<T>,
     me: Arc<Waiter>,
 }
 
 impl<T> Worker<'_, T> {
-    /// The next item, sleeping until there is one; `None` once the queue
-    /// is closed and empty.
+    /// Sleeps until there is an item; `None` once the queue is closed and empty.
     pub fn pop(&mut self) -> Option<T> {
-        let q = self.queue;
-        let mut st = q.lock();
+        let mut st = self.queue.lock();
         loop {
-            if let Some(item) = st.items.pop_front() {
-                return Some(item);
-            }
-            if st.closed {
-                return None;
+            let item = st.items.pop_front();
+            if item.is_some() || st.closed {
+                return item;
             }
             self.me.woken.store(false, Relaxed);
             st.asleep.push_back(self.me.clone());
             drop(st);
-            // A push or a close that takes this worker off the stack sets
-            // `woken` under the lock and then unparks it; park returns at
-            // once if that unpark came first, and may return for nothing.
+            // park returns at once if the unpark came first, and may return for nothing.
             while !self.me.woken.load(Acquire) {
                 thread::park();
             }
-            st = q.lock();
+            st = self.queue.lock();
             st.searching -= 1;
         }
     }

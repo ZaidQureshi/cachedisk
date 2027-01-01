@@ -10,7 +10,7 @@
 //! later. Setup commands use a random ISID, so that one run while `serve`
 //! runs never ends `serve`'s session.
 
-use super::{NasLogin, Volume};
+use super::Volume;
 use crate::admin::fmt_size;
 use crate::config::read_chap_secret;
 use crate::names::Names;
@@ -21,46 +21,29 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
-/// How long a logout at exit may take.
 const LOGOUT_WAIT: Duration = Duration::from_secs(2);
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// The iSCSI name cachedisk logs in to the NAS with when the configuration
-/// names none: one per computer, from its host name, with the drive's
-/// `names`.
+/// The iSCSI name cachedisk logs in to the NAS with unless the settings name one: from the first label of
+/// this computer's host name.
 pub(crate) fn default_initiator_name(names: Names) -> String {
-    let host = hostname().unwrap_or_default();
-    // The first label of the host name, as an iSCSI name allows it.
-    let label: String = host
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .chars()
-        .map(|c| c.to_ascii_lowercase())
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect();
-    let label = if label.is_empty() { "host".to_string() } else { label };
-    names.initiator_iqn(&label)
+    let mut label = hostname().unwrap_or_default().to_ascii_lowercase();
+    label.truncate(label.find('.').unwrap_or(label.len()));
+    label.retain(|c| c.is_ascii_alphanumeric() || c == '-');
+    names.initiator_iqn(if label.is_empty() { "host" } else { &label })
 }
 
-/// On macOS the local host name (System Settings, Sharing), which stays
-/// put: the host name proper can come from the network the Mac is on.
+/// The local host name of System Settings, Sharing: the host name proper can come from the network the Mac
+/// is on, and change with it.
 #[cfg(target_os = "macos")]
 fn hostname() -> Option<String> {
-    let out = std::process::Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]).output().ok();
-    match out.filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()) {
-        Some(name) if !name.is_empty() => Some(name),
-        _ => unix_hostname(),
-    }
+    let out = std::process::Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]).output();
+    let local = out.ok().filter(|o| o.status.success());
+    let local = local.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    local.filter(|name| !name.is_empty()).or_else(unix_hostname)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn hostname() -> Option<String> {
-    unix_hostname()
-}
+use unix_hostname as hostname;
 
 #[cfg(unix)]
 fn unix_hostname() -> Option<String> {
@@ -68,13 +51,12 @@ fn unix_hostname() -> Option<String> {
         fn gethostname(name: *mut std::ffi::c_char, len: usize) -> i32;
     }
     let mut buf = [0u8; 256];
-    // SAFETY: the buffer is valid for its length; gethostname writes at
-    // most that many bytes.
+    // SAFETY: the buffer is as long as the call is told.
     if unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
         return None;
     }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+    let name = buf.split(|&b| b == 0).next()?;
+    Some(String::from_utf8_lossy(name).into_owned())
 }
 
 #[cfg(windows)]
@@ -82,26 +64,22 @@ fn hostname() -> Option<String> {
     std::env::var("COMPUTERNAME").ok()
 }
 
-/// The login the settings describe, with `isid`.
-pub(crate) fn login_options(v: &Volume, login: &NasLogin, isid: [u8; 6]) -> Result<LoginOptions, String> {
-    let portal = if login.address.contains(':') {
-        format!("[{}]:{}", login.address, login.port)
-    } else {
-        format!("{}:{}", login.address, login.port)
-    };
+fn login_options(v: &Volume, isid: [u8; 6]) -> Result<LoginOptions, String> {
+    let login = v.login.as_ref().ok_or(
+        "cachedisk logs in to the NAS itself here: set nas_target and nas_portal (and nas_chap_user and \
+         nas_chap_secret_file if the target uses CHAP) along with nas_serial",
+    )?;
     let initiator = v.initiator_name.clone().unwrap_or_else(|| default_initiator_name(v.names));
-    let mut o = LoginOptions::new(portal, login.target.clone(), initiator);
+    let mut o = LoginOptions::new(login.portal(), &login.target, initiator);
     o.isid = isid;
     if let Some((user, file)) = &login.chap {
         o.chap = Some((user.clone(), read_chap_secret(file)?));
     }
-    // A login on the LAN takes milliseconds; one that takes seconds will
-    // not finish, and the engine tries again a second later.
+    // A login on the LAN takes milliseconds, and the engine tries again a second after one that failed.
     o.login_timeout = Duration::from_secs(5);
     Ok(o)
 }
 
-/// What to tell the user about a failed login.
 fn login_error(o: &LoginOptions, e: LoginError) -> io::Error {
     let hint = match &e {
         LoginError::Refused { class: 2, detail: 1 } => {
@@ -115,44 +93,32 @@ fn login_error(o: &LoginOptions, e: LoginError) -> io::Error {
         ),
         _ => String::new(),
     };
-    let kind = match &e {
-        // A socket timeout reads as EAGAIN on macOS.
-        LoginError::Io(x) if x.kind() == io::ErrorKind::WouldBlock => io::ErrorKind::TimedOut,
-        LoginError::Io(x) => x.kind(),
-        LoginError::Refused { .. } if e.is_transient() => io::ErrorKind::TimedOut,
-        _ => io::ErrorKind::Other,
-    };
-    let what = match &e {
+    let (kind, what) = match &e {
+        // How macOS reports a socket's timeout.
         LoginError::Io(x) if x.kind() == io::ErrorKind::WouldBlock => {
-            format!("no answer within {} s", o.login_timeout.as_secs())
+            (io::ErrorKind::TimedOut, format!("no answer within {} s", o.login_timeout.as_secs()))
         }
-        _ => e.to_string(),
+        LoginError::Io(x) => (x.kind(), e.to_string()),
+        _ if e.is_transient() => (io::ErrorKind::TimedOut, e.to_string()),
+        _ => (io::ErrorKind::Other, e.to_string()),
     };
     io::Error::new(kind, format!("cannot log in to {} at {}: {what}.{hint}", o.target, o.portal))
 }
 
-/// Logs in and checks that the LUN is the volume the configuration names.
+/// Logs in, and refuses a LUN that is not the volume with this serial number.
 fn login(o: &LoginOptions, serial: &str) -> io::Result<(Arc<Session>, DiskInfo)> {
-    let t = Instant::now();
+    let start = Instant::now();
     let s = Arc::new(Session::login(o).map_err(|e| login_error(o, e))?);
     s.logout_on_drop(LOGOUT_WAIT);
-    let info = DiskInfo::probe(&s)
-        .map_err(|e| io::Error::new(e.kind(), format!("cannot read what LUN {} of {} is: {e}", o.lun, o.target)))?;
+    let lun = format!("LUN {} of {}", o.lun, o.target);
+    let info = DiskInfo::probe(&s).map_err(|e| io::Error::new(e.kind(), format!("cannot read what {lun} is: {e}")))?;
     let found = info.serial.as_deref().unwrap_or("");
+    let invalid = |what| Err(io::Error::new(io::ErrorKind::InvalidData, what));
     if !found.eq_ignore_ascii_case(serial) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "LUN {} of {} has serial number {found:?}, not {serial:?} (nas_serial): refusing to use it",
-                o.lun, o.target
-            ),
-        ));
+        return invalid(format!("{lun} has serial number {found:?}, not {serial:?} (nas_serial): refusing to use it"));
     }
-    if !info.block_size.is_power_of_two() || !(512..=4096).contains(&info.block_size) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("the NAS volume has {}-byte blocks; cachedisk needs 512 to 4096", info.block_size),
-        ));
+    if !super::usable_blocks(info.block_size) {
+        return invalid(format!("the NAS volume has {}-byte blocks; cachedisk needs 512 to 4096", info.block_size));
     }
     let n = s.negotiated();
     info!(
@@ -160,19 +126,14 @@ fn login(o: &LoginOptions, serial: &str) -> io::Result<(Arc<Session>, DiskInfo)>
         o.target,
         s.portal(),
         o.initiator,
-        hex(&s.isid()),
+        s.isid().map(|b| format!("{b:02x}")).concat(),
         n.tsih,
         if n.auth == "CHAP" { "CHAP" } else { "no authentication" },
-        t.elapsed().as_millis()
+        start.elapsed().as_millis()
     );
     Ok((s, info))
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// A description of the volume for the log.
 fn describe(o: &LoginOptions, info: &DiskInfo) -> String {
     format!(
         "LUN {} of {} at {} ({} {}, serial {}, {}, {}-byte blocks{})",
@@ -188,139 +149,130 @@ fn describe(o: &LoginOptions, info: &DiskInfo) -> String {
     )
 }
 
-/// The NAS volume as a [`Storage`]: one session's LUN.
-pub(crate) struct IscsiStorage {
-    disk: Disk,
-}
+struct IscsiStorage(Disk);
 
 impl Storage for IscsiStorage {
     fn size(&self) -> u64 {
-        self.disk.info().size()
+        self.0.info().size()
     }
 
     fn sector_size(&self) -> u32 {
-        self.disk.info().block_size
+        self.0.info().block_size
     }
 
     fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
-        Ok(self.disk.read(off, buf)?)
+        Ok(self.0.read(off, buf)?)
     }
 
     fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
-        Ok(self.disk.write(off, buf, false)?)
+        Ok(self.0.write(off, buf, false)?)
     }
 
     fn flush(&self) -> io::Result<()> {
-        Ok(self.disk.flush()?)
+        Ok(self.0.flush()?)
     }
 
     fn trim(&self, off: u64, len: u64) -> io::Result<()> {
-        Ok(self.disk.unmap(off, len)?)
+        Ok(self.0.unmap(off, len)?)
     }
 }
 
-/// Logs in once, with a random ISID, for a setup command.
+/// Logs in once, for a setup command, and describes the volume.
 pub(crate) fn open_once(v: &Volume, serial: &str) -> Result<(Arc<dyn Storage>, String), String> {
-    let login_cfg = v.login.as_ref().ok_or_else(needs_login)?;
-    let o = login_options(v, login_cfg, random_isid())?;
+    let o = login_options(v, random_isid())?;
     let (s, info) = login(&o, serial).map_err(|e| e.to_string())?;
     let desc = describe(&o, &info);
-    Ok((Arc::new(IscsiStorage { disk: Disk::with_info(s, info) }), desc))
+    Ok((Arc::new(IscsiStorage(Disk::with_info(s, info))), desc))
 }
 
-pub(crate) fn needs_login() -> String {
-    "cachedisk logs in to the NAS itself here: set nas_target and nas_portal (and nas_chap_user and \
-     nas_chap_secret_file if the target uses CHAP) along with nas_serial"
-        .into()
-}
-
-/// The NAS volume for `serve`: logs in again when the engine opens it again.
+/// The NAS volume for `serve`, which logs in again when the engine opens it again.
 pub(crate) struct IscsiNas {
     opts: LoginOptions,
     serial: String,
-    /// Held while a login runs: a second open does not wait for it.
+    /// Held during a login: a second open fails rather than wait for it.
     logging_in: Mutex<()>,
     state: Mutex<NasState>,
 }
 
 struct NasState {
-    /// The session last logged in, and its LUN.
+    /// The last login.
     current: Option<(Arc<Session>, DiskInfo)>,
-    /// The storage last handed out on `current`: while someone holds it, a
-    /// new open logs in again rather than handing out the same session.
+    /// The storage last handed out on `current`: while someone holds it, an open logs in again.
     handed: Weak<IscsiStorage>,
-    /// The first login's storage, kept for the engine's first open.
-    first: Option<Arc<IscsiStorage>>,
+    /// `current` is from [`IscsiNas::open_first`], for the engine's first open.
+    first: bool,
     logins: u64,
 }
 
 impl IscsiNas {
-    /// `isid_seed`: the cache's ID; `None` gives a random ISID.
+    /// The ISID comes from `isid_seed`, the cache's ID, or is random.
     pub(crate) fn new(v: &Volume, serial: &str, isid_seed: Option<&[u8]>) -> Result<IscsiNas, String> {
-        let login_cfg = v.login.as_ref().ok_or_else(needs_login)?;
-        let isid = isid_seed.map_or_else(random_isid, isid_from_seed);
+        let state = NasState { current: None, handed: Weak::new(), first: false, logins: 0 };
         Ok(IscsiNas {
-            opts: login_options(v, login_cfg, isid)?,
-            serial: serial.to_string(),
+            opts: login_options(v, isid_seed.map_or_else(random_isid, isid_from_seed))?,
+            serial: serial.into(),
             logging_in: Mutex::new(()),
-            state: Mutex::new(NasState { current: None, handed: Weak::new(), first: None, logins: 0 }),
+            state: Mutex::new(state),
         })
     }
 
-    /// Logs in for the engine's first open, and describes the volume.
-    pub(crate) fn open_first(&self) -> Result<String, String> {
-        let (s, info) = login(&self.opts, &self.serial).map_err(|e| e.to_string())?;
-        let desc = describe(&self.opts, &info);
-        let storage = Arc::new(IscsiStorage { disk: Disk::with_info(s.clone(), info.clone()) });
-        let mut st = lock(&self.state);
-        st.current = Some((s, info));
+    fn state(&self) -> MutexGuard<'_, NasState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Leaves the state unlocked during the login.
+    fn log_in(&self) -> io::Result<MutexGuard<'_, NasState>> {
+        let login = login(&self.opts, &self.serial)?;
+        let mut st = self.state();
+        st.current = Some(login);
         st.logins += 1;
-        st.first = Some(storage);
-        Ok(desc)
+        Ok(st)
+    }
+
+    /// Logs in ahead of the engine's first open, and describes the volume.
+    pub(crate) fn open_first(&self) -> Result<String, String> {
+        let mut st = self.log_in().map_err(|e| e.to_string())?;
+        st.first = true;
+        Ok(st.current.as_ref().map(|(_, info)| describe(&self.opts, info)).unwrap_or_default())
+    }
+}
+
+impl NasState {
+    /// Whether nobody has the session of the last login: the engine may have given up on the open that
+    /// logged in, because it took too long.
+    fn unused(&self) -> bool {
+        let live = self.current.as_ref().is_some_and(|(s, _)| s.closed().is_none());
+        self.first || live && self.handed.strong_count() == 0
     }
 }
 
 impl NasDevice for IscsiNas {
     fn open(&self) -> io::Result<Arc<dyn Storage>> {
-        let _g = match self.logging_in.try_lock() {
+        let _login = match self.logging_in.try_lock() {
             Ok(g) => g,
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 return Err(io::Error::new(io::ErrorKind::WouldBlock, "a login to the NAS is already under way"))
             }
         };
-        {
-            let mut st = lock(&self.state);
-            if let Some(f) = st.first.take() {
-                st.handed = Arc::downgrade(&f);
-                return Ok(f);
-            }
-            // A login whose open was given up on (it took too long) and
-            // that nobody uses: hand it out now.
-            if let Some((s, info)) = &st.current {
-                if s.closed().is_none() && st.handed.strong_count() == 0 {
-                    let storage = Arc::new(IscsiStorage { disk: Disk::with_info(s.clone(), info.clone()) });
-                    st.handed = Arc::downgrade(&storage);
-                    return Ok(storage);
-                }
-            }
-            // The session in use failed: end it here, so that whatever still
-            // waits on it fails now (the new login ends it at the NAS).
+        let mut st = self.state();
+        if !st.unused() {
+            // What still waits on the old session fails now; the new login ends it at the NAS.
             if let Some((s, _)) = st.current.take() {
                 s.close("the NAS volume is being opened again");
             }
+            drop(st);
+            st = self.log_in().inspect_err(|e| warn!("{e}"))?;
         }
-        let (s, info) = login(&self.opts, &self.serial).inspect_err(|e| warn!("{e}"))?;
-        let storage = Arc::new(IscsiStorage { disk: Disk::with_info(s.clone(), info.clone()) });
-        let mut st = lock(&self.state);
-        st.current = Some((s, info));
-        st.logins += 1;
+        st.first = false;
+        let (s, info) = st.current.clone().ok_or(io::ErrorKind::NotConnected)?;
+        let storage = Arc::new(IscsiStorage(Disk::with_info(s, info)));
         st.handed = Arc::downgrade(&storage);
         Ok(storage)
     }
 
     fn connection(&self) -> Option<String> {
-        let st = lock(&self.state);
+        let st = self.state();
         let (s, _) = st.current.as_ref()?;
         Some(format!("{} TSIH {:#06x}, login {}", s.portal(), s.negotiated().tsih, st.logins))
     }

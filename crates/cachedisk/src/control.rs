@@ -52,28 +52,27 @@ mod platform;
 
 pub(crate) use platform::{connect, list_channels};
 
-/// The first line a client sends.
 pub(crate) const HELLO: &str = "cachedisk-control 1";
-/// Longest line either side may send, without the newline.
+/// In bytes, without the newline.
 pub(crate) const MAX_LINE: usize = 256;
-/// Most ranges in one request (clients merge neighbors first).
+/// In one request.
 pub(crate) const MAX_RANGES: usize = 1_000_000;
-/// Connections served at once.
 pub(crate) const MAX_CONNECTIONS: usize = 8;
 /// How often `watch` reports.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
-/// How long a new connection may take to send its first line: a client
-/// that connects and sends nothing must not hold a place for ever.
+/// How long a new connection may take to send its first line: a client that connects and sends nothing must
+/// not hold a place for ever.
 pub(crate) const FIRST_LINE_WAIT: Duration = Duration::from_secs(10);
 
-/// Where a drive's channel is: the pipe name (Windows) or socket path.
+/// The pipe's name or the socket's path.
 pub(crate) fn channel_name(cfg: &Config) -> String {
     platform::channel_name(cfg)
 }
 
-/// Reads lines of at most [`MAX_LINE`] bytes from a stream.
+/// Reads the lines of a stream.
 pub(crate) struct Lines {
     buf: Vec<u8>,
+    /// Where the unread part of `buf` begins.
     start: usize,
 }
 
@@ -82,61 +81,45 @@ impl Lines {
         Lines { buf: Vec::with_capacity(4096), start: 0 }
     }
 
-    /// The next line without its newline; `None` at the end of the stream.
+    /// The next line without its end; `None` when the stream ends, also in the middle of a line.
     pub(crate) fn read(&mut self, r: &mut dyn Read) -> io::Result<Option<String>> {
+        let invalid = |what| Err(io::Error::new(io::ErrorKind::InvalidData, what));
         loop {
-            if let Some(i) = self.buf[self.start..].iter().position(|&b| b == b'\n') {
-                let line = &self.buf[self.start..self.start + i];
+            let unread = &self.buf[self.start..];
+            if let Some(i) = unread.iter().position(|&b| b == b'\n') {
+                self.start += i + 1;
+                let line = &unread[..i];
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
                 if line.len() > MAX_LINE {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "a line is too long"));
+                    return invalid("a line is too long");
                 }
-                let s = String::from_utf8(line.to_vec())
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a line is not UTF-8"))?;
-                self.start += i + 1;
-                return Ok(Some(s));
+                return std::str::from_utf8(line)
+                    .map_or_else(|_| invalid("a line is not UTF-8"), |line| Ok(Some(line.into())));
             }
-            if self.buf.len() - self.start > MAX_LINE + 1 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "a line is too long"));
+            if unread.len() > MAX_LINE + 1 {
+                return invalid("a line is too long");
             }
-            if self.start > 0 {
-                self.buf.drain(..self.start);
-                self.start = 0;
-            }
-            let have = self.buf.len();
-            self.buf.resize(have + 4096, 0);
-            let n = loop {
-                match r.read(&mut self.buf[have..]) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    other => break other,
-                }
-            };
-            let n = match n {
-                Ok(n) => n,
-                Err(e) => {
-                    self.buf.truncate(have);
-                    // A pipe whose other end closed.
-                    if e.kind() == io::ErrorKind::BrokenPipe {
-                        return Ok(None);
-                    }
-                    return Err(e);
-                }
-            };
-            self.buf.truncate(have + n);
-            if n == 0 {
-                return Ok(None);
+            self.buf.drain(..self.start);
+            self.start = 0;
+            let mut more = [0; 4096];
+            match r.read(&mut more) {
+                Ok(0) => return Ok(None),
+                Ok(n) => self.buf.extend_from_slice(&more[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                // The other end of a pipe closed.
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(None),
+                Err(e) => return Err(e),
             }
         }
     }
 }
 
-/// Percent-encodes text for a field: anything but letters, digits and
-/// `-._~/:` becomes `%XX`.
+/// Percent-encodes a field's text.
 pub(crate) fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) {
-            out.push(b as char);
+            out.push(b.into());
         } else {
             out += &format!("%{b:02X}");
         }
@@ -145,40 +128,33 @@ pub(crate) fn encode(s: &str) -> String {
 }
 
 pub(crate) fn decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            let hex = s.get(i + 1..i + 3).filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()));
-            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    while let [b, after @ ..] = rest {
+        let hex = after.get(..2).filter(|h| *b == b'%' && h.iter().all(u8::is_ascii_hexdigit));
+        let code = hex.and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        out.push(code.unwrap_or(*b));
+        rest = if code.is_some() { &after[2..] } else { after };
     }
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The value of `key=` in a line's fields (after its first word).
+/// The value of `key=` among the words after a line's first.
 pub(crate) fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    line.split(' ').skip(1).find_map(|f| f.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+    line.split(' ').skip(1).find_map(|f| f.strip_prefix(key)?.strip_prefix('='))
 }
 
 pub(crate) fn num(line: &str, key: &str) -> Option<u64> {
-    field(line, key).and_then(|v| v.parse().ok())
+    field(line, key)?.parse().ok()
 }
 
-/// A range line: hex offset and length.
+/// Of a range line: hex offset and length.
 pub(crate) fn parse_range(line: &str) -> Option<(u64, u64)> {
-    let (a, b) = line.split_once(' ')?;
-    Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?))
+    let (off, len) = line.split_once(' ')?;
+    Some((u64::from_str_radix(off, 16).ok()?, u64::from_str_radix(len, 16).ok()?))
 }
 
-/// What the server shares between its connections.
+/// What the connections share.
 pub(crate) struct Shared {
     name: String,
     serial: String,
@@ -190,7 +166,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// Takes a connection slot; `None` when all are taken.
+    /// `None` when every place is taken.
     fn enter(self: &Arc<Self>) -> Option<Slot> {
         if self.conns.fetch_add(1, SeqCst) >= MAX_CONNECTIONS {
             self.conns.fetch_sub(1, SeqCst);
@@ -200,7 +176,7 @@ impl Shared {
     }
 }
 
-/// A connection's place: lets go of its keep hold when it ends.
+/// A connection's place, and its hold of the keep switch: both end with it.
 pub(crate) struct Slot {
     shared: Arc<Shared>,
     id: u64,
@@ -213,17 +189,14 @@ impl Drop for Slot {
     }
 }
 
+/// In one write, so that a line is never cut.
 fn reply(w: &mut dyn Write, line: &str) -> io::Result<()> {
-    let mut b = Vec::with_capacity(line.len() + 1);
-    b.extend_from_slice(line.as_bytes());
-    b.push(b'\n');
-    w.write_all(&b)?;
+    w.write_all(format!("{line}\n").as_bytes())?;
     w.flush()
 }
 
-/// Serves one connection until the client closes it. `authorize` runs
-/// once the first line has arrived (a named pipe's client can only be
-/// identified after it sent something) and before anything is answered.
+/// Serves one connection until the client closes it. `authorize` runs once the first line is there, before
+/// which the client of a named pipe cannot be identified.
 pub(crate) fn serve_conn<S: Read + Write>(
     shared: &Arc<Shared>,
     s: &mut S,
@@ -241,152 +214,105 @@ pub(crate) fn serve_conn<S: Read + Write>(
         return reply(s, "error too%20many%20connections");
     };
     reply(s, &greeting(shared))?;
+    let jobs = &shared.prefetcher;
+    let cancelled = |id| format!("ok cancelled={}", jobs.cancel(id));
     while let Some(line) = lines.read(s)? {
-        let word = line.split(' ').next().unwrap_or("");
-        match word {
-            "count" => {
-                let Some(ranges) = read_ranges(&mut lines, s)? else { continue };
-                let mut r = ranges;
-                r.sort_unstable();
-                let r = merge(r);
-                match shared.engine.count_cached(&r) {
-                    Ok(c) => {
-                        let ix = shared.engine.stats().index;
-                        reply(
-                            s,
-                            &format!(
-                                "ok bytes={} on_ssd={} lines={} new_lines={} free_lines={} slots={}",
-                                c.bytes,
-                                c.present,
-                                c.lines,
-                                c.new_lines,
-                                ix.slots - ix.used,
-                                ix.slots
-                            ),
-                        )?
-                    }
-                    Err(e) => reply(s, &format!("error {}", encode(&e.to_string())))?,
-                }
-            }
-            "prefetch" => {
-                let label = field(&line, "label").map(decode).unwrap_or_default();
-                let parallel = num(&line, "parallel").unwrap_or(0).min(MAX_PARALLEL as u64) as u32;
-                let Some(ranges) = read_ranges(&mut lines, s)? else { continue };
-                match shared.prefetcher.submit(&label, &ranges, parallel) {
-                    Ok((id, total)) => {
-                        info!(
-                            "prefetch job {id} queued: {}, {} in {} range{}",
-                            label.chars().filter(|c| !c.is_control()).collect::<String>(),
-                            human(total),
-                            ranges.len(),
-                            if ranges.len() == 1 { "" } else { "s" }
-                        );
-                        reply(s, &format!("ok job={id} total={total}"))?
-                    }
-                    Err(e) => reply(s, &format!("error {}", encode(&e)))?,
-                }
-            }
-            "watch" => {
-                let Some(id) = num(&line, "job") else {
-                    reply(s, "error watch%20needs%20job=ID")?;
-                    continue;
-                };
-                loop {
-                    let Some(j) = shared.prefetcher.wait(id, WATCH_EVERY) else {
-                        reply(s, &format!("error no%20job%20{id}"))?;
-                        break;
-                    };
-                    if j.state.finished() {
-                        reply(s, &done_line(&j))?;
-                        break;
-                    }
-                    reply(s, &progress_line(&j))?;
-                }
-            }
-            "jobs" => {
-                let jobs = shared.prefetcher.jobs();
-                for j in &jobs {
-                    reply(s, &job_line(j))?;
-                }
-                reply(s, &format!("ok jobs={}", jobs.len()))?;
-            }
-            "cancel" => {
-                let n = match (field(&line, "job"), line.split(' ').nth(1)) {
-                    (Some(id), _) => match id.parse() {
-                        Ok(id) => shared.prefetcher.cancel(Some(id)),
-                        Err(_) => {
-                            reply(s, "error bad%20job%20id")?;
-                            continue;
+        let mut words = line.split(' ');
+        let (word, arg) = (words.next().unwrap_or(""), words.next());
+        let answer: Result<String, String> = match word {
+            "count" => read_ranges(&mut lines, s)?.and_then(|r| count(&shared.engine, r)),
+            "prefetch" => read_ranges(&mut lines, s)?.and_then(|r| prefetch(jobs, &line, &r)),
+            "watch" => match num(&line, "job") {
+                Some(id) => loop {
+                    match jobs.wait(id, WATCH_EVERY) {
+                        None => break Err(format!("no job {id}")),
+                        Some(j) if j.state.finished() => {
+                            let state = j.state.as_str();
+                            break Ok(format!("done job={id} state={state} {}{}", amounts(&j), ending(&j)));
                         }
-                    },
-                    (None, Some("all")) => shared.prefetcher.cancel(None),
-                    _ => {
-                        reply(s, "error cancel%20needs%20job=ID%20or%20all")?;
-                        continue;
+                        Some(j) => {
+                            let state = j.state.as_str();
+                            reply(s, &format!("progress job={id} state={state} {} rate={}", amounts(&j), j.rate))?;
+                        }
                     }
-                };
-                reply(s, &format!("ok cancelled={n}"))?;
-            }
-            "keep" => match line.split(' ').nth(1) {
-                Some("on") => {
-                    shared.prefetcher.hold_keep(slot.id, true);
-                    reply(s, "ok")?;
-                }
-                Some("off") => {
-                    shared.prefetcher.hold_keep(slot.id, false);
-                    reply(s, "ok")?;
-                }
-                _ => reply(s, "error keep%20needs%20on%20or%20off")?,
+                },
+                None => Ok("error watch%20needs%20job=ID".into()),
             },
-            "hello" => reply(s, &greeting(shared))?,
-            "quit" => {
-                reply(s, "ok")?;
-                break;
+            "jobs" => {
+                let jobs = jobs.jobs();
+                for j in &jobs {
+                    let (state, label) = (j.state.as_str(), encode(&j.label));
+                    let line = format!("job id={} state={state} label={label} {}", j.id, amounts(j));
+                    reply(s, &format!("{line} rate={} ahead={}{}", j.rate, j.ahead, ending(j)))?;
+                }
+                Ok(format!("ok jobs={}", jobs.len()))
             }
-            _ => reply(s, &format!("error unknown%20command%20{}", encode(word)))?,
-        }
+            "cancel" => match (field(&line, "job"), arg) {
+                (Some(id), _) => id.parse().map(|id| cancelled(Some(id))).map_err(|_| "bad job id".into()),
+                (None, Some("all")) => Ok(cancelled(None)),
+                _ => Ok("error cancel%20needs%20job=ID%20or%20all".into()),
+            },
+            "keep" => match arg {
+                Some("on" | "off") => {
+                    jobs.hold_keep(slot.id, arg == Some("on"));
+                    Ok("ok".into())
+                }
+                _ => Err("keep needs on or off".into()),
+            },
+            "hello" => Ok(greeting(shared)),
+            "quit" => return reply(s, "ok"),
+            _ => Err(format!("unknown command {word}")),
+        };
+        reply(s, &answer.unwrap_or_else(|e| format!("error {}", encode(&e))))?;
     }
     Ok(())
 }
 
-/// Reads range lines up to `end`. `None` (after answering with an error)
-/// when they are malformed or too many.
-fn read_ranges<S: Read + Write>(lines: &mut Lines, s: &mut S) -> io::Result<Option<Vec<(u64, u64)>>> {
-    let mut ranges = Vec::new();
-    let mut bad = None;
-    loop {
-        let Some(line) = lines.read(s)? else {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the client left in the middle of a request"));
-        };
+/// Reads range lines up to `end`, also when one of them is wrong.
+fn read_ranges(lines: &mut Lines, s: &mut impl Read) -> io::Result<Result<Vec<(u64, u64)>, String>> {
+    let mut ranges = Ok(Vec::new());
+    while let Some(line) = lines.read(s)? {
         if line == "end" {
-            break;
+            return Ok(ranges);
         }
-        if bad.is_some() {
-            continue;
-        }
+        let Ok(good) = &mut ranges else { continue };
         match parse_range(&line) {
-            Some(r) if ranges.len() < MAX_RANGES => ranges.push(r),
-            Some(_) => bad = Some(format!("more than {MAX_RANGES} ranges")),
-            None => bad = Some(format!("bad range line {line:?}")),
+            Some(r) if good.len() < MAX_RANGES => good.push(r),
+            Some(_) => ranges = Err(format!("more than {MAX_RANGES} ranges")),
+            None => ranges = Err(format!("bad range line {line:?}")),
         }
     }
-    if let Some(why) = bad {
-        reply(s, &format!("error {}", encode(&why)))?;
-        return Ok(None);
-    }
-    Ok(Some(ranges))
+    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the client left in the middle of a request"))
 }
 
-/// Sorted ranges with neighbors and overlaps joined.
+fn count(engine: &Engine, mut ranges: Vec<(u64, u64)>) -> Result<String, String> {
+    ranges.sort_unstable();
+    let c = engine.count_cached(&merge(ranges)).map_err(|e| e.to_string())?;
+    let ix = engine.stats().index;
+    let counts = format!("ok bytes={} on_ssd={} lines={} new_lines={}", c.bytes, c.present, c.lines, c.new_lines);
+    Ok(format!("{counts} free_lines={} slots={}", ix.slots - ix.used, ix.slots))
+}
+
+fn prefetch(jobs: &Prefetcher, line: &str, ranges: &[(u64, u64)]) -> Result<String, String> {
+    let label = field(line, "label").map(decode).unwrap_or_default();
+    let parallel = num(line, "parallel").unwrap_or(0).min(MAX_PARALLEL.into()) as u32;
+    let (id, total) = jobs.submit(&label, ranges, parallel)?;
+    info!(
+        "prefetch job {id} queued: {}, {} in {} range{}",
+        label.replace(char::is_control, ""),
+        human(total),
+        ranges.len(),
+        if ranges.len() == 1 { "" } else { "s" }
+    );
+    Ok(format!("ok job={id} total={total}"))
+}
+
+/// Joins neighbors and overlaps, and drops empty ranges.
 pub(crate) fn merge(sorted: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::with_capacity(sorted.len());
-    for (off, len) in sorted {
-        if len == 0 {
-            continue;
-        }
-        let end = off.saturating_add(len);
+    for (off, len) in sorted.into_iter().filter(|r| r.1 > 0) {
         match out.last_mut() {
-            Some(last) if off <= last.0 + last.1 => last.1 = last.1.max(end - last.0),
+            Some(last) if off <= last.0 + last.1 => last.1 = last.1.max(off.saturating_add(len) - last.0),
             _ => out.push((off, len)),
         }
     }
@@ -394,162 +320,100 @@ pub(crate) fn merge(sorted: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 fn greeting(sh: &Shared) -> String {
-    let st = sh.engine.stats();
+    let index = sh.engine.stats().index;
     let jobs = sh.prefetcher.jobs().iter().filter(|j| !j.state.finished()).count();
     format!(
         "ok name={} serial={} size={} cache={} used={} unit={} line={} jobs={jobs} version={}",
         encode(&sh.name),
         encode(&sh.serial),
         sh.engine.virtual_size(),
-        st.index.slots * Engine::LINE_SIZE,
-        st.index.used * Engine::LINE_SIZE,
+        index.slots * Engine::LINE_SIZE,
+        index.used * Engine::LINE_SIZE,
         sh.engine.fetch_unit(),
         Engine::LINE_SIZE,
         env!("CARGO_PKG_VERSION")
     )
 }
 
-fn progress_line(j: &JobInfo) -> String {
-    format!(
-        "progress job={} state={} fetched={} skipped={} missed={} total={} rate={}",
-        j.id,
-        j.state.as_str(),
-        j.fetched,
-        j.present,
-        j.missed,
-        j.total,
-        j.rate
-    )
+fn amounts(j: &JobInfo) -> String {
+    format!("fetched={} skipped={} missed={} total={}", j.fetched, j.present, j.missed, j.total)
 }
 
-fn done_line(j: &JobInfo) -> String {
-    let mut s = format!(
-        "done job={} state={} fetched={} skipped={} missed={} total={} seconds={:.1}",
-        j.id,
-        j.state.as_str(),
-        j.fetched,
-        j.present,
-        j.missed,
-        j.total,
-        j.elapsed.as_secs_f64()
-    );
-    if let Some(e) = &j.error {
-        s += &format!(" error={}", encode(e));
-    }
-    s
-}
-
-fn job_line(j: &JobInfo) -> String {
-    let mut s = format!(
-        "job id={} state={} label={} fetched={} skipped={} missed={} total={} rate={} ahead={} seconds={:.1}",
-        j.id,
-        j.state.as_str(),
-        encode(&j.label),
-        j.fetched,
-        j.present,
-        j.missed,
-        j.total,
-        j.rate,
-        j.ahead,
-        j.elapsed.as_secs_f64()
-    );
-    if let Some(e) = &j.error {
-        s += &format!(" error={}", encode(e));
-    }
-    s
+fn ending(j: &JobInfo) -> String {
+    let error = j.error.as_ref().map(|e| format!(" error={}", encode(e))).unwrap_or_default();
+    format!(" seconds={:.1}{error}", j.elapsed.as_secs_f64())
 }
 
 /// `12.3 GiB`, `850 MiB`.
 pub(crate) fn human(b: u64) -> String {
-    const GIB: f64 = (1u64 << 30) as f64;
-    const MIB: f64 = (1u64 << 20) as f64;
-    let f = b as f64;
-    if f >= 100.0 * GIB {
-        format!("{:.0} GiB", f / GIB)
-    } else if f >= GIB {
-        format!("{:.1} GiB", f / GIB)
-    } else if f >= 10.0 * MIB {
-        format!("{:.0} MiB", f / MIB)
-    } else {
-        format!("{:.1} MiB", f / MIB)
+    let mib = b as f64 / (1 << 20) as f64;
+    let gib = mib / 1024.0;
+    match gib {
+        100.0.. => format!("{gib:.0} GiB"),
+        1.0.. => format!("{gib:.1} GiB"),
+        _ if mib >= 10.0 => format!("{mib:.0} MiB"),
+        _ => format!("{mib:.1} MiB"),
     }
 }
 
 /// `1 h 02 min`, `3 min 05 s`, `12 s`.
 pub(crate) fn duration(secs: f64) -> String {
-    let s = secs.max(0.0).round() as u64;
-    if s >= 3600 {
-        format!("{} h {:02} min", s / 3600, s / 60 % 60)
-    } else if s >= 60 {
-        format!("{} min {:02} s", s / 60, s % 60)
-    } else {
-        format!("{s} s")
+    let s = secs.round() as u64;
+    match s {
+        3600.. => format!("{} h {:02} min", s / 3600, s / 60 % 60),
+        60.. => format!("{} min {:02} s", s / 60, s % 60),
+        _ => format!("{s} s"),
     }
 }
 
-/// The status file's prefetch lines for these jobs (as
-/// [`Prefetcher::jobs`] lists them): the running job, or the last one to
-/// finish.
+/// The status file's lines on the first of `jobs`: the running one, or the last that ended.
 pub(crate) fn status_lines(jobs: &[JobInfo]) -> Vec<(String, String)> {
-    let queued = jobs.iter().filter(|j| j.state == JobState::Queued).count();
     let Some(j) = jobs.first() else { return vec![("prefetch".into(), "none".into())] };
-    let text = job_text(j, queued);
-    let kv = |k: &str, v: String| (k.to_string(), v);
-    vec![
-        kv("prefetch", text),
-        kv("prefetch_job", j.id.to_string()),
-        kv("prefetch_state", j.state.as_str().into()),
-        kv("prefetch_label", j.label.clone()),
-        kv("prefetch_total_bytes", j.total.to_string()),
-        kv("prefetch_fetched_bytes", j.fetched.to_string()),
-        kv("prefetch_skipped_bytes", j.present.to_string()),
-        kv("prefetch_missed_bytes", j.missed.to_string()),
-        kv("prefetch_rate_bytes", j.rate.to_string()),
-        kv("prefetch_queued", queued.to_string()),
-    ]
+    let queued = jobs.iter().filter(|j| j.state == JobState::Queued).count();
+    let lines = [
+        ("", job_text(j, queued)),
+        ("_job", j.id.to_string()),
+        ("_state", j.state.as_str().into()),
+        ("_label", j.label.clone()),
+        ("_total_bytes", j.total.to_string()),
+        ("_fetched_bytes", j.fetched.to_string()),
+        ("_skipped_bytes", j.present.to_string()),
+        ("_missed_bytes", j.missed.to_string()),
+        ("_rate_bytes", j.rate.to_string()),
+        ("_queued", queued.to_string()),
+    ];
+    lines.map(|(key, value)| (format!("prefetch{key}"), value)).into()
 }
 
-/// A job for people: `done: Some Game, 12.0 GiB fetched, ...` or
-/// `running: Some Game, 1.2 GiB of 13.0 GiB (9%), ...`, with `queued` jobs
-/// waiting behind it.
+/// A job for people. `queued` counts the jobs behind it.
 fn job_text(j: &JobInfo, queued: usize) -> String {
-    let done = j.done();
-    let pct = if j.total > 0 { done as f64 * 100.0 / j.total as f64 } else { 100.0 };
+    let mut t = format!("{}: {}, ", j.state.as_str(), j.label);
     if j.state.finished() {
-        let what = match j.state {
-            JobState::Done => "done",
-            JobState::Cancelled => "cancelled",
-            _ => "failed",
-        };
-        let mut t = format!(
-            "{what}: {}, {} fetched, {} already on the SSD, in {}",
-            j.label,
-            human(j.fetched),
-            human(j.present),
-            duration(j.elapsed.as_secs_f64())
-        );
+        let took = duration(j.elapsed.as_secs_f64());
+        t += &format!("{} fetched, {} already on the SSD, in {took}", human(j.fetched), human(j.present));
         if j.missed > 0 {
             t += &format!(", {} left out", human(j.missed));
         }
-        if let (JobState::Failed | JobState::Cancelled, Some(e)) = (j.state, &j.error) {
+        if let Some(e) = j.error.as_ref().filter(|_| j.state != JobState::Done) {
             t += &format!(" ({e})");
         }
-        t
-    } else {
-        let mut t = format!("{}: {}, {} of {} ({pct:.0}%)", j.state.as_str(), j.label, human(done), human(j.total));
-        if j.state == JobState::Running && j.rate > 0 {
-            t += &format!(", {}/s", human(j.rate));
-            let left = j.total.saturating_sub(done);
-            t += &format!(", about {} left", duration(left as f64 / j.rate as f64));
-        }
-        if queued > 0 {
-            t += &format!(", {queued} more queued");
-        }
-        t
+        return t;
     }
+    let done = j.done();
+    let percent = if j.total > 0 { done as f64 * 100.0 / j.total as f64 } else { 100.0 };
+    t += &format!("{} of {} ({percent:.0}%)", human(done), human(j.total));
+    if j.state == JobState::Running && j.rate > 0 {
+        let left = j.total.saturating_sub(done) as f64 / j.rate as f64;
+        t += &format!(", {}/s, about {} left", human(j.rate), duration(left));
+    }
+    if queued > 0 {
+        t += &format!(", {queued} more queued");
+    }
+    t
 }
 
-/// The control channel of a serve: the prefetcher and the listener.
+/// The prefetcher of a serve and its control channel. When dropped it stops listening and stops the jobs;
+/// connections that are still open get errors from then on, and end when their clients leave.
 pub(crate) struct Control {
     shared: Arc<Shared>,
     listener: Option<platform::Listener>,
@@ -558,36 +422,29 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    /// Starts the prefetcher and listens on the drive's channel.
     pub(crate) fn start(cfg: &Config, engine: &Arc<Engine>, serial: &str) -> Result<Control, String> {
         let prefetcher =
             Prefetcher::start(engine.clone()).map_err(|e| format!("cannot start the prefetch threads: {e}"))?;
         let shared = Arc::new(Shared {
             name: cfg.name.clone(),
-            serial: serial.to_string(),
+            serial: serial.into(),
             engine: engine.clone(),
             prefetcher,
             conns: AtomicUsize::new(0),
             next_conn: AtomicU64::new(0),
             stop: AtomicBool::new(false),
         });
-        let listener = match platform::Listener::start(cfg, shared.clone()) {
-            Ok(l) => l,
-            Err(e) => {
-                shared.prefetcher.stop();
-                return Err(e);
-            }
-        };
-        Ok(Control { shared, listener: Some(listener), logged: Mutex::new(Vec::new()) })
+        let mut control = Control { shared: shared.clone(), listener: None, logged: Mutex::default() };
+        control.listener = Some(platform::Listener::start(cfg, shared)?);
+        Ok(control)
     }
 
     /// Where clients connect.
     pub(crate) fn describe(&self) -> String {
-        self.listener.as_ref().map_or_else(String::new, |l| l.describe())
+        self.listener.as_ref().map(|l| l.describe()).unwrap_or_default()
     }
 
-    /// Ends keep holds that ran out and logs the jobs that ended; returns
-    /// the status file's lines.
+    /// Ends the keep holds that ran out and logs the jobs that ended; returns lines for the status file.
     pub(crate) fn tick(&self) -> Vec<(String, String)> {
         self.shared.prefetcher.tick();
         let jobs = self.shared.prefetcher.jobs();
@@ -600,22 +457,11 @@ impl Control {
             }
         }
         logged.retain(|id| jobs.iter().any(|j| j.id == *id));
-        drop(logged);
         status_lines(&jobs)
     }
 
-    /// Cancels the jobs and takes no more (a detach began).
+    /// Cancels the jobs and takes no more.
     pub(crate) fn stop_jobs(&self) {
-        self.shared.prefetcher.stop();
-    }
-
-    /// Stops listening and stops the jobs. Connections still open get
-    /// errors from here on and end when their clients leave.
-    pub(crate) fn stop(mut self) {
-        self.shared.stop.store(true, SeqCst);
-        if let Some(l) = self.listener.take() {
-            l.stop();
-        }
         self.shared.prefetcher.stop();
     }
 }
@@ -626,10 +472,11 @@ impl Drop for Control {
         if let Some(l) = self.listener.take() {
             l.stop();
         }
+        self.stop_jobs();
     }
 }
 
-/// A connection to a drive's channel, from the client side.
+/// The client's side of a channel.
 pub(crate) struct Client {
     s: Box<dyn Duplex>,
     lines: Lines,
@@ -637,12 +484,14 @@ pub(crate) struct Client {
     pub hello: String,
 }
 
-/// A byte stream both ways.
 pub(crate) trait Duplex: Read + Write + Send {}
 impl<T: Read + Write + Send> Duplex for T {}
 
+fn closed(e: io::Error) -> String {
+    format!("the drive's control channel closed: {e}")
+}
+
 impl Client {
-    /// Says hello over an open stream.
     pub(crate) fn over(s: Box<dyn Duplex>) -> Result<Client, String> {
         let mut c = Client { s, lines: Lines::new(), hello: String::new() };
         c.hello = c.ask(HELLO)?;
@@ -650,18 +499,16 @@ impl Client {
     }
 
     pub(crate) fn send(&mut self, line: &str) -> Result<(), String> {
-        reply(&mut self.s, line).map_err(|e| format!("the drive's control channel closed: {e}"))
+        reply(&mut self.s, line).map_err(closed)
     }
 
     pub(crate) fn recv(&mut self) -> Result<String, String> {
-        match self.lines.read(&mut self.s) {
-            Ok(Some(l)) => Ok(l),
-            Ok(None) => Err("the drive's control channel closed".into()),
-            Err(e) => Err(format!("reading the drive's control channel failed: {e}")),
-        }
+        let line = self.lines.read(&mut self.s);
+        line.map_err(|e| format!("reading the drive's control channel failed: {e}"))?
+            .ok_or_else(|| "the drive's control channel closed".into())
     }
 
-    /// Sends a line and returns the answer, which must start with `ok`.
+    /// Returns the answer to a request, which starts with `ok`.
     pub(crate) fn ask(&mut self, line: &str) -> Result<String, String> {
         self.send(line)?;
         self.answer()
@@ -670,30 +517,22 @@ impl Client {
     fn answer(&mut self) -> Result<String, String> {
         let a = self.recv()?;
         if a == "ok" || a.starts_with("ok ") {
-            Ok(a)
-        } else if let Some(e) = a.strip_prefix("error ") {
-            Err(decode(e))
-        } else {
-            Err(format!("unexpected answer {a:?}"))
+            return Ok(a);
         }
+        Err(a.strip_prefix("error ").map_or_else(|| format!("unexpected answer {a:?}"), decode))
     }
 
-    /// Sends a request with ranges and returns the answer.
+    /// [`Client::ask`] for a request with ranges.
     pub(crate) fn ask_ranges(&mut self, line: &str, ranges: &[(u64, u64)]) -> Result<String, String> {
-        // One write per few thousand lines.
-        let mut buf = String::with_capacity(64 * 1024);
-        buf += line;
-        buf.push('\n');
-        for &(off, len) in ranges {
-            buf += &format!("{off:x} {len:x}\n");
-            if buf.len() > 60 * 1024 {
-                self.s.write_all(buf.as_bytes()).map_err(|e| format!("the drive's control channel closed: {e}"))?;
-                buf.clear();
+        let mut text = format!("{line}\n");
+        for (off, len) in ranges {
+            text += &format!("{off:x} {len:x}\n");
+            if text.len() > 60 << 10 {
+                self.s.write_all(text.as_bytes()).map_err(closed)?;
+                text.clear();
             }
         }
-        buf += "end\n";
-        self.s.write_all(buf.as_bytes()).map_err(|e| format!("the drive's control channel closed: {e}"))?;
-        let _ = self.s.flush();
+        self.send(&(text + "end"))?;
         self.answer()
     }
 }

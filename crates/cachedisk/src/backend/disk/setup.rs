@@ -29,52 +29,42 @@ use std::fmt;
 
 const MIB: u64 = 1 << 20;
 
-/// The smallest partition setup makes or takes.
+/// The smallest partition setup makes or takes, in bytes.
 pub(super) const MIN_SIZE: u64 = 1 << 30;
 
 /// A disk, as setup sees it.
 #[derive(Clone, Debug)]
 pub(super) struct DiskView {
-    /// What a pick names the disk by: the kernel's name for it (`sdb`),
-    /// Windows' number (`2`).
+    /// What a pick names it by: `sdb` on Linux, `2` on Windows.
     pub key: String,
     /// What lists show: `/dev/sdb`, `disk 2`.
     pub shown: String,
     /// "WDC WD40EFRX, SATA hard disk".
     pub about: String,
     pub size: u64,
-    /// Bytes per logical sector.
     pub sector: u32,
-    /// Its serial number and model, as far as known: they go into the
-    /// fingerprint.
+    /// Its serial number and model, as far as known, for the fingerprint.
     pub ident: String,
     pub table: Table,
-    /// Without a partition table: what the disk holds, if anything can be
-    /// seen (a file system on the whole disk).
+    /// Without a partition table: what the disk holds, if anything can be seen.
     pub holds: Option<String>,
     pub parts: Vec<PartView>,
     /// Why nothing on it can be picked: read-only, offline, ...
     pub refused: Option<String>,
-    /// The disk this computer runs from: setup never changes its
-    /// partitions (a cachedisk partition on it can be kept).
+    /// This computer runs from it: setup never changes its partitions, but can keep a cachedisk one.
     pub system: bool,
-    /// Why the whole disk is in use, beyond its partitions: "mounted at
-    /// /data", "in use by LVM, RAID or encryption (dm-0)".
+    /// Why the whole disk is in use, beyond its partitions; follows "it is".
     pub busy: Option<String>,
     pub warnings: Vec<String>,
 }
 
-/// A disk's partition table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Table {
-    /// None: [`DiskView::holds`] says what the disk holds.
     None,
     Gpt,
-    /// Another kind, in words ("an MBR partition table"): only the whole
-    /// disk can be used.
+    /// In words ("an MBR partition table"): only the whole disk can be used.
     Other(String),
-    /// Cannot be told (without administrator rights). Windows always
-    /// can: it reads the table when the disk arrives.
+    /// Cannot be told without admin rights. Windows always can.
     #[cfg_attr(windows, allow(dead_code))]
     Unknown,
 }
@@ -82,35 +72,45 @@ pub(super) enum Table {
 /// A partition, as setup sees it.
 #[derive(Clone, Debug)]
 pub(super) struct PartView {
-    /// Its number on the disk (Linux's, Windows').
     pub number: u32,
     /// What lists show: `/dev/sdb2`, `disk 2, partition 3`.
     pub shown: String,
-    /// Where it starts on the disk, and its size, in bytes.
+    /// On the disk, in bytes, as is `size`.
     pub start: u64,
     pub size: u64,
     /// GPT: its type, unique GUID and name, if they can be told.
     pub type_guid: Option<Guid>,
     pub id: Option<Guid>,
     pub name: String,
-    /// What it holds.
     pub contents: Result<Contents, String>,
-    /// Why it cannot be erased now: "mounted at /data", "swap space in
-    /// use". It follows "it is".
+    /// Why it cannot be erased now; follows "it is".
     pub busy: Option<String>,
 }
 
-/// What a pick names: one candidate of `volumes disk`.
+/// What a `disk_pick` names: a disk's `key`, with the fingerprint `fp` it had when listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PickId {
-    /// The whole disk `key`, with the fingerprint it had when listed.
-    Whole { key: String, fp: String },
-    /// Free space on it: start and length, in bytes.
-    Free { key: String, start: u64, len: u64, fp: String },
-    /// Partition `number`, replaced.
-    Part { key: String, number: u32, fp: String },
-    /// A partition of cachedisk's type, kept, with its unique GUID.
-    Keep { key: String, number: u32, id: Guid },
+    Whole {
+        key: String,
+        fp: String,
+    },
+    /// `start` and `len` in bytes.
+    Free {
+        key: String,
+        start: u64,
+        len: u64,
+        fp: String,
+    },
+    Part {
+        key: String,
+        number: u32,
+        fp: String,
+    },
+    Keep {
+        key: String,
+        number: u32,
+        id: Guid,
+    },
 }
 
 impl fmt::Display for PickId {
@@ -125,41 +125,36 @@ impl fmt::Display for PickId {
 }
 
 impl PickId {
-    /// A `disk_pick` value, as `volumes disk` lists it.
     pub fn parse(v: &str) -> Result<PickId, String> {
-        let bad = || format!("disk_pick {v:?} is not one that cachedisk volumes disk lists");
-        let key = |k: &str| {
-            let ok = !k.is_empty() && k.len() <= 32 && k.chars().all(|c| c.is_ascii_alphanumeric());
-            ok.then(|| k.to_string()).ok_or_else(bad)
-        };
-        let fp = |s: &str| {
-            let ok = s.len() == 8 && s.chars().all(|c| c.is_ascii_hexdigit());
-            ok.then(|| s.to_ascii_lowercase()).ok_or_else(bad)
-        };
-        let number = |s: &str| s.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(bad);
-        let bytes = |s: &str| s.parse::<u64>().map_err(|_| bad());
-        let f: Vec<&str> = v.trim().split(':').collect();
-        match f.as_slice() {
-            ["whole", k, p] => Ok(PickId::Whole { key: key(k)?, fp: fp(p)? }),
-            ["free", k, s, l, p] => Ok(PickId::Free { key: key(k)?, start: bytes(s)?, len: bytes(l)?, fp: fp(p)? }),
-            ["part", k, n, p] => Ok(PickId::Part { key: key(k)?, number: number(n)?, fp: fp(p)? }),
-            ["keep", k, n, g] => {
-                Ok(PickId::Keep { key: key(k)?, number: number(n)?, id: Guid::parse(g).ok_or_else(bad)? })
-            }
-            _ => Err(bad()),
+        PickId::read(v).ok_or_else(|| format!("disk_pick {v:?} is not one that cachedisk volumes disk lists"))
+    }
+
+    fn read(v: &str) -> Option<PickId> {
+        let fields: Vec<&str> = v.trim().split(':').collect();
+        let key = fields.get(1)?.to_string();
+        if !(1..=32).contains(&key.len()) || !key.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
         }
+        let fp = |s: &str| (s.len() == 8 && s.chars().all(|c| c.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase());
+        let number = |s: &str| s.parse().ok().filter(|&n| n > 0);
+        Some(match fields[..] {
+            ["whole", _, p] => PickId::Whole { key, fp: fp(p)? },
+            ["free", _, s, l, p] => PickId::Free { key, start: s.parse().ok()?, len: l.parse().ok()?, fp: fp(p)? },
+            ["part", _, n, p] => PickId::Part { key, number: number(n)?, fp: fp(p)? },
+            ["keep", _, n, id] => PickId::Keep { key, number: number(n)?, id: Guid::parse(id)? },
+            _ => return None,
+        })
     }
 
     pub fn key(&self) -> &str {
-        match self {
-            PickId::Whole { key, .. }
-            | PickId::Free { key, .. }
-            | PickId::Part { key, .. }
-            | PickId::Keep { key, .. } => key,
-        }
+        let (PickId::Whole { key, .. }
+        | PickId::Free { key, .. }
+        | PickId::Part { key, .. }
+        | PickId::Keep { key, .. }) = self;
+        key
     }
 
-    /// The bytes of the disk that setting the drive up changes or erases.
+    /// The start and length, in bytes, of what setting the drive up changes or erases.
     pub fn region(&self, d: &DiskView) -> Option<(u64, u64)> {
         match self {
             PickId::Whole { .. } => Some((0, d.size)),
@@ -171,56 +166,46 @@ impl PickId {
     }
 }
 
-/// A short fingerprint of what the disk is and how it is divided: its
-/// name, identity, size and partitions. A pick that was listed with
-/// another one is refused.
+/// Of what the disk is and how it is divided, but not of what takes admin rights to read.
 pub(super) fn fingerprint(d: &DiskView) -> String {
-    let mut b = Vec::new();
-    for s in [&d.key, &d.ident] {
-        b.extend_from_slice(s.as_bytes());
-        b.push(0);
-    }
-    b.extend_from_slice(&d.size.to_le_bytes());
-    b.extend_from_slice(&d.sector.to_le_bytes());
+    let mut b = format!("{}\0{}\0", d.key, d.ident).into_bytes();
+    b.extend(d.size.to_le_bytes());
+    b.extend(d.sector.to_le_bytes());
     for p in &d.parts {
-        b.extend_from_slice(&p.number.to_le_bytes());
-        b.extend_from_slice(&p.start.to_le_bytes());
-        b.extend_from_slice(&p.size.to_le_bytes());
+        b.extend(p.number.to_le_bytes());
+        b.extend(p.start.to_le_bytes());
+        b.extend(p.size.to_le_bytes());
     }
     format!("{:08x}", gpt::crc32(&b))
 }
 
-/// Where partitions can go on a disk of `size` bytes: from 1 MiB to 1 MiB
-/// before the end, whole MiBs (the end leaves room for the GPT's copy of
-/// itself; setup checks the table's own limits before it makes one).
+/// The first byte partitions can take on a disk of `size` bytes, and the one after the last: whole MiBs,
+/// with room at the end for the GPT's backup.
 pub(super) fn usable(size: u64) -> (u64, u64) {
     let hi = size.saturating_sub(MIB) / MIB * MIB;
     (MIB, hi.max(MIB))
 }
 
-/// The free regions of a GPT disk that could hold a drive: whole MiBs, at
-/// least [`MIN_SIZE`].
+/// The starts and lengths of a GPT disk's free regions that could hold a drive, in whole MiBs.
 pub(super) fn free_regions(d: &DiskView) -> Vec<(u64, u64)> {
-    let (lo, hi) = usable(d.size);
+    let (mut at, hi) = usable(d.size);
     let mut taken: Vec<(u64, u64)> = d.parts.iter().map(|p| (p.start, p.start.saturating_add(p.size))).collect();
     taken.sort_unstable();
     taken.push((hi, hi));
     let mut out = Vec::new();
-    let mut at = lo;
     for (s, e) in taken {
         let start = at.div_ceil(MIB) * MIB;
-        let end = s.min(hi) / MIB * MIB;
-        if end > start && end - start >= MIN_SIZE {
-            out.push((start, end - start));
+        let len = (s.min(hi) / MIB * MIB).saturating_sub(start);
+        if len >= MIN_SIZE {
+            out.push((start, len));
         }
         at = at.max(e);
     }
     out
 }
 
-/// Partitions a computer may need, which setup never replaces, and what
-/// they are.
-fn protected(t: Guid) -> Option<&'static str> {
+/// What a partition that setup never replaces is.
+fn protected(t: Guid) -> Option<String> {
     const KNOWN: [(&str, &str); 7] = [
         ("C12A7328-F81F-11D2-BA4B-00A0C93EC93B", "an EFI system partition, which this computer may need to start"),
         ("21686148-6449-6E6F-744E-656564454649", "a BIOS boot partition, which this computer may need to start"),
@@ -230,20 +215,26 @@ fn protected(t: Guid) -> Option<&'static str> {
         ("AF9B60A0-1431-4F62-BC68-3311714A69AD", "part of a Windows dynamic disk"),
         ("E75CAF8F-F680-4CEE-AFA3-B001E56EFC2D", "part of a Windows storage pool"),
     ];
-    KNOWN.iter().find(|(g, _)| Guid::parse(g) == Some(t)).map(|(_, what)| *what)
+    KNOWN.iter().find(|(g, _)| Guid::parse(g) == Some(t)).map(|(_, what)| format!("it is {what}"))
 }
 
 fn too_small(len: u64) -> Option<String> {
     (len < MIN_SIZE).then(|| format!("it is too small: a drive needs at least {}", fmt_size(MIN_SIZE)))
 }
 
-fn on_system(d: &DiskView) -> Option<String> {
-    d.system.then(|| format!("{} is the disk this computer runs from, which setup never changes", d.shown))
+fn it_is(busy: &Option<String>) -> Option<String> {
+    busy.as_ref().map(|b| format!("it is {b}"))
+}
+
+/// Why nothing new can be made on the disk.
+fn untouchable(d: &DiskView) -> Option<String> {
+    let system = || format!("{} is the disk this computer runs from, which setup never changes", d.shown);
+    d.refused.clone().or_else(|| d.system.then(system))
 }
 
 /// What a partition holds, in a few words.
-fn short(c: &Result<Contents, String>) -> String {
-    match c {
+fn short(p: &PartView) -> String {
+    match &p.contents {
         Ok(Contents::Blank) => "blank".into(),
         Ok(Contents::Cachedisk(h)) => format!("the cachedisk volume {:?}", h.label),
         Ok(Contents::Other(what)) => what.clone(),
@@ -251,46 +242,32 @@ fn short(c: &Result<Contents, String>) -> String {
     }
 }
 
-/// " named "x"", for a partition with a name.
 fn named(p: &PartView) -> String {
     if p.name.is_empty() {
-        String::new()
-    } else {
-        format!(" named {:?}", p.name)
+        return String::new();
     }
+    format!(" named {:?}", p.name)
 }
 
-/// What setup can do with a disk, as `volumes disk` lists it: kept
-/// cachedisk partitions, free space, the whole disk, then each partition
-/// that could be replaced.
+/// What setup can do with a disk, in the order `volumes disk` lists it.
 pub(super) fn candidates(d: &DiskView) -> Vec<Candidate> {
     let fp = fingerprint(d);
-    let gpt = d.table == Table::Gpt;
-    let mut out = Vec::new();
-    if gpt {
-        for p in d.parts.iter().filter(|p| p.type_guid == Some(PARTITION_TYPE)) {
-            if let Some(id) = p.id {
-                out.push(keep(d, p, id));
-            }
-        }
-        for (start, len) in free_regions(d) {
-            out.push(free(d, &fp, start, len));
-        }
+    if d.table != Table::Gpt {
+        return vec![whole(d, &fp)];
     }
+    let of_type =
+        |ours: bool| d.parts.iter().filter(move |p| p.type_guid.is_some_and(|t| (t == PARTITION_TYPE) == ours));
+    let mut out: Vec<Candidate> = of_type(true).filter_map(|p| Some(keep(d, p, p.id?))).collect();
+    out.extend(free_regions(d).into_iter().map(|region| free(d, &fp, region)));
     // An empty GPT disk is free space already.
-    if !(gpt && d.parts.is_empty()) {
+    if !d.parts.is_empty() {
         out.push(whole(d, &fp));
     }
-    if gpt {
-        for p in d.parts.iter().filter(|p| p.type_guid.is_some_and(|t| t != PARTITION_TYPE)) {
-            out.push(replace(d, &fp, p));
-        }
-    }
+    out.extend(of_type(false).map(|p| replace(d, &fp, p)));
     out
 }
 
-/// What setup's command line names a pick by, as the picked one's
-/// [`named`](crate::backend::Pick::named) does.
+/// What setup's command line names a pick by.
 #[cfg(any(windows, target_os = "linux"))]
 fn named_by(pick: &PickId) -> String {
     super::sys::shown(pick)
@@ -325,71 +302,53 @@ fn keep(d: &DiskView, p: &PartView, id: Guid) -> Candidate {
     let detail = format!("cachedisk's partition{}, on {} ({}, {})", named(p), d.shown, d.about, fmt_size(d.size));
     Candidate {
         contents: p.contents.clone(),
-        blocked: d
-            .refused
-            .clone()
-            .or_else(|| p.busy.as_ref().map(|b| format!("it is {b}")))
-            .or_else(|| too_small(p.size)),
+        blocked: d.refused.clone().or_else(|| it_is(&p.busy)).or_else(|| too_small(p.size)),
         volume: Some(VolumeId { backend: super::KIND_NAME, value: id.to_string() }),
-        // The drive it was made for: its name is "cachedisk NAME".
+        // See `partition_name`.
         name: p.name.strip_prefix("cachedisk ").and_then(drive_name_from),
         ..candidate(d, pick, p.shown.clone(), detail, p.size)
     }
 }
 
-fn free(d: &DiskView, fp: &str, start: u64, len: u64) -> Candidate {
+fn free(d: &DiskView, fp: &str, (start, len): (u64, u64)) -> Candidate {
     let pick = PickId::Free { key: d.key.clone(), start, len, fp: fp.into() };
     let title = format!("{} (free space from {})", d.shown, fmt_size(start));
     let detail = format!("{}, {}: a new partition in free space; nothing is erased", d.about, fmt_size(d.size));
-    Candidate { blocked: d.refused.clone().or_else(|| on_system(d)), ..candidate(d, pick, title, detail, len) }
+    Candidate { blocked: untouchable(d), ..candidate(d, pick, title, detail, len) }
 }
 
 fn whole(d: &DiskView, fp: &str) -> Candidate {
     let pick = PickId::Whole { key: d.key.clone(), fp: fp.into() };
     let (lo, hi) = usable(d.size);
-    let len = hi - lo;
     let title = format!("{} (the whole disk)", d.shown);
     let detail = format!("{}, {}: a new GPT partition table with one partition", d.about, fmt_size(d.size));
-    let table = match &d.table {
-        Table::Gpt => "a GPT partition table".to_string(),
-        Table::Other(what) => what.clone(),
-        Table::None | Table::Unknown => "a partition table".to_string(),
+    let count = match d.parts.len() {
+        1 => "1 partition".to_string(),
+        n => format!("{n} partitions"),
     };
-    let contents = match (&d.table, d.parts.len(), &d.holds) {
-        (Table::None, _, None) => Ok(Contents::Blank),
-        (Table::None, _, Some(what)) => Ok(Contents::Other(what.clone())),
-        (Table::Unknown, 0, _) => Err("only an administrator can read it".to_string()),
-        (Table::Unknown, n, _) => Ok(Contents::Other(partitions(n))),
-        (_, 0, _) => Ok(Contents::Other(format!("{table}, empty"))),
-        (_, n, _) => Ok(Contents::Other(format!("{table} with {}", partitions(n)))),
+    let divided = |table: &str| {
+        let parts = if d.parts.is_empty() { ", empty".into() } else { format!(" with {count}") };
+        Ok(Contents::Other(format!("{table}{parts}")))
     };
-    let erases = if !d.parts.is_empty() {
-        let list: Vec<String> = d.parts.iter().map(|p| format!("{} ({})", p.shown, short(&p.contents))).collect();
-        Some(format!("everything on it: {}", list.join(", ")))
-    } else {
-        match (&d.table, &d.holds) {
-            (Table::None, Some(what)) => Some(format!("what it holds ({what})")),
-            (Table::Unknown, _) => Some("whatever it holds (only an administrator can tell)".into()),
-            _ => None,
+    let contents = match &d.table {
+        Table::None => Ok(d.holds.clone().map_or(Contents::Blank, Contents::Other)),
+        Table::Unknown if d.parts.is_empty() => Err("only an administrator can read it".into()),
+        Table::Unknown => Ok(Contents::Other(count)),
+        Table::Gpt => divided("a GPT partition table"),
+        Table::Other(what) => divided(what),
+    };
+    let erases = match (&d.table, &d.holds) {
+        _ if !d.parts.is_empty() => {
+            let list: Vec<String> = d.parts.iter().map(|p| format!("{} ({})", p.shown, short(p))).collect();
+            Some(format!("everything on it: {}", list.join(", ")))
         }
+        (Table::None, Some(what)) => Some(format!("what it holds ({what})")),
+        (Table::Unknown, _) => Some("whatever it holds (only an administrator can tell)".into()),
+        _ => None,
     };
-    let blocked = d
-        .refused
-        .clone()
-        .or_else(|| on_system(d))
-        .or_else(|| d.parts.iter().find_map(|p| p.busy.as_ref().map(|b| format!("{} is {b}", p.shown))))
-        .or_else(|| d.busy.as_ref().map(|b| format!("it is {b}")))
-        .or_else(|| too_small(len));
-    Candidate { contents, erases, blocked, ..candidate(d, pick, title, detail, len) }
-}
-
-/// "1 partition", "3 partitions".
-fn partitions(n: usize) -> String {
-    if n == 1 {
-        "1 partition".into()
-    } else {
-        format!("{n} partitions")
-    }
+    let busy_part = || d.parts.iter().find_map(|p| Some(format!("{} is {}", p.shown, p.busy.as_ref()?)));
+    let blocked = untouchable(d).or_else(busy_part).or_else(|| it_is(&d.busy)).or_else(|| too_small(hi - lo));
+    Candidate { contents, erases, blocked, ..candidate(d, pick, title, detail, hi - lo) }
 }
 
 fn replace(d: &DiskView, fp: &str, p: &PartView) -> Candidate {
@@ -402,17 +361,13 @@ fn replace(d: &DiskView, fp: &str, p: &PartView) -> Candidate {
         d.about,
         fmt_size(d.size)
     );
-    let blocked = d
-        .refused
-        .clone()
-        .or_else(|| on_system(d))
-        .or_else(|| p.busy.as_ref().map(|b| format!("it is {b}")))
-        .or_else(|| p.type_guid.and_then(protected).map(|what| format!("it is {what}")))
-        .or_else(|| too_small(p.size));
     Candidate {
         contents: p.contents.clone(),
-        erases: Some(format!("the partition {} and what it holds ({})", p.shown, short(&p.contents))),
-        blocked,
+        erases: Some(format!("the partition {} and what it holds ({})", p.shown, short(p))),
+        blocked: untouchable(d)
+            .or_else(|| it_is(&p.busy))
+            .or_else(|| p.type_guid.and_then(protected))
+            .or_else(|| too_small(p.size)),
         ..candidate(d, pick, p.shown.clone(), detail, p.size)
     }
 }
@@ -420,7 +375,6 @@ fn replace(d: &DiskView, fp: &str, p: &PartView) -> Candidate {
 #[cfg(any(windows, target_os = "linux"))]
 pub(super) use imp::SETUP;
 
-/// The setup steps (Windows and Linux).
 #[cfg(any(windows, target_os = "linux"))]
 mod imp {
     use super::super::{partition_name, sys};
@@ -428,48 +382,43 @@ mod imp {
     use crate::backend::{Answers, BackendSetup, Found, Pick, PickSettings, Question, Reach, UndoStep};
     use crate::setup::step;
     use cachedisk_engine::align::AlignedBuf;
-    use cachedisk_engine::IoMode;
+    use cachedisk_engine::{IoMode, Storage};
     use std::collections::BTreeMap;
     use std::io;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    pub(in super::super) struct Setup;
+    pub struct Setup;
 
-    pub(in super::super) static SETUP: Setup = Setup;
+    pub static SETUP: Setup = Setup;
 
     impl BackendSetup for Setup {
-        /// None: the disks of this computer are listed.
         fn questions(&self) -> &'static [Question] {
             &[]
         }
 
         fn find(&self, _: &Answers) -> Result<Found, String> {
-            let disks = sys::disks()?;
-            Ok(Found { about: Vec::new(), candidates: disks.iter().flat_map(candidates).collect() })
+            Ok(Found { about: Vec::new(), candidates: sys::disks()?.iter().flat_map(candidates).collect() })
         }
 
         fn request(&self, m: &mut BTreeMap<String, String>) -> Result<Box<dyn Pick>, String> {
             let v = m.remove("disk_pick").ok_or("the request has no disk_pick (cachedisk volumes disk lists them)")?;
             let pick = PickId::parse(&v)?;
-            // A new partition gets its unique GUID now: it goes into the
-            // drive's settings before the partition is made.
-            let id = match &pick {
-                PickId::Keep { id, .. } => *id,
+            // A new partition gets its GUID now: the drive's settings are written before it is made.
+            let id = match pick {
+                PickId::Keep { id, .. } => id,
                 _ => Guid(crate::admin::random_uuid()?.0),
             };
             Ok(Box::new(Picked { named: sys::shown(&pick), pick, id }))
         }
     }
 
-    /// A disk, part of one or a partition picked for a new drive.
     #[derive(Debug)]
-    pub(in super::super) struct Picked {
-        pub pick: PickId,
-        /// The partition's unique GUID: the kept one's, or the new one's.
-        pub id: Guid,
-        /// `/dev/sdb`, `disk 2, partition 3`.
-        pub named: String,
+    struct Picked {
+        pick: PickId,
+        /// The kept partition's unique GUID, or the new one's.
+        id: Guid,
+        named: String,
     }
 
     impl Pick for Picked {
@@ -485,104 +434,82 @@ mod imp {
             PickSettings { lines: format!("backend = disk\ndisk_partition = {}\n", self.id), files: Vec::new() }
         }
 
-        /// Looks at the disk again, then makes the partition (erasing
-        /// what the pick erases, if the request lets it) and clears its
-        /// first and last MiB. A kept partition is left as it is.
         fn reach(&self, how: &Reach, undo: &mut Vec<UndoStep>) -> Result<(), String> {
-            step(&format!("Looking at {} again", self.named));
-            let disks = sys::disks()?;
+            let named = &self.named;
+            step(&format!("Looking at {named} again"));
             let want = self.pick.to_string();
-            let d = disks.iter().find(|d| d.key == self.pick.key());
-            let c = d.and_then(|d| candidates(d).into_iter().find(|c| c.pick.iter().any(|(_, v)| *v == want)));
-            let (Some(d), Some(c)) = (d, c) else {
-                return Err(format!(
-                    "{} is not as it was when its disk was listed (or it is gone): list the disks again",
-                    self.named
-                ));
-            };
+            let disks = sys::disks()?;
+            let found = disks.iter().find(|d| d.key == self.pick.key()).and_then(|d| {
+                let c = candidates(d).into_iter().find(|c| c.pick[0].1 == want)?;
+                Some((d, c))
+            });
+            let (d, c) = found.ok_or_else(|| {
+                format!("{named} is not as it was when its disk was listed (or it is gone): list the disks again")
+            })?;
             if let Some(b) = &c.blocked {
-                return Err(format!("{} cannot hold a drive: {b}", self.named));
+                return Err(format!("{named} cannot hold a drive: {b}"));
             }
-            let (start, len) = self.pick.region(d).ok_or("the partition is gone")?;
-            for path in how.protected {
-                if sys::under(path)
-                    .iter()
-                    .any(|(k, s, l)| *k == d.key && *s < start.saturating_add(len) && start < s.saturating_add(*l))
-                {
-                    return Err(format!(
-                        "{} is on {}, where the drive's partition would go",
-                        path.display(),
-                        self.named
-                    ));
-                }
+            let (mut start, mut len) = self.pick.region(d).ok_or("the partition is gone")?;
+            let overlaps = |(key, s, l): &(String, u64, u64)| {
+                *key == d.key && *s < start.saturating_add(len) && start < s.saturating_add(*l)
+            };
+            if let Some(path) = how.protected.iter().find(|p| sys::under(p).iter().any(overlaps)) {
+                return Err(format!("{} is on {named}, where the drive's partition would go", path.display()));
             }
-            let kind = match &self.pick {
+            let kind = match self.pick {
                 PickId::Keep { .. } => return Ok(()),
                 PickId::Whole { .. } => MakeKind::Whole,
                 PickId::Free { .. } => MakeKind::Free,
-                PickId::Part { number, .. } => MakeKind::Replace { number: *number },
+                PickId::Part { number, .. } => MakeKind::Replace { number },
             };
             if let Some(what) = &c.erases {
                 if !how.may_erase {
                     return Err(format!(
-                        "setting the drive up on {} erases {what}: that needs format = yes and erase_other_data = \
-                         yes{}",
-                        self.named,
+                        "setting the drive up on {named} erases {what}: that needs format = yes and \
+                         erase_other_data = yes{}",
                         if cfg!(windows) { "" } else { " (through pkexec: cachedisk setup-erase)" }
                     ));
                 }
                 (how.confirm)(&format!(
-                    "Erase {what}, and set up the drive {} on {}?\n\nEverything there will be lost, and this cannot \
-                     be undone.",
-                    how.drive, self.named
+                    "Erase {what}, and set up the drive {} on {named}?\n\nEverything there will be lost, and this \
+                     cannot be undone.",
+                    how.drive
                 ))?;
             }
-            let (start, len) = match kind {
-                MakeKind::Whole => {
-                    let (lo, hi) = usable(d.size);
-                    (lo, hi - lo)
-                }
-                _ => (start, len),
-            };
+            if kind == MakeKind::Whole {
+                let (lo, hi) = usable(d.size);
+                (start, len) = (lo, hi - lo);
+            }
             step(&format!("Making cachedisk's partition on {}", d.shown));
             let m = Making { disk: d, kind, start, len, id: self.id, name: partition_name(how.drive) };
             sys::make(&m, undo)?;
             step("Clearing the start and end of the new partition");
-            clear_ends(self.id)
+            clear_ends(&*sys::open(self.id, IoMode::Handles(1))?.storage)
+                .map_err(|e| format!("cannot clear the new partition: {e}"))
         }
     }
 
-    /// Zeros a new partition's first and last MiB, where a partition table,
-    /// a file system or a cachedisk header would be: setup then finds it
-    /// blank, whatever the disk held there before. A disk that says it is
-    /// not ready is asked again for up to [`READY_WAIT`].
-    fn clear_ends(id: Guid) -> Result<(), String> {
-        let o = sys::open(id, IoMode::Handles(1))?;
-        let s = &*o.storage;
-        let (size, sector) = (s.size(), s.sector_size() as u64);
+    /// Zeros a new partition's first and last MiB, where a partition table, a file system or a cachedisk
+    /// header would be, so that setup finds it blank.
+    fn clear_ends(s: &dyn Storage) -> io::Result<()> {
+        let (size, sector) = (s.size(), u64::from(s.sector_size()));
         let zeros = AlignedBuf::zeroed(MIB as usize);
-        let until = Instant::now() + READY_WAIT;
+        let until = Instant::now() + Duration::from_secs(10);
         for at in [0, size.saturating_sub(MIB) / sector * sector] {
             let len = (size - at).min(MIB) as usize;
-            again_while(until, not_ready, || s.write_at(at, &zeros[..len]))
-                .map_err(|e| format!("cannot clear the new partition: {e}"))?;
+            again_while(until, not_ready, || s.write_at(at, &zeros[..len]))?;
         }
-        again_while(until, not_ready, || s.flush()).map_err(|e| format!("cannot clear the new partition: {e}"))
+        again_while(until, not_ready, || s.flush())
     }
 
-    /// How long setup waits for a disk that says it is not ready.
-    const READY_WAIT: Duration = Duration::from_secs(10);
-
-    /// Windows' "the device is not ready" (ERROR_NOT_READY). A disk said it
-    /// once in CI to the first write after setup changed its partition
-    /// table: it says so for as long as it is taking a change in.
-    pub(super) fn not_ready(e: &io::Error) -> bool {
+    /// Windows' "the device is not ready" (ERROR_NOT_READY). A disk said it once in CI to the first write
+    /// after setup changed its partition table: it says so for as long as it is taking a change in.
+    pub fn not_ready(e: &io::Error) -> bool {
         cfg!(windows) && e.raw_os_error() == Some(21)
     }
 
-    /// Runs `f` until it succeeds, fails in a way `transient` does not
-    /// name, or `until` has passed, 100 ms apart.
-    pub(super) fn again_while<T>(
+    /// Runs `f` every 100 ms for as long as it fails with a `transient` error, until `until` has passed.
+    pub fn again_while<T>(
         until: Instant,
         transient: fn(&io::Error) -> bool,
         mut f: impl FnMut() -> io::Result<T>,
@@ -596,10 +523,9 @@ mod imp {
     }
 }
 
-/// What kind of partition setup makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MakeKind {
-    /// A new GPT partition table with this one partition.
+    /// A new GPT with this one partition.
     Whole,
     /// A new partition in free space.
     Free,
@@ -611,12 +537,11 @@ pub(super) enum MakeKind {
 pub(super) struct Making<'a> {
     pub disk: &'a DiskView,
     pub kind: MakeKind,
-    /// Where on the disk, in bytes (Windows' own tools place a whole disk's
-    /// partition after the partition Windows reserves).
+    /// On the disk, in bytes, as is `len`. Windows' own tools place a whole disk's partition after the one
+    /// Windows reserves.
     pub start: u64,
     pub len: u64,
     pub id: Guid,
-    /// "cachedisk NAME".
     pub name: String,
 }
 

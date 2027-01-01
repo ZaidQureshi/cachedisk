@@ -14,7 +14,7 @@
 
 use super::direct::Direct;
 use super::qos::CpuLatency;
-use crate::outbox::{self, Outbox, Reply};
+use crate::outbox::{self, Done as _, Outbox, Reply};
 use cachedisk_engine::align::{AlignedBuf, BufPool};
 use cachedisk_engine::{fault_of, Engine, Fault};
 use iscsi_target::{debug, info, warn, TargetStats};
@@ -43,48 +43,42 @@ pub(crate) const FLAG_HAS_FLAGS: u64 = 1 << 0;
 pub(crate) const FLAG_SEND_FLUSH: u64 = 1 << 2;
 pub(crate) const FLAG_SEND_FUA: u64 = 1 << 3;
 pub(crate) const FLAG_SEND_TRIM: u64 = 1 << 5;
-/// The server answers every connection alike, so the kernel may spread a
-/// device's requests over several (needed for more than one).
+/// The kernel may spread a device's requests over several connections.
 pub(crate) const FLAG_CAN_MULTI_CONN: u64 = 1 << 8;
 
 const EIO: u32 = 5;
 const EINVAL: u32 = 22;
 
-/// The largest piece of a request handed to the engine at once.
+/// The most of a request that the engine gets at once.
 const MAX_ENGINE_IO: usize = 8 << 20;
 
-/// The largest read or write taken; the kernel sends at most 32 MiB. A trim
-/// can be up to 4 GiB: it carries no data.
+/// The largest read or write taken; the kernel sends at most 32 MiB. A trim, without data, can have 4 GiB.
 const MAX_REQUEST: u32 = 64 << 20;
 
-/// Write data the readers may hold before they wait for the workers.
+/// Bytes of writes that wait for the workers, past which the readers wait too.
 const MAX_QUEUED_BYTES: usize = 256 << 20;
 
-/// How long a held request waits before it is tried again (the engine has
-/// already waited `nas_wait` for the NAS by then).
+/// Between two tries of a held request. The engine has waited `nas_wait` for the NAS before each fails.
 const HOLD_RETRY: Duration = Duration::from_millis(100);
 
-/// Read buffers up to this size come from the small pool.
+/// The largest read buffer of the small pool.
 const SMALL_READ: usize = 128 << 10;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// How the server runs.
 #[derive(Clone)]
 pub(crate) struct Tuning {
-    /// Threads for reads, and as many for the other requests.
+    /// Threads for reads, and as many again for the other requests.
     pub workers: usize,
-    /// Replies that wait for the same connection go out together.
+    /// See [`Outbox`].
     pub batching: bool,
-    /// Our end's socket send buffer; `None`: the system's default.
+    /// In bytes; `None`: the system's default.
     pub send_buffer: Option<usize>,
-    /// Told of every request, to keep the CPUs awake while they come.
+    /// Told of every request.
     pub qos: Option<Arc<CpuLatency>>,
-    /// Reads the read cache holds entirely are read straight from the cache
-    /// file, at most this many at once on each connection (0: no limit);
-    /// `None`: every read goes to the workers.
+    /// The most direct reads at once on each connection (0: no limit); `None` turns them off.
     pub direct: Option<usize>,
 }
 
@@ -95,18 +89,18 @@ impl Default for Tuning {
 }
 
 pub(super) struct Request {
-    /// The connection it came on, which its reply goes back on.
-    pub conn: usize,
-    pub cmd: u16,
-    pub flags: u16,
+    conn: usize,
+    cmd: u16,
+    flags: u16,
     pub cookie: [u8; 8],
     pub from: u64,
     pub len: u32,
-    /// A write's data.
-    pub data: Option<AlignedBuf>,
-    pub received: Instant,
+    /// Of a write.
+    data: AlignedBuf,
+    received: Instant,
 }
 
+/// See [`TargetStats`] for most of these.
 #[derive(Default)]
 pub(super) struct Counters {
     commands: AtomicU64,
@@ -114,41 +108,34 @@ pub(super) struct Counters {
     queued_ns: AtomicU64,
     reads: AtomicU64,
     read_queued_ns: AtomicU64,
-    errors: AtomicU64,
-    holds: AtomicU64,
-    /// Reads answered straight from the cache file, not counted in
-    /// `commands`, and the time from planning each to its reply.
     pub direct_reads: AtomicU64,
     pub direct_ns: AtomicU64,
-    /// Reads that went to the workers because `direct` were in flight.
     pub direct_full: AtomicU64,
-    /// Large reads that went to the workers because other requests were in
-    /// flight.
     pub direct_large: AtomicU64,
+    errors: AtomicU64,
+    /// Requests that were held.
+    holds: AtomicU64,
 }
 
-/// What the connections' senders report back: requests answered, and the
-/// read buffers they no longer need.
+/// What the outboxes report back to: the requests in flight, and the pools of read buffers.
 pub(super) struct Replied {
     /// Requests taken and not yet answered.
-    pub(super) in_flight: AtomicUsize,
+    pub in_flight: AtomicUsize,
     small: BufPool,
     large: BufPool,
 }
 
 impl Replied {
-    /// A buffer for a read of `len` bytes.
-    pub(super) fn take(&self, len: usize) -> AlignedBuf {
-        if len <= SMALL_READ {
-            self.small.take(len)
+    fn pool(&self, size: usize) -> &BufPool {
+        if size <= SMALL_READ {
+            &self.small
         } else {
-            self.large.take(len)
+            &self.large
         }
     }
 
-    /// A request taken that will not be answered: its connection is ending.
-    pub(super) fn not_answered(&self) {
-        self.in_flight.fetch_sub(1, Relaxed);
+    pub(super) fn take(&self, len: usize) -> AlignedBuf {
+        self.pool(len).take(len)
     }
 }
 
@@ -158,11 +145,8 @@ impl outbox::Done for Replied {
     }
 
     fn recycle(&self, buf: AlignedBuf) {
-        if buf.capacity() == 0 {
-        } else if buf.capacity() <= SMALL_READ {
-            self.small.put(buf);
-        } else {
-            self.large.put(buf);
+        if buf.capacity() > 0 {
+            self.pool(buf.capacity()).put(buf);
         }
     }
 }
@@ -179,35 +163,34 @@ pub(super) struct Shared {
     pub reads: WorkQueue<Request>,
     others: WorkQueue<Request>,
     pub replied: Arc<Replied>,
-    /// Of the requests in flight, the ones waiting for the NAS.
+    /// Requests in flight that wait for the NAS.
     held: AtomicUsize,
-    /// Bytes of write data waiting for a worker, and its condition.
+    /// Bytes of writes that wait for a worker, and that they became fewer.
     queued: Mutex<usize>,
     queued_cv: Condvar,
-    /// Why the connections ended, once one has.
+    /// Why the connections ended: with the first, all do.
     ended: Mutex<Option<String>>,
-    /// Write data buffers.
-    bufs: BufPool,
+    write_bufs: BufPool,
     qos: Option<Arc<CpuLatency>>,
     pub n: Counters,
-    /// Each connection's direct reads, when they are on.
-    direct: Vec<Option<Direct>>,
+    /// One per connection, or none at all.
+    direct: Vec<Direct>,
 }
 
-/// The server of a device's connections.
+/// The server of one device.
 pub(crate) struct Server {
     shared: Arc<Shared>,
-    /// The connections' reader threads, their completion threads (direct
-    /// reads) and the workers: stopped in that order.
     receivers: Vec<JoinHandle<()>>,
-    completers: Vec<JoinHandle<()>>,
-    workers: Vec<JoinHandle<()>>,
+    /// The threads of the direct reads and the workers.
+    others: Vec<JoinHandle<()>>,
+}
+
+fn spawn(name: String, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().name(name).spawn(f)
 }
 
 impl Server {
-    /// Serves the connections `socks` (one per connection of the device)
-    /// with `tuning.workers` threads for reads and as many for the other
-    /// requests.
+    /// Serves `socks`, one per connection of the device.
     pub(crate) fn start(engine: Arc<Engine>, socks: Vec<UnixStream>, tuning: Tuning) -> io::Result<Server> {
         assert!(!socks.is_empty(), "no connection to serve");
         let replied = Arc::new(Replied {
@@ -216,28 +199,19 @@ impl Server {
             large: BufPool::new(64, 8 << 20),
         });
         let mut conns = Vec::new();
-        for s in &socks {
+        for sock in socks {
             if let Some(b) = tuning.send_buffer {
-                if let Err(e) = outbox::set_send_buffer(s, b) {
+                if let Err(e) = outbox::set_send_buffer(&sock, b) {
                     warn!("cannot set an NBD connection's send buffer to {b} bytes: {e}");
                 }
             }
-            let out = Outbox::new(s.try_clone()?, tuning.batching, replied.clone());
-            conns.push(Conn { sock: s.try_clone()?, out, requests: AtomicU64::new(0) });
+            let out = Outbox::new(sock.try_clone()?, tuning.batching, replied.clone());
+            conns.push(Conn { sock, out, requests: AtomicU64::new(0) });
         }
-        let mut direct: Vec<Option<Direct>> = socks.iter().map(|_| None).collect();
-        if let Some(max) = tuning.direct {
-            for (i, d) in direct.iter_mut().enumerate() {
-                match Direct::open(&engine, i, max) {
-                    Ok(o) => *d = Some(o),
-                    Err(why) => {
-                        warn!("NBD reads of cache hits go to the workers: {why}");
-                        direct = socks.iter().map(|_| None).collect();
-                        break;
-                    }
-                }
-            }
-        }
+        let direct = match tuning.direct {
+            Some(max) => (0..conns.len()).map(|conn| Direct::open(&engine, conn, max)).collect(),
+            None => Ok(Vec::new()),
+        };
         let shared = Arc::new(Shared {
             engine,
             conns,
@@ -245,50 +219,54 @@ impl Server {
             others: WorkQueue::new(),
             replied,
             held: AtomicUsize::new(0),
-            queued: Mutex::new(0),
+            queued: Mutex::default(),
             queued_cv: Condvar::new(),
-            ended: Mutex::new(None),
-            bufs: BufPool::new(256, 8 << 20),
-            qos: tuning.qos.clone(),
+            ended: Mutex::default(),
+            write_bufs: BufPool::new(256, 8 << 20),
+            qos: tuning.qos,
             n: Counters::default(),
-            direct,
+            direct: direct.unwrap_or_else(|why| {
+                warn!("NBD reads of cache hits go to the workers: {why}");
+                Vec::new()
+            }),
         });
-        let mut server =
-            Server { shared: shared.clone(), receivers: Vec::new(), completers: Vec::new(), workers: Vec::new() };
-        let spawn = |name: String, f: Box<dyn FnOnce() + Send>| thread::Builder::new().name(name).spawn(f);
-        let started = (|| {
-            for i in 0..tuning.workers.max(1) * 2 {
-                let sh = shared.clone();
-                let (name, reads) = if i % 2 == 0 { ("nbd-read", true) } else { ("nbd-exec", false) };
-                let q = Box::new(move || work(&sh, if reads { &sh.reads } else { &sh.others }));
-                server.workers.push(spawn(name.into(), q)?);
-            }
-            for i in 0..socks.len() {
-                if shared.direct[i].is_some() {
-                    let sh = shared.clone();
-                    let run = Box::new(move || sh.direct[i].as_ref().expect("checked above").run(&sh));
-                    server.completers.push(spawn(format!("nbd-direct-{i}"), run)?);
-                }
-            }
-            for (i, sock) in socks.into_iter().enumerate() {
-                let sh = shared.clone();
-                server.receivers.push(spawn(format!("nbd-rx-{i}"), Box::new(move || receive(&sh, i, sock)))?);
-            }
-            Ok(())
-        })();
-        match started {
-            Ok(()) => Ok(server),
-            Err(e) => {
-                server.stop("a thread did not start");
-                Err(e)
-            }
+        let mut server = Server { shared, receivers: Vec::new(), others: Vec::new() };
+        if let Err(e) = server.start_threads(tuning.workers.max(1)) {
+            server.stop("a thread did not start");
+            return Err(e);
         }
+        Ok(server)
     }
 
-    /// The most direct reads in flight on each connection (0: no limit),
-    /// when reads of cache hits go straight to the cache file.
+    fn start_threads(&mut self, workers: usize) -> io::Result<()> {
+        for _ in 0..workers {
+            let sh = self.shared.clone();
+            self.others.push(spawn("nbd-read".into(), move || work(&sh, &sh.reads))?);
+            let sh = self.shared.clone();
+            self.others.push(spawn("nbd-exec".into(), move || work(&sh, &sh.others))?);
+        }
+        for i in 0..self.shared.direct.len() {
+            let sh = self.shared.clone();
+            self.others.push(spawn(format!("nbd-direct-{i}"), move || sh.direct[i].run(&sh))?);
+        }
+        for i in 0..self.shared.conns.len() {
+            let sh = self.shared.clone();
+            let run = move || {
+                let direct = sh.direct.get(i);
+                let why = receive(&sh, i, direct);
+                if let Some(d) = direct {
+                    d.submit();
+                }
+                sh.end(&why);
+            };
+            self.receivers.push(spawn(format!("nbd-rx-{i}"), run)?);
+        }
+        Ok(())
+    }
+
+    /// The limit of direct reads on each connection (0: none); `None` when they are off.
     pub(crate) fn direct_reads(&self) -> Option<usize> {
-        self.shared.direct.first().and_then(Option::as_ref).map(Direct::max)
+        self.shared.direct.first().map(|d| d.max)
     }
 
     /// Why the connections ended, once one has.
@@ -296,8 +274,7 @@ impl Server {
         lock(&self.shared.ended).clone()
     }
 
-    /// Requests taken and not yet answered, and how many of them wait for
-    /// the NAS.
+    /// Requests taken and not yet answered, and how many of them wait for the NAS.
     pub(crate) fn in_flight(&self) -> (usize, usize) {
         (self.shared.replied.in_flight.load(Relaxed), self.shared.held.load(Relaxed))
     }
@@ -322,36 +299,24 @@ impl Server {
         (self.shared.n.errors.load(Relaxed), self.shared.n.holds.load(Relaxed))
     }
 
-    /// Requests taken on each connection, and the replies sent on all of
-    /// them with the send rounds they took.
+    /// Requests taken on each connection, and the replies on all of them with the rounds they were sent in.
     pub(crate) fn connection_counts(&self) -> (Vec<u64>, u64, u64) {
         let conns = &self.shared.conns;
-        let (mut replies, mut rounds) = (0, 0);
-        for c in conns {
-            let (r, n) = c.out.counts();
-            replies += r;
-            rounds += n;
-        }
-        (conns.iter().map(|c| c.requests.load(Relaxed)).collect(), replies, rounds)
+        let (replies, rounds): (Vec<u64>, Vec<u64>) = conns.iter().map(|c| c.out.counts()).unzip();
+        let requests = conns.iter().map(|c| c.requests.load(Relaxed)).collect();
+        (requests, replies.iter().sum(), rounds.iter().sum())
     }
 
-    /// Ends the connections on our side and waits for the threads. Requests
-    /// still in flight are not answered: the kernel sends them again on the
-    /// next connection.
+    /// Ends the connections and waits for the threads. The kernel sends requests that were not answered again on
+    /// its next connection.
     pub(crate) fn stop(mut self, why: &str) {
         self.shared.end(why);
         self.shared.shutdown();
-        // Readers first: once they have gone, no direct read starts, and the
-        // completion threads can wait for the last ones to end.
-        for t in self.receivers.drain(..) {
-            let _ = t.join();
-        }
-        for d in self.shared.direct.iter().flatten() {
-            d.stop();
-        }
-        for t in self.completers.drain(..).chain(self.workers.drain(..)) {
-            let _ = t.join();
-        }
+        let join = |threads: &mut Vec<JoinHandle<()>>| threads.drain(..).for_each(|t| drop(t.join()));
+        join(&mut self.receivers);
+        // Only now, as no direct read starts any more.
+        self.shared.direct.iter().for_each(Direct::stop);
+        join(&mut self.others);
         let (requests, replies, rounds) = self.connection_counts();
         if replies > 0 {
             let per = if requests.len() > 1 {
@@ -365,44 +330,49 @@ impl Server {
 }
 
 impl Shared {
-    pub(super) fn end(&self, why: &str) {
-        let mut e = lock(&self.ended);
-        if e.is_none() {
+    /// Ends all connections. Only the first reason counts.
+    fn end(&self, why: &str) {
+        lock(&self.ended).get_or_insert_with(|| {
             debug!("NBD connection ended: {why}");
-            *e = Some(why.to_string());
-        }
-        drop(e);
+            why.into()
+        });
         self.reads.close();
         self.others.close();
         self.queued_cv.notify_all();
     }
 
-    pub(super) fn shutdown(&self) {
+    fn shutdown(&self) {
         for c in &self.conns {
             let _ = c.sock.shutdown(Shutdown::Both);
         }
     }
 
-    /// The connections are ending (or have ended).
+    /// Takes the result of sending replies: a failure ends the connections.
+    pub(super) fn sent(&self, result: io::Result<()>) {
+        if let Err(e) = result {
+            self.end(&format!("sending a reply failed: {e}"));
+            self.shutdown();
+        }
+    }
+
     pub(super) fn ending(&self) -> bool {
         lock(&self.ended).is_some()
     }
 
-    /// Runs `op`, holding the request while the NAS is away for now.
-    fn held<R>(&self, mut op: impl FnMut() -> io::Result<R>) -> io::Result<R> {
+    /// Runs `op`, again and again while the NAS is away for now.
+    fn hold<R>(&self, mut op: impl FnMut() -> io::Result<R>) -> io::Result<R> {
         let mut holding = false;
         let r = loop {
             match op() {
-                Err(e) if fault_of(&e) == Some(Fault::NasWaiting) && lock(&self.ended).is_none() => {
-                    if !holding {
-                        holding = true;
-                        self.held.fetch_add(1, Relaxed);
-                        self.n.holds.fetch_add(1, Relaxed);
-                    }
-                    thread::sleep(HOLD_RETRY);
-                }
+                Err(e) if fault_of(&e) == Some(Fault::NasWaiting) && !self.ending() => {}
                 r => break r,
             }
+            if !holding {
+                holding = true;
+                self.held.fetch_add(1, Relaxed);
+                self.n.holds.fetch_add(1, Relaxed);
+            }
+            thread::sleep(HOLD_RETRY);
         };
         if holding {
             self.held.fetch_sub(1, Relaxed);
@@ -410,35 +380,20 @@ impl Shared {
         r
     }
 
-    /// Runs a request; a read's data goes to `read_buf`, which holds
-    /// `r.len` bytes.
+    /// A read's data goes to `read_buf`, which has the request's length.
     fn execute(&self, r: &Request, read_buf: &mut AlignedBuf) -> io::Result<()> {
-        let (from, len) = (r.from, r.len as usize);
+        let len = r.len as usize;
+        let mut parts = (0..len).step_by(MAX_ENGINE_IO).map(|at| (r.from + at as u64, at..len.min(at + MAX_ENGINE_IO)));
         match r.cmd {
             CMD_READ => {
-                let mut done = 0;
-                while done < len {
-                    let n = MAX_ENGINE_IO.min(len - done);
-                    let at = from + done as u64;
-                    self.held(|| self.engine.read(at, &mut read_buf[done..done + n]))?;
-                    done += n;
-                }
-                Ok(())
+                parts.try_for_each(|(at, part)| self.hold(|| self.engine.read(at, &mut read_buf[part.clone()])))
             }
             CMD_WRITE => {
-                let data = r.data.as_deref().unwrap_or(&[]);
                 let fua = r.flags & CMD_FLAG_FUA != 0;
-                let mut done = 0;
-                while done < len {
-                    let n = MAX_ENGINE_IO.min(len - done);
-                    let at = from + done as u64;
-                    self.held(|| self.engine.write(at, &data[done..done + n], fua))?;
-                    done += n;
-                }
-                Ok(())
+                parts.try_for_each(|(at, part)| self.hold(|| self.engine.write(at, &r.data[part.clone()], fua)))
             }
-            CMD_FLUSH => self.held(|| self.engine.flush()),
-            CMD_TRIM => self.held(|| self.engine.unmap(from, len as u64)),
+            CMD_FLUSH => self.hold(|| self.engine.flush()),
+            CMD_TRIM => self.hold(|| self.engine.unmap(r.from, len as u64)),
             _ => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("unknown NBD command {}", r.cmd))),
         }
     }
@@ -469,99 +424,83 @@ pub(super) fn reply_head(cookie: &[u8; 8], error: u32) -> [u8; REPLY_LEN] {
     h
 }
 
-/// Reads requests from connection `conn` until the kernel closes it or
-/// sends DISC; then every connection ends.
-fn receive(sh: &Shared, conn: usize, sock: UnixStream) {
-    let mut rd = BufReader::with_capacity(64 << 10, sock);
-    let direct = sh.direct[conn].as_ref();
-    let why = loop {
-        if rd.buffer().len() < REQUEST_LEN {
-            // No whole request waiting: the direct reads of those taken in
-            // so far start before this thread waits for more.
-            if let Some(d) = direct {
-                d.submit();
-            }
+/// Reads the requests of connection `conn` until it ends, and returns why it did.
+fn receive(sh: &Shared, conn: usize, direct: Option<&Direct>) -> String {
+    let mut rd = BufReader::with_capacity(64 << 10, &sh.conns[conn].sock);
+    loop {
+        if let (Some(d), true) = (direct, rd.buffer().len() < REQUEST_LEN) {
+            // The reads taken so far start before this thread waits for more requests.
+            d.submit();
         }
         let mut h = [0u8; REQUEST_LEN];
-        if let Err(e) = rd.read_exact(&mut h) {
-            break if e.kind() == io::ErrorKind::UnexpectedEof {
-                "the kernel closed the connection".to_string()
-            } else {
-                format!("reading a request failed: {e}")
-            };
+        match rd.read_exact(&mut h) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return "the kernel closed the connection".into(),
+            Err(e) => return format!("reading a request failed: {e}"),
         }
         let word = |at: usize| u32::from_be_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]);
-        let magic = word(0);
+        let (magic, ty, len) = (word(0), word(4), word(24));
         if magic != REQUEST_MAGIC {
-            break format!("a request with magic {magic:#x}");
+            return format!("a request with magic {magic:#x}");
         }
-        let ty = word(4);
-        let mut cookie = [0u8; 8];
-        cookie.copy_from_slice(&h[8..16]);
-        let from = u64::from_be_bytes([h[16], h[17], h[18], h[19], h[20], h[21], h[22], h[23]]);
-        let len = word(24);
-        let (cmd, flags) = ((ty & 0xffff) as u16, (ty >> 16) as u16);
+        let mut req = Request {
+            conn,
+            cmd: ty as u16,
+            flags: (ty >> 16) as u16,
+            cookie: [h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]],
+            from: u64::from(word(16)) << 32 | u64::from(word(20)),
+            len,
+            data: AlignedBuf::new(),
+            received: Instant::now(),
+        };
         if let Some(q) = &sh.qos {
             q.touch();
         }
-        if cmd == CMD_DISC {
-            break "the kernel disconnected the device".to_string();
-        }
-        if len > MAX_REQUEST && (cmd == CMD_READ || cmd == CMD_WRITE) {
-            break format!("a {} of {len} bytes", name(cmd));
-        }
-        let mut req = Request { conn, cmd, flags, cookie, from, len, data: None, received: Instant::now() };
-        if cmd == CMD_WRITE {
-            if let Some(d) = direct {
-                d.submit();
-            }
-            // Wait while the workers have much write data to get through.
-            {
-                let mut q = lock(&sh.queued);
-                while *q > MAX_QUEUED_BYTES && lock(&sh.ended).is_none() {
-                    q = sh.queued_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        match req.cmd {
+            CMD_DISC => return "the kernel disconnected the device".into(),
+            CMD_READ | CMD_WRITE if len > MAX_REQUEST => return format!("a {} of {len} bytes", name(req.cmd)),
+            CMD_WRITE => {
+                if let Some(d) = direct {
+                    d.submit();
                 }
-                *q += len as usize;
+                let full = |queued: &mut usize| *queued > MAX_QUEUED_BYTES && !sh.ending();
+                *sh.queued_cv.wait_while(lock(&sh.queued), full).unwrap_or_else(|e| e.into_inner()) += len as usize;
+                req.data = sh.write_bufs.take(len as usize);
+                if let Err(e) = rd.read_exact(&mut req.data) {
+                    return format!("reading a write's data failed: {e}");
+                }
+                req.received = Instant::now();
             }
-            let mut b = sh.bufs.take(len as usize);
-            if let Err(e) = rd.read_exact(&mut b) {
-                break format!("reading a write's data failed: {e}");
-            }
-            req.data = Some(b);
-            req.received = Instant::now();
+            _ => {}
         }
         sh.replied.in_flight.fetch_add(1, Relaxed);
         sh.conns[conn].requests.fetch_add(1, Relaxed);
-        if cmd != CMD_READ {
+        if req.cmd != CMD_READ {
             sh.others.push(req);
-        } else if let Some(req) = match direct {
+            continue;
+        }
+        let left = match direct {
             Some(d) => d.start(sh, req),
             None => Some(req),
-        } {
+        };
+        if let Some(req) = left {
             sh.reads.push(req);
         }
-    };
-    if let Some(d) = direct {
-        d.submit();
     }
-    sh.end(&why);
 }
 
 fn work(sh: &Shared, q: &WorkQueue<Request>) {
     let mut w = q.worker();
     while let Some(mut r) = w.pop() {
-        let picked = Instant::now();
-        let queued = (picked - r.received).as_nanos() as u64;
+        let queued = r.received.elapsed().as_nanos() as u64;
         let mut read_buf = if r.cmd == CMD_READ { sh.replied.take(r.len as usize) } else { AlignedBuf::new() };
         let result = sh.execute(&r, &mut read_buf);
-        if let Some(d) = r.data.take() {
-            let n = d.len();
-            sh.bufs.put(d);
-            *lock(&sh.queued) -= n;
+        if r.cmd == CMD_WRITE {
+            sh.write_bufs.put(std::mem::take(&mut r.data));
+            *lock(&sh.queued) -= r.len as usize;
             sh.queued_cv.notify_all();
         }
-        // Counted before the reply goes out, so the counters include every
-        // request the kernel has an answer to.
+        // Before the reply goes out, so that the counters include every request the kernel has an answer to.
         let n = &sh.n;
         n.commands.fetch_add(1, Relaxed);
         n.command_ns.fetch_add(r.received.elapsed().as_nanos() as u64, Relaxed);
@@ -570,21 +509,16 @@ fn work(sh: &Shared, q: &WorkQueue<Request>) {
             n.reads.fetch_add(1, Relaxed);
             n.read_queued_ns.fetch_add(queued, Relaxed);
         }
-        let reply = match &result {
-            Ok(()) if r.cmd == CMD_READ => Reply::short(reply_head(&r.cookie, 0)).with_data(read_buf, 0),
-            Ok(()) => Reply::short(reply_head(&r.cookie, 0)),
+        let reply = match result {
+            Ok(()) => Reply::short(reply_head(&r.cookie, 0)).with_data(read_buf, 0),
             Err(e) => {
                 n.errors.fetch_add(1, Relaxed);
                 warn!("NBD {} of {} bytes at {} failed: {e}", name(r.cmd), r.len, r.from);
-                outbox::Done::recycle(&*sh.replied, read_buf);
-                Reply::short(reply_head(&r.cookie, errno(e)))
+                sh.replied.recycle(read_buf);
+                Reply::short(reply_head(&r.cookie, errno(&e)))
             }
         };
-        // In flight until the kernel has its answer (the sender counts it).
-        if let Err(e) = sh.conns[r.conn].out.send(reply) {
-            sh.end(&format!("sending a reply failed: {e}"));
-            sh.shutdown();
-        }
+        sh.sent(sh.conns[r.conn].out.send(reply));
     }
 }
 

@@ -16,33 +16,31 @@ use super::setup::{DiskView, MakeKind, Making, PartView, PickId, Table};
 use super::{Held, Opened, PARTITION_TYPE};
 use crate::admin::fmt_size;
 use crate::backend::{contents_of, Contents, UndoStep};
-use cachedisk_engine::{unix, IoMode};
+use cachedisk_engine::{unix, IoMode, Storage};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 
 /// A partition the kernel shows.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Located {
-    /// Its device: `/dev/sdb2`.
-    pub dev: PathBuf,
-    /// Its disk's name: `sdb`.
-    pub disk: String,
-    /// Its number on the disk: 2.
-    pub number: u32,
-    /// Where it starts on the disk, and its size, in bytes.
-    pub start: u64,
-    pub size: u64,
+struct Located {
+    /// The kernel's name for it, `sdb2`, and for its disk, `sdb`.
+    name: String,
+    disk: String,
+    /// Linux counts from 1.
+    number: u32,
+    /// On the disk, in bytes, as is `size`.
+    start: u64,
+    size: u64,
 }
 
-/// A line of sysfs, trimmed.
-pub(super) fn sysfs(path: impl AsRef<Path>) -> Option<String> {
+fn sysfs(path: impl AsRef<Path>) -> Option<String> {
     std::fs::read_to_string(path).ok().map(|s| s.trim().to_string())
 }
 
@@ -50,170 +48,138 @@ fn block(name: &str) -> PathBuf {
     Path::new("/sys/class/block").join(name)
 }
 
-/// The names in a sysfs folder (a disk's holders, a device's slaves).
-fn names_in(dir: impl AsRef<Path>) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-        .unwrap_or_default();
-    v.sort();
-    v
+fn is_partition(name: &str) -> bool {
+    block(name).join("partition").exists()
 }
 
-/// What the kernel shows about the partition called `name` (`sdb2`).
+fn dev(name: &str) -> PathBuf {
+    Path::new("/dev").join(name)
+}
+
+fn file_name(path: &Path) -> Option<String> {
+    Some(path.file_name()?.to_string_lossy().into_owned())
+}
+
+/// Sorted; none if the folder cannot be read.
+fn names_in(dir: impl AsRef<Path>) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut names: Vec<String> = entries.map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
 fn partition(name: &str) -> Result<Located, String> {
     let dir = block(name);
     let number = sysfs(dir.join("partition"))
         .and_then(|n| n.parse().ok())
         .ok_or_else(|| format!("/dev/{name} is not a partition"))?;
-    // Both in 512-byte units, whatever the disk's sector size.
-    let sectors = |f: &str| sysfs(dir.join(f)).and_then(|n| n.parse::<u64>().ok()).map(|n| n * 512);
-    let (start, size) =
-        sectors("start").zip(sectors("size")).ok_or_else(|| format!("/dev/{name}: no size in sysfs"))?;
+    // In 512-byte units, whatever the disk's sector size.
+    let bytes = |f: &str| Some(sysfs(dir.join(f))?.parse::<u64>().ok()? * 512);
+    let (start, size) = bytes("start").zip(bytes("size")).ok_or_else(|| format!("/dev/{name}: no size in sysfs"))?;
     let disk = std::fs::canonicalize(&dir)
         .ok()
-        .and_then(|p| p.parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().into_owned()))
+        .and_then(|p| file_name(p.parent()?))
         .ok_or_else(|| format!("/dev/{name}: cannot tell its disk"))?;
-    Ok(Located { dev: Path::new("/dev").join(name), disk, number, start, size })
+    Ok(Located { name: name.into(), disk, number, start, size })
 }
 
-/// The partition `number` of the disk `disk`, as the kernel names it:
-/// `sdb2`, `nvme0n1p2`.
+/// As the kernel names it: `sdb2`, `nvme0n1p2`.
 fn part_name(disk: &str, number: u32) -> String {
-    if disk.ends_with(|c: char| c.is_ascii_digit()) {
-        format!("{disk}p{number}")
-    } else {
-        format!("{disk}{number}")
-    }
+    let p = if disk.ends_with(|c: char| c.is_ascii_digit()) { "p" } else { "" };
+    format!("{disk}{p}{number}")
 }
 
-/// Finds the partition with this unique GUID: by udev's name for it, else
-/// in every partitioned disk's table.
+/// Finds the partition by udev's name for it, or else in every partitioned disk's table.
 fn locate(id: Guid) -> Result<Located, String> {
     let link = Path::new("/dev/disk/by-partuuid").join(id.to_string().to_ascii_lowercase());
-    if let Ok(dev) = std::fs::canonicalize(&link) {
-        let name = dev.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        return partition(&name);
+    if let Ok(dev) = std::fs::canonicalize(link) {
+        return partition(&file_name(&dev).unwrap_or_default());
     }
-    let mut disks: Vec<String> = Vec::new();
-    let mut parts: Vec<Located> = Vec::new();
+    let mut tables = HashMap::new();
     for name in names_in("/sys/class/block") {
-        if let Ok(p) = partition(&name) {
-            if !disks.contains(&p.disk) {
-                disks.push(p.disk.clone());
-            }
-            parts.push(p);
-        }
-    }
-    for d in disks {
-        let Ok(table) = read_table(&d) else { continue };
-        if let Some(e) = table.entries.iter().find(|e| e.id == id) {
-            if let Some(p) = parts.iter().find(|p| p.disk == d && p.number == e.index + 1) {
-                return Ok(p.clone());
-            }
+        let Ok(p) = partition(&name) else { continue };
+        let table = tables.entry(p.disk.clone()).or_insert_with(|| read_table(&p.disk).ok());
+        let entry = table.as_ref().and_then(|(_, t)| t.entries.iter().find(|e| e.id == id));
+        if entry.is_some_and(|e| e.index + 1 == p.number) {
+            return Ok(p);
         }
     }
     Err(format!("no partition has the GUID {id} (is its disk attached?)"))
 }
 
-/// The GPT of the disk called `disk` (`sdb`), and its sector size.
-pub(super) fn read_table(disk: &str) -> Result<TableOf, String> {
-    let path = Path::new("/dev").join(disk);
-    let f = File::open(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let (size, sector) = unix::block_device_size(&f).map_err(|e| format!("{}: {e}", path.display()))?;
-    let table = gpt::read(sector as u64, size, &mut |off, buf| f.read_exact_at(buf, off))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(TableOf {
-        sector: sector as u64,
-        entries: table.entries,
-        first_usable: table.first_usable,
-        last_usable: table.last_usable,
-    })
+/// The disk's sector size and GPT.
+fn read_table(disk: &str) -> Result<(u64, gpt::Gpt), String> {
+    let path = dev(disk);
+    let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let f = File::open(&path).map_err(|e| format!("cannot read {}", at(&e)))?;
+    let (size, sector) = unix::block_device_size(&f).map_err(|e| at(&e))?;
+    let table = gpt::read(sector.into(), size, &mut |off, buf| f.read_exact_at(buf, off)).map_err(|e| at(&e))?;
+    Ok((sector.into(), table))
 }
 
-/// A disk's GPT.
-pub(super) struct TableOf {
-    pub sector: u64,
-    pub entries: Vec<gpt::Entry>,
-    /// The first and last sectors partitions may use.
-    pub first_usable: u64,
-    pub last_usable: u64,
-}
-
-/// Refuses the partition unless the disk's own table lists it where the
-/// kernel shows it, with this GUID and cachedisk's type.
+/// Refuses the partition unless the disk's own table lists it where the kernel shows it, with this GUID
+/// and cachedisk's type.
 fn check(p: &Located, id: Guid) -> Result<(), String> {
-    let t = read_table(&p.disk)?;
-    let e = t.entries.iter().find(|e| e.index + 1 == p.number).ok_or_else(|| {
-        format!("the partition table of /dev/{} has no partition {}: refusing {}", p.disk, p.number, p.dev.display())
-    })?;
+    let Located { name, disk, number, .. } = p;
+    let (sector, table) = read_table(disk)?;
+    let e =
+        table.entries.iter().find(|e| e.index + 1 == *number).ok_or_else(|| {
+            format!("the partition table of /dev/{disk} has no partition {number}: refusing /dev/{name}")
+        })?;
     if e.id != id {
-        return Err(format!("partition {} of /dev/{} has the GUID {}, not {id}: refusing it", p.number, p.disk, e.id));
+        return Err(format!("partition {number} of /dev/{disk} has the GUID {}, not {id}: refusing it", e.id));
     }
     if e.type_guid != PARTITION_TYPE {
         return Err(format!(
-            "the partition {id} ({}) is not of cachedisk's type: its type is {}. A drive's partition always is, so \
-             it holds something else: refusing it",
-            p.dev.display(),
+            "the partition {id} (/dev/{name}) is not of cachedisk's type: its type is {}. A drive's partition \
+             always is, so it holds something else: refusing it",
             e.type_guid
         ));
     }
-    if e.range(t.sector) != (p.start, p.size) {
+    if e.range(sector) != (p.start, p.size) {
         return Err(format!(
-            "the partition table of /dev/{} places partition {} elsewhere than the kernel does: refusing it (has \
-             the table changed? partx -u /dev/{} tells the kernel)",
-            p.disk, p.number, p.disk
+            "the partition table of /dev/{disk} places partition {number} elsewhere than the kernel does: refusing \
+             it (has the table changed? partx -u /dev/{disk} tells the kernel)"
         ));
     }
     Ok(())
 }
 
-/// What the disk is, for messages: its model, its bus, SSD or hard disk.
-pub(super) struct DiskFacts {
-    pub model: String,
-    pub bus: &'static str,
-    pub rotational: Option<bool>,
-    pub discard: bool,
-    pub removable: bool,
+struct DiskFacts {
+    model: String,
+    /// "" if not known.
+    bus: &'static str,
+    rotational: Option<bool>,
+    discard: bool,
+    removable: bool,
 }
 
-pub(super) fn disk_facts(disk: &str) -> DiskFacts {
+fn disk_facts(disk: &str) -> DiskFacts {
     let dir = block(disk);
-    let path = std::fs::canonicalize(&dir).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let bus = if path.contains("/usb") {
-        "USB"
-    } else if path.contains("/nvme") {
-        "NVMe"
-    } else if path.contains("/ata") {
-        "SATA"
-    } else if path.contains("/virtio") {
-        "virtual"
-    } else {
-        ""
-    };
-    let model = sysfs(dir.join("device/model")).unwrap_or_default();
+    let path = std::fs::canonicalize(&dir).unwrap_or_default().to_string_lossy().into_owned();
+    let buses = [("/usb", "USB"), ("/nvme", "NVMe"), ("/ata", "SATA"), ("/virtio", "virtual")];
+    let bus = buses.iter().find(|(part, _)| path.contains(part)).map_or("", |b| b.1);
+    let flag = |f: &str| sysfs(dir.join(f)).map(|v| v == "1");
     DiskFacts {
-        model,
+        model: sysfs(dir.join("device/model")).unwrap_or_default(),
         bus,
-        rotational: sysfs(dir.join("queue/rotational")).map(|r| r == "1"),
-        discard: sysfs(dir.join("queue/discard_max_bytes")).and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > 0),
-        removable: sysfs(dir.join("removable")).is_some_and(|r| r == "1") || bus == "USB",
+        rotational: flag("queue/rotational"),
+        discard: sysfs(dir.join("queue/discard_max_bytes")).is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n > 0)),
+        removable: flag("removable") == Some(true) || bus == "USB",
     }
 }
 
 impl DiskFacts {
     /// "WDC WD40EFRX, SATA hard disk".
-    pub fn describe(&self) -> String {
+    fn describe(&self) -> String {
         let kind = match self.rotational {
             Some(true) => "hard disk",
             Some(false) => "SSD",
             None => "disk",
         };
-        let on = [self.bus, kind].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ");
-        if self.model.is_empty() {
-            on
-        } else {
-            format!("{}, {on}", self.model)
-        }
+        let model = if self.model.is_empty() { String::new() } else { format!("{}, ", self.model) };
+        let space = if self.bus.is_empty() { "" } else { " " };
+        format!("{model}{}{space}{kind}", self.bus)
     }
 }
 
@@ -221,112 +187,95 @@ pub(super) fn open(id: Guid, io: IoMode) -> Result<Opened, String> {
     open_with(id, io, None)
 }
 
-/// As [`open`], with the handle this process may hold on the partition
-/// still: a new handle on its open file, if it is still the partition's.
+/// `held`: what this process may still hold on the partition. If it does, the new handle is on that open
+/// file.
 pub(super) fn open_with(id: Guid, _io: IoMode, held: Option<&Held>) -> Result<Opened, String> {
     let p = locate(id)?;
     check(&p, id)?;
     let facts = disk_facts(&p.disk);
-    // Trims go to an SSD that takes them, and not to a hard disk.
     let trim = facts.discard && facts.rotational != Some(true);
-    let (storage, direct, same) = match held.and_then(|h| Some((h.again(&p.dev)?, h.direct))) {
-        Some((s, direct)) => (s, direct, true),
+    let node = dev(&p.name);
+    let shown = node.display();
+    let again = held.and_then(|h| Some((h.again(&node)?, h.direct)));
+    let same = if again.is_some() { ", on the open file this process held" } else { "" };
+    let (storage, direct) = match again {
+        Some(a) => a,
         None => {
-            let part =
-                unix::open_partition(&p.dev, trim).map_err(|e| format!("cannot open {}: {e}", p.dev.display()))?;
-            (part.storage, part.direct, false)
+            let part = unix::open_partition(&node, trim).map_err(|e| format!("cannot open {shown}: {e}"))?;
+            (part.storage, part.direct)
         }
     };
-    use cachedisk_engine::Storage;
     if storage.size() != p.size {
-        return Err(format!(
-            "{} opens as {} bytes, and the kernel shows {}: refusing it",
-            p.dev.display(),
-            storage.size(),
-            p.size
-        ));
+        let size = storage.size();
+        return Err(format!("{shown} opens as {size} bytes, and the kernel shows {}: refusing it", p.size));
     }
     let desc = format!(
-        "{}, partition {} of /dev/{} ({}), {}, {}-byte sectors{}{}",
-        p.dev.display(),
+        "{shown}, partition {} of /dev/{} ({}), {}, {}-byte sectors{}{same}",
         p.number,
         p.disk,
         facts.describe(),
         fmt_size(p.size),
         storage.sector_size(),
-        if direct { "" } else { ", through the page cache" },
-        if same { ", on the open file this process held" } else { "" }
+        if direct { "" } else { ", through the page cache" }
     );
-    let file = Arc::new(storage);
-    let held = Held::new(&file, &p.dev, direct, None);
-    Ok(Opened { storage: file, desc, rotational: facts.rotational, held })
+    let storage = Arc::new(storage);
+    let held = Held::new(&storage, &node, direct, None);
+    Ok(Opened { storage, desc, rotational: facts.rotational, held })
 }
 
-// ------------------------------------------------------------- listing --
+// Listing.
 
 /// What udev found on a block device, as lsblk shows it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Udev {
-    pub pttype: String,
-    pub ptuuid: String,
-    pub parttype: String,
-    pub partuuid: String,
-    pub partlabel: String,
-    pub fstype: String,
-    pub label: String,
+#[derive(Default)]
+struct Udev {
+    pttype: String,
+    parttype: String,
+    partuuid: String,
+    partlabel: String,
+    fstype: String,
+    label: String,
 }
 
-const LSBLK_COLUMNS: &str = "KNAME,PTTYPE,PTUUID,PARTTYPE,PARTUUID,PARTLABEL,FSTYPE,LABEL";
-
-/// Reads `lsblk -P` output: a line of `KEY="value"` pairs per device, with
-/// quotes, backslashes and unprintable bytes as `\xHH`.
-pub(super) fn parse_lsblk(text: &str) -> HashMap<String, Udev> {
+/// By device name, from the `KEY="value"` pairs `lsblk -P` prints, one device to a line.
+fn parse_lsblk(text: &str) -> HashMap<String, Udev> {
     let mut out = HashMap::new();
     for line in text.lines() {
-        let mut rest = line.trim();
-        let mut u = Udev::default();
-        let mut kname = None;
-        while let Some(eq) = rest.find("=\"") {
-            let key = rest[..eq].trim();
-            let after = &rest[eq + 2..];
-            let end = after.find('"').unwrap_or(after.len());
-            let value = unhex(&after[..end]);
-            match key {
-                "KNAME" => kname = Some(value),
-                "PTTYPE" => u.pttype = value,
-                "PTUUID" => u.ptuuid = value,
-                "PARTTYPE" => u.parttype = value,
-                "PARTUUID" => u.partuuid = value,
-                "PARTLABEL" => u.partlabel = value,
-                "FSTYPE" => u.fstype = value,
-                "LABEL" => u.label = value,
-                _ => {}
-            }
-            rest = after.get(end + 1..).unwrap_or("");
+        let (mut kname, mut u) = (String::new(), Udev::default());
+        // A quote in a value is escaped as \x22.
+        let mut pieces = line.split('"');
+        while let (Some(key), Some(value)) = (pieces.next(), pieces.next()) {
+            let field = match key.trim() {
+                "KNAME=" => &mut kname,
+                "PTTYPE=" => &mut u.pttype,
+                "PARTTYPE=" => &mut u.parttype,
+                "PARTUUID=" => &mut u.partuuid,
+                "PARTLABEL=" => &mut u.partlabel,
+                "FSTYPE=" => &mut u.fstype,
+                "LABEL=" => &mut u.label,
+                _ => continue,
+            };
+            *field = unhex(value);
         }
-        if let Some(k) = kname {
-            out.insert(k, u);
+        if !kname.is_empty() {
+            out.insert(kname, u);
         }
     }
     out
 }
 
-/// `\xHH` escapes, as lsblk writes them.
+/// Undoes the `\xHH` escapes lsblk writes.
 fn unhex(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let hex =
-            b.get(i + 2..i + 4).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
-        match hex {
-            Some(c) if b[i] == b'\\' && b.get(i + 1) == Some(&b'x') => {
-                out.push(c);
-                i += 4;
+    let mut pieces = s.split("\\x");
+    let mut out = pieces.next().unwrap_or_default().as_bytes().to_vec();
+    for p in pieces {
+        match p.get(..2).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(byte) => {
+                out.push(byte);
+                out.extend(&p.as_bytes()[2..]);
             }
-            _ => {
-                out.push(b[i]);
-                i += 1;
+            None => {
+                out.extend(b"\\x");
+                out.extend(p.as_bytes());
             }
         }
     }
@@ -335,54 +284,40 @@ fn unhex(s: &str) -> String {
 
 fn lsblk() -> HashMap<String, Udev> {
     let Some(program) = tool("lsblk") else { return HashMap::new() };
-    match Command::new(program).args(["-P", "-b", "-o", LSBLK_COLUMNS]).stderr(Stdio::null()).output() {
+    let columns = "KNAME,PTTYPE,PTUUID,PARTTYPE,PARTUUID,PARTLABEL,FSTYPE,LABEL";
+    match Command::new(program).args(["-P", "-b", "-o", columns]).stderr(Stdio::null()).output() {
         Ok(o) if o.status.success() => parse_lsblk(&String::from_utf8_lossy(&o.stdout)),
         _ => HashMap::new(),
     }
 }
 
-/// Whether udev has looked at the device (`major:minor`): what lsblk shows
-/// then is what udev found, and nothing there means nothing found.
-fn udev_knows(dev: &str) -> bool {
-    Path::new("/run/udev/data").join(format!("b{dev}")).exists()
-}
-
-/// What uses which device.
 struct Usage {
     /// Mount points, by device name (`sdb1`).
     mounts: HashMap<String, Vec<String>>,
-    /// Swap devices in use.
     swaps: Vec<String>,
-    /// The disks the system runs from: those under /, /boot, /usr, ...
+    /// The disks this computer runs from.
     system: Vec<String>,
 }
 
-/// The kernel's name for a device path: `sdb1` for `/dev/sdb1` and its
-/// links, `dm-0` for `/dev/mapper/root`.
+/// The kernel's name for a device path: `dm-0` for `/dev/mapper/root`.
 fn kname(path: &str) -> Option<String> {
     if !path.starts_with("/dev/") {
         return None;
     }
-    let real = std::fs::canonicalize(path).ok()?;
-    Some(real.file_name()?.to_string_lossy().into_owned())
+    file_name(&std::fs::canonicalize(path).ok()?)
 }
 
-/// The disks a device lies on: a partition's disk, the devices under a
-/// device mapper or RAID device, or the disk itself.
-fn disks_under(name: &str, out: &mut Vec<String>) {
+/// Where a device lies on which disks, through device mapper and RAID: disk name, start and length in
+/// bytes (a whole disk from 0, to the end).
+fn ranges_under(name: &str) -> Vec<(String, u64, u64)> {
     if let Ok(p) = partition(name) {
-        if !out.contains(&p.disk) {
-            out.push(p.disk);
-        }
-        return;
+        return vec![(p.disk, p.start, p.size)];
     }
     let slaves = names_in(block(name).join("slaves"));
-    if slaves.is_empty() && !out.iter().any(|o| o == name) {
-        out.push(name.to_string());
+    if slaves.is_empty() {
+        return vec![(name.into(), 0, u64::MAX)];
     }
-    for s in slaves {
-        disks_under(&s, out);
-    }
+    slaves.iter().flat_map(|s| ranges_under(s)).collect()
 }
 
 fn usage() -> Usage {
@@ -391,40 +326,31 @@ fn usage() -> Usage {
     for (at, _, source) in crate::localdisks::mounts() {
         let Some(name) = kname(&source) else { continue };
         if ["/", "/boot", "/boot/efi", "/efi", "/usr", "/var"].contains(&at.as_str()) {
-            disks_under(&name, &mut system);
+            system.extend(ranges_under(&name).into_iter().map(|r| r.0));
         }
         let list = mounts.entry(name).or_default();
         if !list.contains(&at) {
             list.push(at);
         }
     }
-    let swaps = std::fs::read_to_string("/proc/swaps")
-        .unwrap_or_default()
-        .lines()
-        .skip(1)
-        .filter_map(|l| l.split_whitespace().next().and_then(kname))
-        .collect();
+    let swaps = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
+    let swaps = swaps.lines().skip(1).filter_map(|l| kname(l.split_whitespace().next()?)).collect();
     Usage { mounts, swaps, system }
 }
 
-/// Opening with O_EXCL fails with EBUSY when anything holds the device:
-/// a mount, swap, device mapper, RAID, ZFS, or a program that opened it
-/// exclusively (a drive's service). A whole disk is held while any of its
-/// partitions is.
-const O_EXCL: i32 = 0o200;
-const EBUSY: i32 = 16;
-
-/// Whether something holds the device; `None` if that cannot be asked
-/// (without root's rights).
-fn held(dev: &Path) -> Option<bool> {
+/// Whether nothing holds the device: no mount, swap, device mapper, RAID or ZFS, and no program that
+/// opened it exclusively. A whole disk is held while any of its partitions is. Asking takes admin rights.
+fn is_free(dev: &Path) -> io::Result<bool> {
+    const O_EXCL: i32 = 0o200;
+    const EBUSY: i32 = 16;
     match std::fs::OpenOptions::new().read(true).custom_flags(O_EXCL).open(dev) {
-        Ok(_) => Some(false),
-        Err(e) if e.raw_os_error() == Some(EBUSY) => Some(true),
-        Err(_) => None,
+        Ok(_) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(EBUSY) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
-/// Why a device is in use, if it is, as setup says it (after "it is").
+/// Why a device is in use, if it is, to follow "it is".
 fn busy(name: &str, u: &Usage) -> Option<String> {
     if let Some(at) = u.mounts.get(name) {
         return Some(format!("mounted at {}: unmount it first", at.join(", ")));
@@ -435,50 +361,40 @@ fn busy(name: &str, u: &Usage) -> Option<String> {
     if let Some(h) = names_in(block(name).join("holders")).first() {
         return Some(format!("in use by LVM, RAID or encryption ({h})"));
     }
-    if held(&Path::new("/dev").join(name)) == Some(true) {
-        return Some("in use (by ZFS, a drive's service, or another program)".into());
-    }
-    None
+    let held = matches!(is_free(&dev(name)), Ok(false));
+    held.then(|| "in use (by ZFS, a drive's service, or another program)".into())
 }
 
-/// What a file system lsblk names is, in words.
 fn fs_words(u: &Udev) -> String {
     let what = match u.fstype.as_str() {
-        "swap" => "swap space".to_string(),
-        "zfs_member" => "part of a ZFS pool".to_string(),
-        "linux_raid_member" => "part of a RAID set".to_string(),
-        "LVM2_member" => "part of an LVM volume group".to_string(),
-        "crypto_LUKS" => "an encrypted (LUKS) volume".to_string(),
-        "bcache" => "part of a bcache".to_string(),
-        fs => format!("a file system ({fs})"),
+        "swap" => "swap space",
+        "zfs_member" => "part of a ZFS pool",
+        "linux_raid_member" => "part of a RAID set",
+        "LVM2_member" => "part of an LVM volume group",
+        "crypto_LUKS" => "an encrypted (LUKS) volume",
+        "bcache" => "part of a bcache",
+        fs => &format!("a file system ({fs})"),
     };
     if u.label.is_empty() {
-        what
-    } else {
-        format!("{what} labelled {:?}", u.label)
+        return what.into();
     }
+    format!("{what} labelled {:?}", u.label)
 }
 
-/// Reads `len` bytes at `off`, if this process may.
-fn read_at(f: &File, off: u64, len: usize) -> Option<Vec<u8>> {
-    let mut b = vec![0u8; len];
-    f.read_exact_at(&mut b, off).ok().map(|_| b)
-}
-
-/// A device's first and last MiB, if this process may read it.
-fn ends(dev: &Path, size: u64, sector: u64) -> Option<(Vec<u8>, Vec<u8>)> {
-    if size < 2 * MIB {
-        return None;
-    }
+/// A device and its first and last MiB, if this process may read it.
+fn read_ends(dev: &Path, size: u64, sector: u64) -> Option<(File, Vec<u8>, Vec<u8>)> {
+    let last = size.checked_sub(MIB).filter(|&last| last >= MIB)? / sector * sector;
     let f = File::open(dev).ok()?;
-    let first = read_at(&f, 0, MIB as usize)?;
-    let last = read_at(&f, (size - MIB) / sector * sector, MIB as usize)?;
-    Some((first, last))
+    let read = |off| {
+        let mut b = vec![0; MIB as usize];
+        f.read_exact_at(&mut b, off).ok().map(|_| b)
+    };
+    let (first, last) = (read(0)?, read(last)?);
+    Some((f, first, last))
 }
 
-/// Whether a device is one setup never offers: memory, compressed swap,
-/// network and cachedisk's own drives (NBD), device mapper, RAID, optical
-/// drives, ZFS volumes and the like.
+/// Whether setup never offers the device: memory, NBD (cachedisk's own drives among them), device mapper,
+/// RAID, optical drives, ZFS volumes and the like.
 fn never(name: &str) -> bool {
     const SKIP: [&str; 11] = ["ram", "zram", "nbd", "dm-", "md", "sr", "fd", "mtdblock", "zd", "rbd", "drbd"];
     SKIP.iter().any(|p| name.starts_with(p))
@@ -487,8 +403,7 @@ fn never(name: &str) -> bool {
 
 /// The disks setup could put a drive on.
 pub(super) fn disks() -> Result<Vec<DiskView>, String> {
-    let udev = lsblk();
-    let u = usage();
+    let (udev, u) = (lsblk(), usage());
     let names = names_in("/sys/class/block");
     if names.is_empty() {
         return Err("cannot list the disks: /sys/class/block is empty".into());
@@ -497,106 +412,89 @@ pub(super) fn disks() -> Result<Vec<DiskView>, String> {
 }
 
 fn disk_view(name: &str, udev: &HashMap<String, Udev>, u: &Usage) -> Option<DiskView> {
-    let dir = block(name);
-    if dir.join("partition").exists() || never(name) {
+    if is_partition(name) || never(name) {
         return None;
     }
-    let size = sysfs(dir.join("size"))?.parse::<u64>().ok()? * 512;
+    let dir = block(name);
+    let attr = |f: &str| sysfs(dir.join(f));
+    let size = attr("size")?.parse::<u64>().ok()? * 512;
     if size == 0 {
         return None;
     }
-    let read_only = sysfs(dir.join("ro")).as_deref() == Some("1");
+    let read_only = attr("ro").as_deref() == Some("1");
     let mut warnings = Vec::new();
     if name.starts_with("loop") {
-        // Only a loop device that has a file, and may be written.
-        let file = sysfs(dir.join("loop/backing_file"))?;
-        if read_only {
-            return None;
-        }
+        let file = attr("loop/backing_file").filter(|_| !read_only)?;
         warnings.push(format!("a loop device: what it holds is in the file {file}"));
     }
-    let sector: u32 = sysfs(dir.join("queue/logical_block_size")).and_then(|s| s.parse().ok()).unwrap_or(512);
+    let sector: u32 = attr("queue/logical_block_size").and_then(|s| s.parse().ok()).unwrap_or(512);
     let facts = disk_facts(name);
     if facts.removable {
         warnings.push("a removable disk: the drive is away while it is unplugged".into());
     }
-    let ident = [sysfs(dir.join("device/wwid")), sysfs(dir.join("wwid")), sysfs(dir.join("device/serial"))]
-        .into_iter()
-        .flatten()
-        .chain([facts.model.clone()])
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut located: Vec<Located> = names_in(&dir)
-        .iter()
-        .filter(|c| dir.join(c).join("partition").exists())
-        .filter_map(|c| partition(c).ok())
-        .collect();
+    let ids = ["device/wwid", "wwid", "device/serial"].into_iter().filter_map(attr);
+    let ident = ids.chain([facts.model.clone()]).collect::<Vec<_>>().join(" ");
+    let children = names_in(&dir).into_iter().filter(|c| dir.join(c).join("partition").exists());
+    let mut located: Vec<Located> = children.filter_map(|c| partition(&c).ok()).collect();
     located.sort_by_key(|p| p.number);
-    let dev = Path::new("/dev").join(name);
-    let mine = udev.get(name).cloned().unwrap_or_default();
-    let known = sysfs(dir.join("dev")).is_some_and(|d| udev_knows(&d));
 
-    // The table: read here if this process may (root), else as udev saw it.
-    let (table, holds, entries) = match ends(&dev, size, sector as u64) {
-        Some((first, last)) => {
-            let f = File::open(&dev).ok()?;
-            match gpt::read(sector as u64, size, &mut |off, buf| f.read_exact_at(buf, off)) {
-                Ok(g) => (Table::Gpt, None, Some(g.entries)),
-                Err(_) if !located.is_empty() => (other_table(&mine.pttype), None, None),
-                Err(_) => match contents_of(&first, &last, sector as usize) {
-                    Contents::Blank => (Table::None, None, None),
-                    Contents::Other(what) => (Table::None, Some(what), None),
-                    Contents::Cachedisk(h) => (Table::None, Some(format!("the cachedisk volume {:?}", h.label)), None),
-                },
+    let none = Udev::default();
+    let mine = udev.get(name).unwrap_or(&none);
+    // Whether udev has looked at the disk: if so, what lsblk does not show is not there.
+    let known = attr("dev").is_some_and(|d| Path::new("/run/udev/data").join(format!("b{d}")).exists());
+    let mut entries = Vec::new();
+    let (table, holds) = match read_ends(&dev(name), size, sector.into()) {
+        Some((f, first, last)) => match gpt::read(sector.into(), size, &mut |off, buf| f.read_exact_at(buf, off)) {
+            Ok(g) => {
+                entries = g.entries;
+                (Table::Gpt, None)
             }
-        }
+            Err(_) if !located.is_empty() => (other_table(&mine.pttype), None),
+            Err(_) => match contents_of(&first, &last, sector as usize) {
+                Contents::Blank => (Table::None, None),
+                Contents::Other(what) => (Table::None, Some(what)),
+                Contents::Cachedisk(h) => (Table::None, Some(format!("the cachedisk volume {:?}", h.label))),
+            },
+        },
         None => match mine.pttype.as_str() {
-            "gpt" => (Table::Gpt, None, None),
-            "" if !located.is_empty() || !known => (Table::Unknown, None, None),
-            "" if !mine.fstype.is_empty() => (Table::None, Some(fs_words(&mine)), None),
-            "" => (Table::None, None, None),
-            t => (other_table(t), None, None),
+            "gpt" => (Table::Gpt, None),
+            "" if !located.is_empty() || !known => (Table::Unknown, None),
+            "" => (Table::None, (!mine.fstype.is_empty()).then(|| fs_words(mine))),
+            t => (other_table(t), None),
         },
     };
-    let parts = located
-        .iter()
-        .map(|l| {
-            let pname = l.dev.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let pu = udev.get(&pname).cloned().unwrap_or_default();
-            let entry = entries.as_ref().and_then(|es| es.iter().find(|e| e.index + 1 == l.number));
-            let (type_guid, id, label) = match (entry, &table) {
-                (Some(e), _) => (Some(e.type_guid), Some(e.id), e.name.clone()),
-                (None, Table::Gpt) => (Guid::parse(&pu.parttype), Guid::parse(&pu.partuuid), pu.partlabel.clone()),
-                _ => (None, None, String::new()),
-            };
-            let mounted = u.mounts.get(&pname).map(|m| format!(", mounted at {}", m.join(", "))).unwrap_or_default();
-            let contents = if !pu.fstype.is_empty() {
-                Ok(Contents::Other(format!("{}{mounted}", fs_words(&pu))))
-            } else {
-                match ends(&l.dev, l.size, sector as u64) {
-                    Some((first, last)) => Ok(contents_of(&first, &last, sector as usize)),
-                    None => Err("only an administrator can read it".to_string()),
-                }
-            };
-            PartView {
-                number: l.number,
-                shown: l.dev.display().to_string(),
-                start: l.start,
-                size: l.size,
-                type_guid,
-                id,
-                name: label,
-                contents,
-                busy: busy(&pname, u),
-            }
-        })
-        .collect::<Vec<_>>();
-    // The whole disk: mounted itself, swap, held by LVM or RAID, or held
-    // through a partition the checks above did not name.
-    let whole_busy = busy(name, u);
+    let part = |l: &Located| {
+        let pu = udev.get(&l.name).unwrap_or(&none);
+        let (type_guid, id, label) = match entries.iter().find(|e| e.index + 1 == l.number) {
+            Some(e) => (Some(e.type_guid), Some(e.id), e.name.clone()),
+            None if table == Table::Gpt => (Guid::parse(&pu.parttype), Guid::parse(&pu.partuuid), pu.partlabel.clone()),
+            None => (None, None, String::new()),
+        };
+        let node = dev(&l.name);
+        let contents = if !pu.fstype.is_empty() {
+            let mounted = u.mounts.get(&l.name).map(|m| format!(", mounted at {}", m.join(", "))).unwrap_or_default();
+            Ok(Contents::Other(format!("{}{mounted}", fs_words(pu))))
+        } else {
+            read_ends(&node, l.size, sector.into())
+                .map(|(_, first, last)| contents_of(&first, &last, sector as usize))
+                .ok_or_else(|| "only an administrator can read it".into())
+        };
+        PartView {
+            number: l.number,
+            shown: node.display().to_string(),
+            start: l.start,
+            size: l.size,
+            type_guid,
+            id,
+            name: label,
+            contents,
+            busy: busy(&l.name, u),
+        }
+    };
+    let parts = located.iter().map(part).collect();
     Some(DiskView {
-        key: name.to_string(),
-        shown: dev.display().to_string(),
+        key: name.into(),
+        shown: format!("/dev/{name}"),
         about: facts.describe(),
         size,
         sector,
@@ -604,22 +502,22 @@ fn disk_view(name: &str, udev: &HashMap<String, Udev>, u: &Usage) -> Option<Disk
         table,
         holds,
         parts,
-        refused: read_only.then(|| "it is read-only".to_string()),
+        refused: read_only.then(|| "it is read-only".into()),
         system: u.system.iter().any(|s| s == name),
-        busy: whole_busy,
+        busy: busy(name, u),
         warnings,
     })
 }
 
-/// A partition table that is not a GPT, in words.
+/// A partition table that is not a GPT, by udev's name for its kind.
 fn other_table(pttype: &str) -> Table {
-    match pttype {
-        "dos" | "" => Table::Other("an MBR partition table".into()),
-        t => Table::Other(format!("a partition table of the kind {t}")),
-    }
+    Table::Other(match pttype {
+        "dos" | "" => "an MBR partition table".into(),
+        t => format!("a partition table of the kind {t}"),
+    })
 }
 
-/// What a pick's command line names: `/dev/sdb`, or `/dev/sdb2`.
+/// What setup's command line calls a pick: `/dev/sdb`, or `/dev/sdb2`.
 pub(super) fn shown(p: &PickId) -> String {
     match p {
         PickId::Whole { key, .. } | PickId::Free { key, .. } => format!("/dev/{key}"),
@@ -629,246 +527,182 @@ pub(super) fn shown(p: &PickId) -> String {
     }
 }
 
-/// Where on which disks the file system holding `path` lies: disk name,
-/// start and length in bytes (a whole disk from 0, to the end).
+/// [`ranges_under`] the file system that holds `path`, or will once it is made.
 pub(super) fn under(path: &Path) -> Vec<(String, u64, u64)> {
-    let mut real = path.to_path_buf();
-    while !real.exists() {
-        match real.parent() {
-            Some(p) => real = p.to_path_buf(),
-            None => return Vec::new(),
-        }
-    }
-    let real = std::fs::canonicalize(&real).unwrap_or(real);
-    let Some((_, _, source)) = crate::localdisks::mounts()
-        .into_iter()
-        .filter(|(at, _, _)| real.starts_with(at))
-        .max_by_key(|(at, _, _)| at.len())
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    if let Some(name) = kname(&source) {
-        ranges_under(&name, &mut out);
-    }
-    out
+    let Some(there) = path.ancestors().find(|p| p.exists()) else { return Vec::new() };
+    let real = std::fs::canonicalize(there).unwrap_or_else(|_| there.into());
+    let mounts = crate::localdisks::mounts().into_iter().filter(|(at, _, _)| real.starts_with(at));
+    let source = mounts.max_by_key(|(at, _, _)| at.len()).and_then(|(_, _, source)| kname(&source));
+    source.map(|name| ranges_under(&name)).unwrap_or_default()
 }
 
-fn ranges_under(name: &str, out: &mut Vec<(String, u64, u64)>) {
-    if let Ok(p) = partition(name) {
-        out.push((p.disk, p.start, p.size));
-        return;
-    }
-    let slaves = names_in(block(name).join("slaves"));
-    if slaves.is_empty() {
-        out.push((name.to_string(), 0, u64::MAX));
-    }
-    for s in slaves {
-        ranges_under(&s, out);
-    }
-}
-
-// -------------------------------------------------------------- making --
+// Making.
 
 /// A program where root's tools are.
 fn tool(name: &str) -> Option<PathBuf> {
     ["/usr/sbin", "/sbin", "/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(name)).find(|p| p.is_file())
 }
 
-/// Runs a program, with `input` on its standard input, and returns what it
-/// printed.
-fn run(program: &Path, args: &[&str], input: &str) -> Result<String, String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot run {}: {e}", program.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).map_err(|e| format!("cannot run {}: {e}", program.display()))?;
-    }
-    let out = child.wait_with_output().map_err(|e| format!("cannot run {}: {e}", program.display()))?;
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    if out.status.success() {
-        Ok(text)
-    } else {
-        Err(format!("{} {} failed: {}", program.display(), args.join(" "), text.trim()))
-    }
+fn needed(name: &str, packages: &str) -> Result<PathBuf, String> {
+    tool(name).ok_or_else(|| format!("{name} is not installed (the {packages} package has it)"))
 }
 
-/// sfdisk, and what this one takes: `--lock` keeps udev off the disk while
-/// its table changes, and `--no-tell-kernel` leaves telling the kernel to
-/// partx, one partition at a time (sfdisk would have the kernel read the
-/// whole table again, which fails while another partition of the disk is
-/// in use, and where the kernel may not read it, drops the partitions).
+fn run(program: &Path, args: &[&str], input: &str) -> Result<(), String> {
+    let output = || {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(input.as_bytes()))?;
+        child.wait_with_output()
+    };
+    let out = output().map_err(|e: io::Error| format!("cannot run {}: {e}", program.display()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned()).concat();
+    Err(format!("{} {} failed: {}", program.display(), args.join(" "), text.trim()))
+}
+
+fn partx(args: &[&str]) -> Result<(), String> {
+    run(&needed("partx", "util-linux")?, args, "")
+}
+
 struct Sfdisk {
     program: PathBuf,
-    lock: bool,
-    no_tell: bool,
+    /// `--lock` if this one has it: it keeps udev off the disk while its table changes.
+    lock: Option<&'static str>,
+    no_tell: Option<&'static str>,
 }
 
 impl Sfdisk {
     fn find() -> Result<Sfdisk, String> {
-        let program = tool("sfdisk").ok_or("sfdisk is not installed (the util-linux or fdisk package has it)")?;
-        let help = Command::new(&program).arg("--help").output();
-        let help = help.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-        Ok(Sfdisk { lock: help.contains("--lock"), no_tell: help.contains("--no-tell-kernel"), program })
+        let program = needed("sfdisk", "util-linux or fdisk")?;
+        let help = Command::new(&program).arg("--help").output().map(|o| o.stdout).unwrap_or_default();
+        let help = String::from_utf8_lossy(&help);
+        let option = |o: &'static str| help.contains(o).then_some(o);
+        Ok(Sfdisk { lock: option("--lock"), no_tell: option("--no-tell-kernel"), program })
     }
 
-    /// Runs sfdisk on a disk whose other partitions may be in use, telling
-    /// the kernel nothing ([`tell_kernel`] does).
-    fn quietly(&self, args: &[&str], input: &str) -> Result<String, String> {
-        let mut all: Vec<&str> = Vec::new();
-        if self.lock {
-            all.push("--lock");
-        }
-        all.push("--no-reread");
-        if self.no_tell {
-            all.push("--no-tell-kernel");
-        }
-        all.extend_from_slice(args);
+    fn run(&self, options: &[&str], args: &[&str], input: &str) -> Result<(), String> {
+        let all: Vec<&str> = self.lock.into_iter().chain(options.iter().chain(args).copied()).collect();
         run(&self.program, &all, input)
     }
+
+    /// Changes a disk whose other partitions may be in use, and leaves telling the kernel to
+    /// [`tell_kernel`]: sfdisk would have it read the whole table again, which fails while a partition is in
+    /// use, and drops the partitions where the kernel may not read the table.
+    fn quietly(&self, args: &[&str], input: &str) -> Result<(), String> {
+        let options: Vec<&str> = ["--no-reread"].into_iter().chain(self.no_tell).collect();
+        self.run(&options, args, input)
+    }
 }
 
-/// Tells the kernel of one partition that was added or deleted, unless it
-/// knows already (an sfdisk without `--no-tell-kernel` told it).
+/// Tells the kernel of a partition that was added or deleted, unless an sfdisk without `--no-tell-kernel`
+/// did.
 fn tell_kernel(disk: &str, number: u32, added: bool) -> Result<(), String> {
-    let shown = block(&part_name(disk, number)).join("partition").exists();
-    if shown == added {
+    if is_partition(&part_name(disk, number)) == added {
         return Ok(());
     }
-    let p = tool("partx").ok_or("partx is not installed (the util-linux package has it)")?;
-    let n = number.to_string();
-    let dev = format!("/dev/{disk}");
-    run(&p, &[if added { "--add" } else { "--delete" }, "--nr", &n, &dev], "").map(|_| ())
+    let change = if added { "--add" } else { "--delete" };
+    partx(&[change, "--nr", &number.to_string(), &format!("/dev/{disk}")])
 }
 
-/// Lets udev catch up, so that /dev/disk/by-partuuid names the new
-/// partition (a missing udevadm or a timeout is no error: the partition is
-/// found without it).
-fn settle(change: Option<&str>) {
+/// Lets udev name the new partition, after an event for `changed`. No failure counts: the partition is
+/// found without that name.
+fn settle(changed: Option<&str>) {
     let Some(udevadm) = tool("udevadm") else { return };
-    if let Some(dev) = change {
+    if let Some(dev) = changed {
         let _ = run(&udevadm, &["trigger", "--action=change", dev], "");
     }
     let _ = run(&udevadm, &["settle", "--timeout=10"], "");
 }
 
-/// Refuses to change a device that something holds.
 fn not_held(dev: &str) -> Result<(), String> {
-    match std::fs::OpenOptions::new().read(true).custom_flags(O_EXCL).open(dev) {
-        Ok(_) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(EBUSY) => {
+    match is_free(Path::new(dev)) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
             Err(format!("{dev} is in use (mounted, swap, LVM, RAID, ZFS or another program): it was left as it is"))
         }
         Err(e) => Err(format!("cannot open {dev}: {e}")),
     }
 }
 
-/// Makes cachedisk's partition, as `m` says. Each change goes into `undo`
-/// as it is made: the partition is deleted again if setup fails later.
+/// Makes cachedisk's partition. The step that deletes it again goes into `undo` as soon as it is there.
 pub(super) fn make(m: &Making, undo: &mut Vec<UndoStep>) -> Result<(), String> {
     let sfdisk = Sfdisk::find()?;
-    let disk = format!("/dev/{}", m.disk.key);
-    let s = m.disk.sector as u64;
-    let id = m.id;
-    let line = format!(
-        "start={}, size={}, type={PARTITION_TYPE}, uuid={id}, name=\"{}\"\n",
-        m.start / s,
-        m.len / s,
-        m.name.replace('"', "")
-    );
+    let key = &m.disk.key;
+    let disk = &*format!("/dev/{key}");
+    let (s, id) = (u64::from(m.disk.sector), m.id);
+    let name = m.name.replace('"', "");
+    let (first, sectors) = (m.start / s, m.len / s);
+    let line = format!("start={first}, size={sectors}, type={PARTITION_TYPE}, uuid={id}, name=\"{name}\"\n");
+    let undoing: UndoStep = Box::new(move || delete(id));
     match m.kind {
         MakeKind::Whole => {
-            // Nothing on the disk is in use: the kernel reads the new table
-            // when sfdisk is done, and where it may not (in a container,
-            // say), partx tells it partition by partition.
-            not_held(&disk)?;
-            let mut args: Vec<&str> = if sfdisk.lock { vec!["--lock"] } else { Vec::new() };
-            args.extend(["--wipe", "always", "--wipe-partitions", "always", disk.as_str()]);
-            run(&sfdisk.program, &args, &format!("label: gpt\n{line}"))?;
-            undo.push(Box::new(move || delete(id)));
-            let partx = tool("partx").ok_or("partx is not installed (the util-linux package has it)")?;
-            run(&partx, &["--update", &disk], "")?;
+            not_held(disk)?;
+            let wipe = ["--wipe", "always", "--wipe-partitions", "always"];
+            sfdisk.run(&wipe, &[disk], &format!("label: gpt\n{line}"))?;
+            undo.push(undoing);
+            // For where the kernel may not read the new table itself (in a container, say).
+            partx(&["--update", disk])?;
             settle(None);
         }
         MakeKind::Free => {
-            // The disk may have partitions in use: the kernel cannot read
-            // its table again, so it is told of the new partition alone.
-            let t = read_table(&m.disk.key)?;
-            let (first, last) = (m.start / s, (m.start + m.len) / s - 1);
+            let (_, t) = read_table(key)?;
+            let last = (m.start + m.len) / s - 1;
             if first < t.first_usable || last > t.last_usable {
                 return Err(format!("the free space is not where the partition table of {disk} lets partitions go"));
             }
             if let Some(e) = t.entries.iter().find(|e| e.first <= last && first <= e.last) {
                 return Err(format!("partition {} of {disk} is where the free space was", e.index + 1));
             }
-            sfdisk.quietly(&["--append", &disk], &line)?;
-            undo.push(Box::new(move || delete(id)));
-            let n = read_table(&m.disk.key)?
-                .entries
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| e.index + 1)
-                .ok_or_else(|| format!("sfdisk made no partition {id} on {disk}"))?;
-            tell_kernel(&m.disk.key, n, true)?;
+            sfdisk.quietly(&["--append", disk], &line)?;
+            undo.push(undoing);
+            let (_, t) = read_table(key)?;
+            let e = t.entries.iter().find(|e| e.id == id);
+            let e = e.ok_or_else(|| format!("sfdisk made no partition {id} on {disk}"))?;
+            tell_kernel(key, e.index + 1, true)?;
             settle(None);
         }
         MakeKind::Replace { number } => {
-            let part = format!("/dev/{}", part_name(&m.disk.key, number));
+            let part = format!("/dev/{}", part_name(key, number));
             not_held(&part)?;
-            let n = number.to_string();
-            let name = m.name.replace('"', "");
-            // Its GUID first: from then on, undoing finds it by that GUID
-            // (and deletes it once its type is cachedisk's). The kernel
-            // keeps the partition: its place does not change.
-            for (option, value) in
-                [("--part-uuid", id.to_string()), ("--part-type", PARTITION_TYPE.to_string()), ("--part-label", name)]
-            {
-                sfdisk.quietly(&[option, &disk, &n, &value], "")?;
-                if option == "--part-uuid" {
-                    undo.push(Box::new(move || delete(id)));
-                }
-            }
+            let set = |option, value: &str| sfdisk.quietly(&[option, disk, &number.to_string(), value], "");
+            // The GUID first, by which undoing finds the partition once its type is cachedisk's too. The
+            // kernel keeps the partition: its place does not change.
+            set("--part-uuid", &id.to_string())?;
+            undo.push(undoing);
+            set("--part-type", &PARTITION_TYPE.to_string())?;
+            set("--part-label", &name)?;
             settle(Some(&part));
         }
     }
-    shows(&m.disk.key, id)
-}
-
-/// Waits for the kernel to show the new partition: a disk whose partitions
-/// the kernel does not scan (a loop device without `losetup -P`) never
-/// does.
-fn shows(disk: &str, id: Guid) -> Result<(), String> {
-    let t = std::time::Instant::now();
-    loop {
-        match locate(id) {
-            Ok(_) => return Ok(()),
-            Err(_) if t.elapsed() < std::time::Duration::from_secs(10) => {
-                std::thread::sleep(std::time::Duration::from_millis(200))
-            }
-            Err(_) => {
-                let scan = if disk.starts_with("loop") { " (a loop device shows them with losetup -P)" } else { "" };
-                return Err(format!("the kernel does not show the new partition on /dev/{disk}{scan}"));
-            }
+    let until = Instant::now() + Duration::from_secs(10);
+    while locate(id).is_err() {
+        if Instant::now() >= until {
+            let scan = if key.starts_with("loop") { " (a loop device shows them with losetup -P)" } else { "" };
+            return Err(format!("the kernel does not show the new partition on {disk}{scan}"));
         }
+        std::thread::sleep(Duration::from_millis(200));
     }
+    Ok(())
 }
 
-/// Deletes the partition setup made (undoing a setup that failed). It is
-/// found by its GUID, and left alone unless it is of cachedisk's type.
+/// Undoes [`make`]. A partition that is not of cachedisk's type is left alone.
 fn delete(id: Guid) {
-    let result = locate(id).and_then(|p| check(&p, id).map(|_| p)).and_then(|p| {
-        let disk = format!("/dev/{}", p.disk);
-        Sfdisk::find()?.quietly(&["--delete", &disk, &p.number.to_string()], "")?;
+    let deleted = || {
+        let p = locate(id)?;
+        check(&p, id)?;
+        Sfdisk::find()?.quietly(&["--delete", &format!("/dev/{}", p.disk), &p.number.to_string()], "")?;
         tell_kernel(&p.disk, p.number, false)?;
         settle(None);
-        Ok(p)
-    });
-    match result {
-        Ok(p) => println!("Deleted the new partition {}.", p.dev.display()),
+        Ok::<_, String>(p.name)
+    };
+    match deleted() {
+        Ok(name) => println!("Deleted the new partition /dev/{name}."),
         Err(e) => println!("Could not delete the new partition {id}: {e}"),
     }
 }

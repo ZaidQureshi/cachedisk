@@ -34,70 +34,51 @@
 
 use crate::backend;
 use crate::config::Config;
+use crate::drives::Installed;
+#[cfg(windows)]
+use crate::install::{old_install, remove_old_install, OldInstall};
 use crate::setup::{finish, no_keys, read_request, step};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-#[cfg(windows)]
-use std::time::Duration;
 
-/// The settings that hold paths, besides the backends' own (those with
-/// [`backend::Setting::path`]).
-const PATH_KEYS: [&str; 4] = ["cache_path", "chap_secret_file", "status_path", "log_path"];
-
-/// Whether the setting `key` holds a path.
-fn is_path_key(key: &str) -> bool {
-    PATH_KEYS.contains(&key) || backend::setting(key).is_some_and(|(_, s)| s.path)
-}
-
-/// The line that keeps a drive's names.
 const KEEP_NAMES: &str = "names = nasdisk  # set up before the rename: keeps the names other systems know it by";
 
-/// Whether the file system ignores case in names (Windows, macOS).
-const CASELESS: bool = cfg!(any(windows, target_os = "macos"));
-
-/// `cachedisk migrate [--yes] [--pipe NAME]`.
+/// `cachedisk migrate [--yes] [--pipe NAME]`; without either it only says what it would do. The app gives
+/// `--pipe` once the user has said yes, and sends an empty request.
 pub fn migrate(args: &[String]) -> Result<(), String> {
-    let yes = args.iter().any(|a| a == "--yes");
-    let rest: Vec<String> = args.iter().filter(|a| *a != "--yes").cloned().collect();
-    // With --pipe the app sends an empty request, once the user has said yes.
-    let piped = !rest.is_empty();
-    let text = if piped { read_request(&rest, false)?.no_names()? } else { String::new() };
-    if yes {
-        // As read_request does: nobody reading what it prints does not stop it.
+    let (yes, rest): (Vec<String>, Vec<String>) = args.iter().cloned().partition(|a| a == "--yes");
+    let act = !args.is_empty();
+    let text = if rest.is_empty() { String::new() } else { read_request(&rest, false)?.no_names()? };
+    if !yes.is_empty() {
         crate::relay::start();
     }
-    finish(no_keys(&text).and_then(|()| run(yes || piped)))
+    finish(no_keys(&text).and_then(|()| run(act)))
 }
 
-/// The names of the drives set up while cachedisk was called nasdisk, for
-/// `cachedisk drives`, which says how to move them. Needs no
-/// administrator rights.
+/// The drives that nasdisk set up, in order. Needs no admin rights.
 pub(crate) fn old_drive_names() -> Vec<String> {
     let mut names: Vec<String> = os::find_installed().unwrap_or_default().into_iter().map(|i| i.name).collect();
     names.sort();
     names
 }
 
-/// A drive set up while cachedisk was called nasdisk, as its service has
-/// it.
-pub(crate) struct Old {
-    pub name: String,
-    /// Its service: `nasdisk-NAME`, `nasdisk-NAME.service`, `org.nasdisk.NAME`.
-    pub service: String,
-    pub running: bool,
-    pub at_boot: bool,
-    /// Its settings, as the service's command line names them.
-    pub config: PathBuf,
+/// A drive that nasdisk set up.
+struct Old {
+    name: String,
+    service: String,
+    running: bool,
+    at_boot: bool,
+    /// The settings file, where the service has it.
+    config: PathBuf,
     #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
-    pub extra: os::Extra,
+    extra: os::Extra,
 }
 
-/// What happens to a drive.
 struct Drive {
     old: Old,
-    /// Where its settings are now (an earlier run that failed may have
-    /// moved them already), and where they will be.
+    /// The settings file: where it is, which is its new place if an earlier run failed after moving it, and
+    /// where it will be.
     conf_now: PathBuf,
     conf_new: PathBuf,
     cfg_now: Config,
@@ -106,18 +87,17 @@ struct Drive {
     text_new: String,
 }
 
-/// How a folder moves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum How {
     /// Renamed.
     Whole,
-    /// The new folder is there already: what the old one holds moves into
-    /// it, then the old one goes.
+    /// The new folder is there: these move into it, and the old one goes.
     Entries(Vec<OsString>),
     /// An earlier run moved it.
     Done,
 }
 
+/// How a folder moves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Move {
     from: PathBuf,
@@ -128,14 +108,14 @@ struct Move {
 struct Plan {
     drives: Vec<Drive>,
     moves: Vec<Move>,
-    /// Folders named nasdisk that stay, and why.
+    /// The folders named nasdisk that stay, and why.
     kept: Vec<String>,
-    leftovers: os::Leftovers,
+    leftovers: OldInstall,
 }
 
 fn run(act: bool) -> Result<String, String> {
     step("Looking for what nasdisk set up");
-    let plan = plan(os::find()?, os::leftovers())?;
+    let plan = plan(find()?, old_install())?;
     if plan.drives.is_empty() && plan.leftovers.is_empty() {
         return Ok("nothing that nasdisk set up is left on this computer".into());
     }
@@ -146,71 +126,64 @@ fn run(act: bool) -> Result<String, String> {
     execute(plan)
 }
 
-// ------------------------------------------------------------- the plan --
+fn find() -> Result<Vec<Old>, String> {
+    let old = |i: Installed| {
+        let (running, extra) = os::look(&i);
+        let config = i.config.ok_or_else(|| format!("the {} {} names no configuration file", os::NOUN, i.service))?;
+        Ok(Old { running, extra, at_boot: i.at_boot.unwrap_or(true), name: i.name, service: i.service, config })
+    };
+    os::find_installed()?.into_iter().map(old).collect()
+}
 
-fn fold(s: &str) -> String {
-    if CASELESS {
-        s.to_lowercase()
+/// Compares names as the file system does.
+fn same_name(a: Component, b: Component) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.as_os_str().to_string_lossy().to_lowercase() == b.as_os_str().to_string_lossy().to_lowercase()
     } else {
-        s.to_string()
+        a == b
     }
 }
 
-fn same_component(a: Component, b: Component) -> bool {
-    fold(&a.as_os_str().to_string_lossy()) == fold(&b.as_os_str().to_string_lossy())
-}
-
-/// Whether two paths are the same, as the file system compares names.
-fn same_path(a: &Path, b: &Path) -> bool {
-    a.components().count() == b.components().count()
-        && a.components().zip(b.components()).all(|(x, y)| same_component(x, y))
-}
-
-/// `path` without `base` in front, comparing names as the file system does.
+/// `path` without `base` in front.
 fn under(path: &Path, base: &Path) -> Option<PathBuf> {
-    let mut p = path.components();
-    for b in base.components() {
-        if !same_component(p.next()?, b) {
-            return None;
-        }
-    }
-    Some(p.as_path().to_path_buf())
+    let mut rest = path.components();
+    base.components().all(|b| rest.next().is_some_and(|p| same_name(p, b))).then(|| rest.as_path().into())
 }
 
-/// Whether `p` is the root of a drive (`D:\`).
+fn same_path(a: &Path, b: &Path) -> bool {
+    under(a, b).is_some_and(|rest| rest.as_os_str().is_empty())
+}
+
+/// Whether it is `D:\`.
 fn is_drive_root(p: &Path) -> bool {
-    let mut c = p.components();
-    cfg!(windows)
-        && matches!((c.next(), c.next(), c.next()), (Some(Component::Prefix(_)), Some(Component::RootDir), None))
+    let c: Vec<Component> = p.components().collect();
+    cfg!(windows) && matches!(c[..], [Component::Prefix(_), Component::RootDir])
 }
 
-/// The folder named nasdisk that `path` is in, if it is one that moves:
-/// one in a place where setup or the guides put it (its parent is one of
-/// `roots`, or a drive's root on Windows). A nasdisk folder anywhere else
-/// (a copy of the source code, say) stays as it is.
+/// The folder named nasdisk that `path` is in, if it is where setup or the guides put one: in one of `roots`, or
+/// at the top of a drive on Windows. Others (a copy of the source code, say) are not cachedisk's to move.
 fn old_folder(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
-    path.ancestors()
-        .skip(1)
-        .find(|a| {
-            a.file_name().is_some_and(|n| fold(&n.to_string_lossy()) == "nasdisk")
-                && a.parent().is_some_and(|p| is_drive_root(p) || roots.iter().any(|r| same_path(r, p)))
-        })
-        .map(Path::to_path_buf)
+    let nasdisk = Component::Normal("nasdisk".as_ref());
+    let moves = |folder: &&Path| {
+        folder.components().next_back().is_some_and(|n| same_name(n, nasdisk))
+            && folder.parent().is_some_and(|p| is_drive_root(p) || roots.iter().any(|r| same_path(r, p)))
+    };
+    path.ancestors().skip(1).find(moves).map(Path::to_path_buf)
 }
 
-/// `path` once its nasdisk folder is called cachedisk.
+/// `path` once `folder`, which it is in, is called cachedisk.
 fn renamed(path: &Path, folder: &Path) -> Option<PathBuf> {
     let rest = under(path, folder)?;
     let to = folder.with_file_name("cachedisk");
     Some(if rest.as_os_str().is_empty() { to } else { to.join(rest) })
 }
 
-/// `path` once the folders have moved; `None` if it does not move.
+/// Where `path` is after the moves; `None` if none of them moves it.
 fn moved(path: &Path, moves: &[Move]) -> Option<PathBuf> {
     moves.iter().find_map(|m| renamed(path, &m.from))
 }
 
-/// The paths of a drive's files, as its settings name them.
+/// Every path that a drive's settings name.
 fn paths_of(c: &Config) -> Vec<PathBuf> {
     let mut out = vec![c.cache_path.clone(), c.status_path.clone(), c.log_path.clone()];
     out.extend(c.chap_secret_file.clone());
@@ -218,56 +191,48 @@ fn paths_of(c: &Config) -> Vec<PathBuf> {
     out
 }
 
-/// The settings' text with the paths that move changed, and
-/// `names = nasdisk` added after the name if it has no `names`: the drive
-/// keeps the names it has. Everything else stays as it is, comments too.
+fn is_path_key(key: &str) -> bool {
+    ["cache_path", "chap_secret_file", "status_path", "log_path"].contains(&key)
+        || backend::setting(key).is_some_and(|(_, s)| s.path)
+}
+
+/// The settings' text after the moves. Without a `names` line it gets one that keeps the drive's names, below
+/// `name`. Everything else stays, comments and line ends too.
 fn rewrite(text: &str, moves: &[Move]) -> String {
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = String::new();
     let (mut has_names, mut after_name) = (false, None);
     for line in text.lines() {
+        let mut line = line.to_string();
         let setting = line.split('#').next().unwrap_or("");
-        let mut new = line.to_string();
-        if let Some((k, v)) = setting.split_once('=') {
-            let (k, v) = (k.trim(), v.trim());
-            has_names |= k == "names";
-            if is_path_key(k) && !v.is_empty() {
-                if let Some(to) = moved(Path::new(v), moves) {
-                    let eq = setting.find('=').unwrap_or(0) + 1;
-                    let start = eq + setting[eq..].find(v).unwrap_or(0);
-                    new = format!("{}{}{}", &line[..start], to.display(), &line[start + v.len()..]);
-                }
-            }
-            out += &new;
-            out += nl;
-            if k == "name" {
-                after_name = Some(out.len());
-            }
-            continue;
+        let (key, value) = setting.split_once('=').unwrap_or_default();
+        let (key, path) = (key.trim().to_string(), value.trim());
+        let to = if is_path_key(&key) { moved(Path::new(path), moves) } else { None };
+        if let Some(to) = to {
+            let start = setting.len() - value.trim_start().len();
+            let end = start + path.len();
+            line.replace_range(start..end, &to.display().to_string());
         }
-        out += &new;
+        out += &line;
         out += nl;
+        has_names |= key == "names";
+        if key == "name" {
+            after_name = Some(out.len());
+        }
     }
     if !has_names {
-        let add = format!("{KEEP_NAMES}{nl}");
-        match after_name {
-            Some(at) => out.insert_str(at, &add),
-            None => out += &add,
-        }
+        out.insert_str(after_name.unwrap_or(out.len()), &format!("{KEEP_NAMES}{nl}"));
     }
     out
 }
 
-/// Whether a folder can be renamed where it is: not a mount point, not a
-/// link.
+/// Whether a folder can be renamed: it is not a mount point or a link.
 fn movable(dir: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        match (fs::symlink_metadata(dir), dir.parent().map(fs::metadata)) {
-            (Ok(a), Some(Ok(b))) => a.is_dir() && a.dev() == b.dev(),
-            _ => false,
-        }
+        let parent = dir.parent().and_then(|p| fs::metadata(p).ok());
+        fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && parent.is_some_and(|p| p.dev() == m.dev()))
     }
     #[cfg(windows)]
     {
@@ -282,8 +247,7 @@ fn movable(dir: &Path) -> bool {
     }
 }
 
-/// Decides how each folder moves, and refuses before anything changes if
-/// a folder cannot.
+/// How each folder moves, and what is said of those that stay.
 fn moves_for(folders: &[PathBuf]) -> Result<(Vec<Move>, Vec<String>), String> {
     let (mut moves, mut kept) = (Vec::new(), Vec::new());
     for from in folders {
@@ -297,11 +261,8 @@ fn moves_for(folders: &[PathBuf]) -> Result<(Vec<Move>, Vec<String>), String> {
             }
             (true, false) => How::Whole,
             (true, true) => {
-                let mut names: Vec<OsString> = fs::read_dir(from)
-                    .map_err(|e| format!("cannot read {}: {e}", from.display()))?
-                    .flatten()
-                    .map(|e| e.file_name())
-                    .collect();
+                let entries = fs::read_dir(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?;
+                let mut names: Vec<OsString> = entries.flatten().map(|e| e.file_name()).collect();
                 names.sort();
                 if let Some(n) = names.iter().find(|n| to.join(n).exists()) {
                     return Err(format!(
@@ -319,45 +280,40 @@ fn moves_for(folders: &[PathBuf]) -> Result<(Vec<Move>, Vec<String>), String> {
     Ok((moves, kept))
 }
 
-fn plan(old: Vec<Old>, leftovers: os::Leftovers) -> Result<Plan, String> {
+/// Decides everything, and checks it, before anything changes.
+fn plan(old: Vec<Old>, leftovers: OldInstall) -> Result<Plan, String> {
     let roots = os::roots();
-    // Where each drive's settings are: as its service says, or where an
-    // earlier run that failed moved them.
     let mut found = Vec::new();
+    let mut folders: Vec<PathBuf> = Vec::new();
     for o in old {
-        let conf_now = match old_folder(&o.config, &roots).and_then(|f| renamed(&o.config, &f)) {
-            Some(n) if !o.config.exists() && n.exists() => n,
-            _ => o.config.clone(),
-        };
-        let text_now = fs::read_to_string(&conf_now).map_err(|e| {
+        // An earlier run that failed may have moved the settings already.
+        let new = old_folder(&o.config, &roots).and_then(|f| renamed(&o.config, &f));
+        let conf = new.filter(|n| !o.config.exists() && n.exists()).unwrap_or_else(|| o.config.clone());
+        let text = fs::read_to_string(&conf).map_err(|e| {
             format!(
                 "cannot read {}, the settings of {}: {e} (if that drive is gone, remove its service first)",
-                conf_now.display(),
+                conf.display(),
                 o.service
             )
         })?;
-        let cfg_now = Config::parse(&text_now, &conf_now).map_err(|e| format!("{}: {e}", conf_now.display()))?;
-        found.push((o, conf_now, text_now, cfg_now));
-    }
-    let mut folders: Vec<PathBuf> = Vec::new();
-    for (o, conf_now, _, cfg) in &found {
-        let paths = [o.config.clone(), conf_now.clone()].into_iter().chain(paths_of(cfg));
-        for f in paths.filter_map(|p| old_folder(&p, &roots)) {
-            if !folders.iter().any(|g| same_path(g, &f)) {
+        let cfg = Config::parse(&text, &conf).map_err(|e| format!("{}: {e}", conf.display()))?;
+        for path in [o.config.clone(), conf.clone()].into_iter().chain(paths_of(&cfg)) {
+            if let Some(f) = old_folder(&path, &roots).filter(|f| !folders.iter().any(|g| same_path(g, f))) {
                 folders.push(f);
             }
         }
+        found.push((o, conf, text, cfg));
     }
     let (moves, kept) = moves_for(&folders)?;
     let mut drives = Vec::new();
-    for (o, conf_now, text_now, cfg_now) in found {
-        let conf_new = moved(&conf_now, &moves).unwrap_or_else(|| conf_now.clone());
+    for (old, conf_now, text_now, cfg_now) in found {
+        let after = |p: &Path| moved(p, &moves).unwrap_or_else(|| p.into());
+        let conf_new = after(&conf_now);
         let text_new = rewrite(&text_now, &moves);
         let cfg_new = Config::parse(&text_new, &conf_new)
-            .map_err(|e| format!("the new settings of {} would not work: {e}", o.name))?;
-        // Every path where the move takes it, and the drive's own name.
+            .map_err(|e| format!("the new settings of {} would not work: {e}", old.name))?;
         for (a, b) in paths_of(&cfg_now).into_iter().zip(paths_of(&cfg_new)) {
-            let want = moved(&a, &moves).unwrap_or_else(|| a.clone());
+            let want = after(&a);
             if !same_path(&want, &b) {
                 return Err(format!(
                     "cannot change the paths in {}: {} would become {}, not {}",
@@ -368,13 +324,26 @@ fn plan(old: Vec<Old>, leftovers: os::Leftovers) -> Result<Plan, String> {
                 ));
             }
         }
-        if cfg_new.name != o.name {
-            return Err(format!("{} names the drive {}, not {}", conf_now.display(), cfg_new.name, o.name));
+        if cfg_new.name != old.name {
+            return Err(format!("{} names the drive {}, not {}", conf_now.display(), cfg_new.name, old.name));
         }
-        os::check_new(&o, &cfg_new, &conf_new)?;
-        drives.push(Drive { old: o, conf_now, conf_new, cfg_now, cfg_new, text_now, text_new });
+        check_new(&old, &cfg_new, &conf_new)?;
+        drives.push(Drive { old, conf_now, conf_new, cfg_now, cfg_new, text_now, text_new });
     }
     Ok(Plan { drives, moves, kept, leftovers })
+}
+
+/// Fails if another drive has the new service. One with these settings is left from a run that failed:
+/// installing updates it.
+fn check_new(old: &Old, cfg: &Config, conf: &Path) -> Result<(), String> {
+    let new = os::new_service(cfg);
+    let same = |i: &Installed| i.service == new || cfg!(windows) && i.service.eq_ignore_ascii_case(&new);
+    match os::new_installed()?.into_iter().find(same) {
+        Some(i) if !i.config.as_deref().is_some_and(|c| same_path(c, conf)) => {
+            Err(format!("there is a cachedisk drive called {} already, besides {}", cfg.name, old.service))
+        }
+        _ => Ok(()),
+    }
 }
 
 impl Plan {
@@ -400,25 +369,28 @@ impl Plan {
                 running.join(", ")
             );
         }
-        for m in self.moves.iter().filter(|m| m.how != How::Done) {
-            let what = if matches!(m.how, How::Entries(_)) { "what is in " } else { "" };
+        for m in &self.moves {
+            let what = match m.how {
+                How::Done => continue,
+                How::Entries(_) => "what is in ",
+                How::Whole => "",
+            };
             println!("  - moves {what}{} to {}", m.from.display(), m.to.display());
         }
         for k in &self.kept {
             println!("  - leaves {k}");
         }
-        for d in &self.drives {
-            if d.text_new != d.text_now {
-                println!(
-                    "  - changes the paths in {}{}",
-                    d.conf_new.display(),
-                    if d.cfg_now.names == crate::names::Names::Nasdisk && !d.text_now.contains("names") {
-                        ", with names = nasdisk: the drive keeps its iSCSI names and its disk's identity"
-                    } else {
-                        ""
-                    }
-                );
-            }
+        for d in self.drives.iter().filter(|d| d.text_new != d.text_now) {
+            let named = d.cfg_now.names == crate::names::Names::Nasdisk && !d.text_now.contains("names");
+            println!(
+                "  - changes the paths in {}{}",
+                d.conf_new.display(),
+                if named {
+                    ", with names = nasdisk: the drive keeps its iSCSI names and its disk's identity"
+                } else {
+                    ""
+                }
+            );
         }
         for d in &self.drives {
             println!(
@@ -437,22 +409,15 @@ impl Plan {
     }
 }
 
-// ------------------------------------------------------------- doing it --
-
-/// What was done, undone in reverse if a later step fails.
+/// How to undo a step; the numbers count the plan's drives and moves.
 enum Undo {
-    /// A drive's old service was stopped: start it again.
     Restart(usize),
-    /// A folder moved: move it back.
     Move(usize),
-    /// Settings were changed: write their old text back.
+    /// A settings file and its old text.
     Text(PathBuf, String),
-    /// A file was taken away (a Linux mount unit of the old service): write
-    /// it back, and enable the unit again if it was.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// A unit file that was removed, its text, and the unit to enable again.
+    #[cfg(target_os = "linux")]
     Restore(PathBuf, String, Option<String>),
-    /// A drive's new service was installed: remove it (stopping it if it
-    /// runs).
     Installed(usize),
 }
 
@@ -462,54 +427,59 @@ fn execute(plan: Plan) -> Result<String, String> {
         if undo.is_empty() {
             return Err(e);
         }
-        // Not a step of its own: the step that failed stays the last one.
+        // Not a step: the app shows the last one as the one that failed.
         println!("Undoing what was done.");
+        let e = e.trim_end_matches('.');
         return Err(match undo_all(&plan, undo) {
-            0 => format!("{} (everything is as it was before)", e.trim_end_matches('.')),
-            n => format!("{}; {n} of the steps that undo it failed, as said above", e.trim_end_matches('.')),
+            0 => format!("{e} (everything is as it was before)"),
+            n => format!("{e}; {n} of the steps that undo it failed, as said above"),
         });
     }
-    // Every drive runs under its new service: the old ones go, then the
-    // old program. Nothing here is undone; what fails is said.
-    let mut notes = Vec::new();
+    let names: Vec<&str> = plan.drives.iter().map(|d| d.old.name.as_str()).collect();
+    let mut done = match &plan.drives[..] {
+        [] => "nothing that nasdisk set up is left".to_string(),
+        [d] => format!("the drive {} runs as {}", d.old.name, os::new_service(&d.cfg_new)),
+        _ => format!("the drives {} run as cachedisk's services", names.join(", ")),
+    };
+    // From here on nothing is undone; what fails is added to the outcome.
     for d in &plan.drives {
         step(&format!("Removing {}", d.old.service));
         if let Err(e) = os::remove_old(d) {
-            notes.push(format!("{} is still there ({e}); remove it by hand", d.old.service));
+            done += &format!("; {} is still there ({e}); remove it by hand", d.old.service);
         }
     }
     if !plan.leftovers.is_empty() {
-        notes.extend(plan.leftovers.clean());
-    }
-    let mut done = match plan.drives.len() {
-        0 => "nothing that nasdisk set up is left".to_string(),
-        1 => format!("the drive {} runs as {}", plan.drives[0].old.name, os::new_service(&plan.drives[0].cfg_new)),
-        _ => format!(
-            "the drives {} run as cachedisk's services",
-            plan.drives.iter().map(|d| d.old.name.as_str()).collect::<Vec<_>>().join(", ")
-        ),
-    };
-    for n in notes {
-        done += "; ";
-        done += &n;
+        for note in remove_old_install(&plan.leftovers) {
+            done += &format!("; {note}");
+        }
     }
     Ok(done)
+}
+
+/// Runs a service command on the new settings.
+fn command(name: &str, d: &Drive, more: &[&str]) -> Result<(), String> {
+    let conf = d.conf_new.display().to_string();
+    let args = [&[name, "-c", &conf], more].concat();
+    os::command(&args.into_iter().map(String::from).collect::<Vec<_>>())
 }
 
 fn steps(plan: &Plan, undo: &mut Vec<Undo>) -> Result<(), String> {
     for (i, d) in plan.drives.iter().enumerate().filter(|(_, d)| d.old.running) {
         step(&format!("Stopping {} ({})", d.old.name, d.old.service));
-        // First: a drive half stopped (Linux: unmounted, still served) is
-        // started again too.
+        // Before the step: a drive that is only half stopped has to start again too.
         undo.push(Undo::Restart(i));
         os::stop(d)?;
     }
     for (i, m) in plan.moves.iter().enumerate().filter(|(_, m)| m.how != How::Done) {
         step(&format!("Moving {} to {}", m.from.display(), m.to.display()));
-        os::before_move(m);
+        #[cfg(target_os = "macos")]
+        let excluded = os::excluded(&m.from);
         move_folder(m)?;
         undo.push(Undo::Move(i));
-        os::after_move(m);
+        #[cfg(target_os = "macos")]
+        if excluded {
+            os::exclude_moved(m);
+        }
     }
     for d in plan.drives.iter().filter(|d| d.text_new != d.text_now) {
         step(&format!("Changing the paths in {}", d.conf_new.display()));
@@ -518,29 +488,30 @@ fn steps(plan: &Plan, undo: &mut Vec<Undo>) -> Result<(), String> {
     }
     for (i, d) in plan.drives.iter().enumerate() {
         step(&format!("Installing {}", os::new_service(&d.cfg_new)));
+        #[cfg(target_os = "linux")]
         os::make_room(d, undo)?;
         undo.push(Undo::Installed(i));
         os::install_new(d)?;
     }
-    // For the end-to-end tests: a step that fails here must leave
-    // everything as it was.
+    // The end-to-end tests see with it that a failure leaves everything as it was.
     if std::env::var_os("CACHEDISK_MIGRATE_FAIL").is_some_and(|v| v == "start") {
         return Err("stopped before starting the new services, as CACHEDISK_MIGRATE_FAIL=start asks".into());
     }
     for d in plan.drives.iter().filter(|d| d.old.running) {
         step(&format!("Starting {} and mounting the drive", os::new_service(&d.cfg_new)));
-        os::start_new(d)?;
+        command("start", d, &[])?;
     }
     Ok(())
 }
 
-/// Undoes in reverse; returns how many steps failed, which it says.
+/// Returns how many could not be undone.
 fn undo_all(plan: &Plan, undo: Vec<Undo>) -> usize {
     let mut failed = 0;
     for u in undo.into_iter().rev() {
         let r = match u {
-            Undo::Installed(i) => os::uninstall_new(&plan.drives[i]),
+            Undo::Installed(i) => command("uninstall", &plan.drives[i], &[]),
             Undo::Text(path, text) => write_in_place(&path, &text),
+            #[cfg(target_os = "linux")]
             Undo::Restore(path, text, enable) => os::restore(&path, &text, enable.as_deref()),
             Undo::Move(i) => unmove_folder(&plan.moves[i]),
             Undo::Restart(i) => os::restart_old(&plan.drives[i]),
@@ -553,35 +524,29 @@ fn undo_all(plan: &Plan, undo: Vec<Undo>) -> usize {
     failed
 }
 
-/// Writes a file over in place: it keeps its permissions (on Windows the
-/// account that may mount the drive may read its settings).
+/// Writes over a file that is there, so that it keeps its permissions: on Windows, an account that may mount the
+/// drive may read its settings.
 fn write_in_place(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write as _;
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    f.write_all(text.as_bytes())
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+    let write = || {
+        let mut f = fs::OpenOptions::new().write(true).truncate(true).open(path)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    };
+    write().map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// Renames, trying again for a few seconds on Windows, where a virus
-/// scanner or the search indexer may have a file open for a moment.
+/// On Windows tries for five seconds, as a virus scanner or the search indexer may have a file open for a moment.
 fn rename(from: &Path, to: &Path) -> Result<(), String> {
-    let tries = if cfg!(windows) { 20 } else { 1 };
-    let mut last = None;
-    for n in 0..tries {
+    let mut tries = if cfg!(windows) { 20 } else { 1 };
+    let e = loop {
+        tries -= 1;
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(e) => last = Some(e),
+            Err(e) if tries == 0 => break e,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
         }
-        if n + 1 < tries {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-    }
-    let e = last.expect("tried at least once");
+    };
     let hint = if cfg!(windows) && from.is_dir() {
         " (a program has a file in it open: close the windows and programs that show it, such as File Explorer \
          or an editor)"
@@ -591,23 +556,22 @@ fn rename(from: &Path, to: &Path) -> Result<(), String> {
     Err(format!("cannot move {} to {}: {e}{hint}", from.display(), to.display()))
 }
 
+/// Moves all of it or, if it fails, nothing.
 fn move_folder(m: &Move) -> Result<(), String> {
-    match &m.how {
-        How::Done => Ok(()),
-        How::Whole => rename(&m.from, &m.to),
-        How::Entries(names) => {
-            for (i, n) in names.iter().enumerate() {
-                if let Err(e) = rename(&m.from.join(n), &m.to.join(n)) {
-                    for n in names[..i].iter().rev() {
-                        let _ = fs::rename(m.to.join(n), m.from.join(n));
-                    }
-                    return Err(e);
-                }
+    let names = match &m.how {
+        How::Done => return Ok(()),
+        How::Whole => return rename(&m.from, &m.to),
+        How::Entries(names) => names,
+    };
+    for (i, n) in names.iter().enumerate() {
+        rename(&m.from.join(n), &m.to.join(n)).inspect_err(|_| {
+            for n in names[..i].iter().rev() {
+                let _ = fs::rename(m.to.join(n), m.from.join(n));
             }
-            let _ = fs::remove_dir(&m.from);
-            Ok(())
-        }
+        })?;
     }
+    let _ = fs::remove_dir(&m.from);
+    Ok(())
 }
 
 fn unmove_folder(m: &Move) -> Result<(), String> {
@@ -621,193 +585,143 @@ fn unmove_folder(m: &Move) -> Result<(), String> {
     }
 }
 
-// ------------------------------------------------------------- Windows --
+/// The program that nasdisk's `service install` copied, and on Linux the one that its packages installed.
+#[cfg(not(windows))]
+struct OldInstall {
+    copied: Option<PathBuf>,
+    packaged: Option<PathBuf>,
+}
 
+#[cfg(not(windows))]
+impl OldInstall {
+    fn is_empty(&self) -> bool {
+        self.copied.is_none() && self.packaged.is_none()
+    }
+
+    fn describe(&self) -> Vec<String> {
+        let copied = self.copied.iter().map(|p| format!("deletes {}, the old program", p.display()));
+        let packaged = self.packaged.iter().map(|p| {
+            format!("leaves {}: the nasdisk package installed it, and removing that package removes it", p.display())
+        });
+        copied.chain(packaged).collect()
+    }
+}
+
+#[cfg(not(windows))]
+fn old_install() -> OldInstall {
+    let there = |on: bool, path: &str| Some(PathBuf::from(path)).filter(|p| on && p.exists());
+    OldInstall {
+        copied: there(cfg!(any(target_os = "linux", target_os = "macos")), "/usr/local/bin/nasdisk"),
+        packaged: there(cfg!(target_os = "linux"), "/usr/bin/nasdisk"),
+    }
+}
+
+/// Returns what is left to say.
+#[cfg(not(windows))]
+fn remove_old_install(old: &OldInstall) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(p) = &old.copied {
+        step(&format!("Deleting {}", p.display()));
+        if let Err(e) = fs::remove_file(p) {
+            notes.push(format!("cannot delete {}: {e}", p.display()));
+        }
+    }
+    if old.packaged.is_some() {
+        let how = "apt remove nasdisk, dnf remove nasdisk or pacman -R nasdisk";
+        notes.push(format!("remove the nasdisk package now ({how})"));
+    }
+    notes
+}
+
+/// What differs by system. `look` tells whether an old drive runs, and what else its new service needs.
 #[cfg(windows)]
 mod os {
     use super::*;
-    use crate::drives::Installed;
     use crate::service;
+    pub(super) use crate::service::{command, installed as new_installed, service_name as new_service};
+    use std::time::Duration;
 
-    pub(crate) struct Extra {
-        /// The old service's permissions (SDDL), which the new one gets.
-        pub dacl: Option<String>,
+    pub const NOUN: &str = "service";
+
+    /// The old service's permissions, in SDDL.
+    pub struct Extra(Option<String>);
+
+    /// Where a folder named nasdisk moves, besides the top of a drive.
+    pub fn roots() -> Vec<PathBuf> {
+        vec![std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()).into()]
     }
 
-    /// Where a nasdisk folder moves from, besides a drive's root.
-    pub(super) fn roots() -> Vec<PathBuf> {
-        vec![PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into()))]
-    }
-
-    pub(super) fn find_installed() -> Result<Vec<Installed>, String> {
+    pub fn find_installed() -> Result<Vec<Installed>, String> {
         service::installed_as("nasdisk-")
     }
 
-    pub(super) fn find() -> Result<Vec<Old>, String> {
-        let mut out = Vec::new();
-        for i in find_installed()? {
-            let config = i.config.ok_or_else(|| format!("the service {} names no configuration file", i.service))?;
-            out.push(Old {
-                running: i.state != "stopped",
-                at_boot: i.at_boot.unwrap_or(true),
-                extra: Extra { dacl: service::permissions(&i.service).ok() },
-                name: i.name,
-                service: i.service,
-                config,
-            });
-        }
-        Ok(out)
+    pub fn look(i: &Installed) -> (bool, Extra) {
+        (i.state != "stopped", Extra(service::permissions(&i.service).ok()))
     }
 
-    pub(super) fn new_service(cfg: &Config) -> String {
-        service::service_name(cfg)
-    }
-
-    /// Refuses a drive whose new service would be another drive's.
-    pub(super) fn check_new(old: &Old, cfg: &Config, conf: &Path) -> Result<(), String> {
-        let new = new_service(cfg);
-        match service::installed()?.into_iter().find(|i| i.service.eq_ignore_ascii_case(&new)) {
-            // Left by an earlier run that failed: installing again updates it.
-            Some(i) if i.config.as_deref().is_some_and(|c| same_path(c, conf)) => Ok(()),
-            Some(_) => Err(format!("there is a cachedisk drive called {} already, besides {}", cfg.name, old.service)),
-            None => Ok(()),
-        }
-    }
-
-    pub(super) fn stop(d: &Drive) -> Result<(), String> {
+    pub fn stop(d: &Drive) -> Result<(), String> {
         service::stop_by_name(&d.old.service, &d.cfg_now.status_path)?.unwrap_or(Ok(()))
     }
 
-    pub(super) fn restart_old(d: &Drive) -> Result<(), String> {
+    pub fn restart_old(d: &Drive) -> Result<(), String> {
         service::start_by_name(&d.old.service, Duration::from_secs(120))?;
         println!("Started {} again.", d.old.service);
         Ok(())
     }
 
-    pub(super) fn before_move(_: &Move) {}
-    pub(super) fn after_move(_: &Move) {}
-
-    pub(super) fn make_room(_: &Drive, _: &mut Vec<Undo>) -> Result<(), String> {
-        Ok(())
-    }
-
-    pub(super) fn restore(path: &Path, text: &str, _: Option<&str>) -> Result<(), String> {
-        fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
-    }
-
-    fn conf_args(command: &str, d: &Drive) -> Vec<String> {
-        vec![command.to_string(), "-c".into(), d.conf_new.display().to_string()]
-    }
-
-    pub(super) fn install_new(d: &Drive) -> Result<(), String> {
-        service::command(&conf_args("install", d))?;
+    pub fn install_new(d: &Drive) -> Result<(), String> {
+        super::command("install", d, &[])?;
         let new = new_service(&d.cfg_new);
         if !d.old.at_boot {
             service::set_start_at_boot(&new, false)?;
         }
-        if let Some(dacl) = &d.old.extra.dacl {
+        // So that an account that could mount the drive still can.
+        if let Some(dacl) = &d.old.extra.0 {
             service::set_permissions(&new, dacl)?;
         }
         Ok(())
     }
 
-    pub(super) fn start_new(d: &Drive) -> Result<(), String> {
-        service::command(&conf_args("start", d))
-    }
-
-    pub(super) fn uninstall_new(d: &Drive) -> Result<(), String> {
-        service::command(&conf_args("uninstall", d))
-    }
-
-    pub(super) fn remove_old(d: &Drive) -> Result<(), String> {
+    pub fn remove_old(d: &Drive) -> Result<(), String> {
         service::delete_by_name(&d.old.service)
     }
-
-    /// The old program in Program Files, its Start menu entry and its entry
-    /// under Installed apps.
-    pub(crate) struct Leftovers {
-        old: crate::install::OldInstall,
-    }
-
-    pub(super) fn leftovers() -> Leftovers {
-        Leftovers { old: crate::install::old_install() }
-    }
-
-    impl Leftovers {
-        pub(super) fn is_empty(&self) -> bool {
-            self.old.is_empty()
-        }
-
-        pub(super) fn describe(&self) -> Vec<String> {
-            self.old.describe()
-        }
-
-        pub(super) fn clean(&self) -> Vec<String> {
-            crate::install::remove_old_install(&self.old)
-        }
-    }
 }
-
-// --------------------------------------------------------------- Linux --
 
 #[cfg(target_os = "linux")]
 mod os {
     use super::*;
-    use crate::drives::Installed;
-    use crate::systemd::{self, OldMount};
+    use crate::systemd::{self, systemctl, OldMount};
+    pub(super) use crate::systemd::{command, old_installed as find_installed, unit_name as new_service};
 
-    pub(crate) struct Extra {
-        pub mounts: Vec<OldMount>,
-        /// Its udev rule and its device's drop-in.
-        pub files: Vec<PathBuf>,
+    pub const NOUN: &str = "unit";
+
+    pub struct Extra {
+        mounts: Vec<OldMount>,
+        /// The udev rule and the device's drop-in.
+        files: Vec<PathBuf>,
     }
 
-    /// Where a nasdisk folder moves from: where the guide and the usual
-    /// places for settings and data put it.
-    pub(super) fn roots() -> Vec<PathBuf> {
+    /// Where a folder named nasdisk moves.
+    pub fn roots() -> Vec<PathBuf> {
         ["/etc", "/var/lib", "/var/cache", "/var/log", "/opt", "/srv", "/usr/local/etc", "/usr/local/var"]
             .map(PathBuf::from)
-            .to_vec()
+            .into()
     }
 
-    pub(super) fn find_installed() -> Result<Vec<Installed>, String> {
-        systemd::old_installed()
+    pub fn look(i: &Installed) -> (bool, Extra) {
+        let mounts = systemd::old_mounts(&i.service);
+        let running = matches!(i.state, "running" | "starting") || mounts.iter().any(|m| m.active);
+        (running, Extra { files: systemd::old_files(&i.name), mounts })
     }
 
-    pub(super) fn find() -> Result<Vec<Old>, String> {
-        let mut out = Vec::new();
-        for i in find_installed()? {
-            let config = i.config.ok_or_else(|| format!("the unit {} names no configuration file", i.service))?;
-            let mounts = systemd::old_mounts(&i.service);
-            out.push(Old {
-                running: matches!(i.state, "running" | "starting") || mounts.iter().any(|m| m.active),
-                at_boot: i.at_boot.unwrap_or(true),
-                extra: Extra { files: systemd::old_files(&i.name), mounts },
-                name: i.name,
-                service: i.service,
-                config,
-            });
-        }
-        Ok(out)
-    }
-
-    pub(super) fn new_service(cfg: &Config) -> String {
-        systemd::unit_name(cfg)
-    }
-
-    pub(super) fn check_new(old: &Old, cfg: &Config, conf: &Path) -> Result<(), String> {
+    pub fn new_installed() -> Result<Vec<Installed>, String> {
         crate::rootfiles::must_be_root()?;
-        let new = new_service(cfg);
-        match systemd::installed()?.into_iter().find(|i| i.service == new) {
-            Some(i) if i.config.as_deref().is_some_and(|c| same_path(c, conf)) => Ok(()),
-            Some(_) => Err(format!("there is a cachedisk drive called {} already, besides {}", cfg.name, old.service)),
-            None => Ok(()),
-        }
+        systemd::installed()
     }
 
-    pub(super) fn stop(d: &Drive) -> Result<(), String> {
+    pub fn stop(d: &Drive) -> Result<(), String> {
         for m in d.old.extra.mounts.iter().filter(|m| m.active) {
-            systemd::systemctl(&["stop", &m.unit]).map_err(|e| {
+            systemctl(&["stop", &m.unit]).map_err(|e| {
                 format!("cannot unmount the drive {} at {} ({e}); close what uses it", d.old.name, m.at.display())
             })?;
             println!("Unmounted {} ({}).", m.at.display(), m.unit);
@@ -818,26 +732,22 @@ mod os {
         Ok(())
     }
 
-    pub(super) fn restart_old(d: &Drive) -> Result<(), String> {
-        systemd::systemctl(&["daemon-reload"])?;
-        let mut units = vec!["start", "--no-block", d.old.service.as_str()];
-        units.extend(d.old.extra.mounts.iter().filter(|m| m.active).map(|m| m.unit.as_str()));
-        systemd::systemctl(&units)?;
-        println!("Started {} again.", units[2..].join(" and "));
+    pub fn restart_old(d: &Drive) -> Result<(), String> {
+        systemctl(&["daemon-reload"])?;
+        let mounts = d.old.extra.mounts.iter().filter(|m| m.active).map(|m| m.unit.as_str());
+        let units: Vec<&str> = [d.old.service.as_str()].into_iter().chain(mounts).collect();
+        systemctl(&[&["start", "--no-block"], &units[..]].concat())?;
+        println!("Started {} again.", units.join(" and "));
         Ok(())
     }
 
-    pub(super) fn before_move(_: &Move) {}
-    pub(super) fn after_move(_: &Move) {}
-
-    /// Takes the old service's mount unit away: the new one has its name
-    /// (both are named after the mount point).
-    pub(super) fn make_room(d: &Drive, undo: &mut Vec<Undo>) -> Result<(), String> {
+    /// Removes the old mount units: the new one is named after the mount point too.
+    pub fn make_room(d: &Drive, undo: &mut Vec<Undo>) -> Result<(), String> {
         for m in &d.old.extra.mounts {
             let path = systemd::unit_path(&m.unit);
             let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
             if m.enabled {
-                systemd::systemctl(&["disable", "--quiet", &m.unit])?;
+                disable(&m.unit)?;
             }
             fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
             undo.push(Undo::Restore(path, text, m.enabled.then(|| m.unit.clone())));
@@ -845,125 +755,59 @@ mod os {
         Ok(())
     }
 
-    pub(super) fn restore(path: &Path, text: &str, enable: Option<&str>) -> Result<(), String> {
+    pub fn restore(path: &Path, text: &str, enable: Option<&str>) -> Result<(), String> {
         crate::rootfiles::write_atomic(path, text.as_bytes(), 0o644)?;
-        systemd::systemctl(&["daemon-reload"])?;
-        if let Some(unit) = enable {
-            systemd::systemctl(&["enable", "--quiet", unit])?;
-        }
-        Ok(())
+        systemctl(&["daemon-reload"])?;
+        enable.map_or(Ok(()), |unit| systemctl(&["enable", "--quiet", unit]))
     }
 
-    fn conf_args(command: &str, d: &Drive) -> Vec<String> {
-        vec![command.to_string(), "-c".into(), d.conf_new.display().to_string()]
+    fn disable(unit: &str) -> Result<(), String> {
+        systemctl(&["disable", "--quiet", unit])
     }
 
-    pub(super) fn install_new(d: &Drive) -> Result<(), String> {
-        let mut args = conf_args("install", d);
-        // The drive is mounted in one place: where the first of its mount
-        // units mounted it.
+    pub fn install_new(d: &Drive) -> Result<(), String> {
+        // A cachedisk drive is mounted in one place only: where the first of the old units mounted it.
         let mount = d.old.extra.mounts.first();
-        if let Some(m) = mount {
-            args.extend(["--mount".into(), m.at.display().to_string(), "--mount-options".into(), m.options.clone()]);
-        }
-        systemd::command(&args)?;
+        let at = mount.map(|m| m.at.display().to_string());
+        let more = mount.zip(at.as_deref()).map(|(m, at)| ["--mount", at, "--mount-options", &m.options]);
+        super::command("install", d, more.as_ref().map_or(&[], |m| m))?;
         if !d.old.at_boot {
-            systemd::systemctl(&["disable", "--quiet", &new_service(&d.cfg_new)])?;
+            disable(&new_service(&d.cfg_new))?;
         }
-        if let Some(m) = mount.filter(|m| !m.enabled) {
-            systemd::systemctl(&["disable", "--quiet", &m.unit])?;
-        }
-        Ok(())
+        mount.filter(|m| !m.enabled).map_or(Ok(()), |m| disable(&m.unit))
     }
 
-    pub(super) fn start_new(d: &Drive) -> Result<(), String> {
-        systemd::command(&conf_args("start", d))
-    }
-
-    pub(super) fn uninstall_new(d: &Drive) -> Result<(), String> {
-        systemd::command(&conf_args("uninstall", d))
-    }
-
-    pub(super) fn remove_old(d: &Drive) -> Result<(), String> {
-        let _ = systemd::systemctl(&["disable", "--quiet", &d.old.service]);
+    pub fn remove_old(d: &Drive) -> Result<(), String> {
+        let _ = disable(&d.old.service);
         let unit = systemd::unit_path(&d.old.service);
         fs::remove_file(&unit).map_err(|e| format!("cannot remove {}: {e}", unit.display()))?;
         for f in &d.old.extra.files {
             let _ = fs::remove_file(f);
-            // A drop-in's folder goes too, unless it holds someone else's file.
+            // The drop-in's folder, unless another file is in it.
             if f.extension().is_some_and(|e| e == "conf") {
                 let _ = f.parent().map(fs::remove_dir);
             }
         }
-        systemd::systemctl(&["daemon-reload"])?;
-        let _ = systemd::systemctl(&["reset-failed", &d.old.service]);
+        systemctl(&["daemon-reload"])?;
+        let _ = systemctl(&["reset-failed", &d.old.service]);
         systemd::reload_udev();
         Ok(())
     }
-
-    /// The program that nasdisk's `service install` copied, and the one
-    /// its packages installed.
-    pub(crate) struct Leftovers {
-        copied: Option<PathBuf>,
-        packaged: Option<PathBuf>,
-    }
-
-    pub(super) fn leftovers() -> Leftovers {
-        let there = |p: &str| Some(PathBuf::from(p)).filter(|p| p.exists());
-        Leftovers { copied: there("/usr/local/bin/nasdisk"), packaged: there("/usr/bin/nasdisk") }
-    }
-
-    impl Leftovers {
-        pub(super) fn is_empty(&self) -> bool {
-            self.copied.is_none() && self.packaged.is_none()
-        }
-
-        pub(super) fn describe(&self) -> Vec<String> {
-            let mut out = Vec::new();
-            if let Some(p) = &self.copied {
-                out.push(format!("deletes {}, the old program", p.display()));
-            }
-            if let Some(p) = &self.packaged {
-                out.push(format!(
-                    "leaves {}: the nasdisk package installed it, and removing that package removes it",
-                    p.display()
-                ));
-            }
-            out
-        }
-
-        pub(super) fn clean(&self) -> Vec<String> {
-            let mut notes = Vec::new();
-            if let Some(p) = &self.copied {
-                step(&format!("Deleting {}", p.display()));
-                if let Err(e) = fs::remove_file(p) {
-                    notes.push(format!("cannot delete {}: {e}", p.display()));
-                }
-            }
-            if self.packaged.is_some() {
-                notes.push(
-                    "remove the nasdisk package now (apt remove nasdisk, dnf remove nasdisk or pacman -R nasdisk)"
-                        .into(),
-                );
-            }
-            notes
-        }
-    }
 }
-
-// --------------------------------------------------------------- macOS --
 
 #[cfg(target_os = "macos")]
 mod os {
     use super::*;
-    use crate::drives::Installed;
     use crate::launchd;
+    pub(super) use crate::launchd::{command, label as new_service, old_installed as find_installed};
+    use std::process::Command;
 
-    pub(crate) struct Extra;
+    pub const NOUN: &str = "daemon";
 
-    /// Where a nasdisk folder moves from: where the guide and the usual
-    /// places for settings and data put it.
-    pub(super) fn roots() -> Vec<PathBuf> {
+    pub struct Extra;
+
+    /// Where a folder named nasdisk moves.
+    pub fn roots() -> Vec<PathBuf> {
         [
             "/etc",
             "/private/etc",
@@ -974,216 +818,102 @@ mod os {
             "/private/var/db",
         ]
         .map(PathBuf::from)
-        .to_vec()
+        .into()
     }
 
-    pub(super) fn find_installed() -> Result<Vec<Installed>, String> {
-        launchd::old_installed()
+    pub fn look(i: &Installed) -> (bool, Extra) {
+        (i.state == "running", Extra)
     }
 
-    pub(super) fn find() -> Result<Vec<Old>, String> {
-        let mut out = Vec::new();
-        for i in find_installed()? {
-            let config = i.config.ok_or_else(|| format!("the daemon {} names no configuration file", i.service))?;
-            out.push(Old {
-                running: i.state == "running",
-                at_boot: i.at_boot.unwrap_or(true),
-                extra: Extra,
-                name: i.name,
-                service: i.service,
-                config,
-            });
-        }
-        Ok(out)
-    }
-
-    pub(super) fn new_service(cfg: &Config) -> String {
-        launchd::label(cfg)
-    }
-
-    pub(super) fn check_new(old: &Old, cfg: &Config, conf: &Path) -> Result<(), String> {
+    pub fn new_installed() -> Result<Vec<Installed>, String> {
         crate::rootfiles::must_be_root()?;
-        let new = new_service(cfg);
-        match launchd::installed()?.into_iter().find(|i| i.service == new) {
-            Some(i) if i.config.as_deref().is_some_and(|c| same_path(c, conf)) => Ok(()),
-            Some(_) => Err(format!("there is a cachedisk drive called {} already, besides {}", cfg.name, old.service)),
-            None => Ok(()),
-        }
+        launchd::installed()
     }
 
-    pub(super) fn stop(d: &Drive) -> Result<(), String> {
+    pub fn stop(d: &Drive) -> Result<(), String> {
         if crate::serve::stop_and_wait(&d.cfg_now)? {
             println!("Stopped {}.", d.old.service);
         }
         Ok(())
     }
 
-    pub(super) fn restart_old(d: &Drive) -> Result<(), String> {
+    pub fn restart_old(d: &Drive) -> Result<(), String> {
         launchd::start_label(&d.old.service)?;
         println!("Started {} again.", d.old.service);
         Ok(())
     }
 
-    fn excluded(p: &Path) -> bool {
-        std::process::Command::new("/usr/bin/tmutil")
-            .arg("isexcluded")
-            .arg(p)
-            .output()
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("[Excluded]"))
+    /// Whether Time Machine leaves the folder out, which it does by its path if `tmutil addexclusion -p` said so.
+    pub fn excluded(p: &Path) -> bool {
+        let out = Command::new("/usr/bin/tmutil").arg("isexcluded").arg(p).output();
+        out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("[Excluded]"))
     }
 
-    thread_local! {
-        static WAS_EXCLUDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    /// Time Machine keeps a folder out by its path when the guide's
-    /// `tmutil addexclusion -p` put it there: the new path is kept out too.
-    pub(super) fn before_move(m: &Move) {
-        WAS_EXCLUDED.with(|w| w.set(excluded(&m.from)));
-    }
-
-    pub(super) fn after_move(m: &Move) {
-        if !WAS_EXCLUDED.with(|w| w.get()) || excluded(&m.to) {
+    /// Has Time Machine leave the new folder out, as it did the old one.
+    pub fn exclude_moved(m: &Move) {
+        if excluded(&m.to) {
             return;
         }
-        let tm = |args: &[&std::ffi::OsStr]| std::process::Command::new("/usr/bin/tmutil").args(args).status();
-        let (from, to) = (m.from.as_os_str(), m.to.as_os_str());
-        match tm(&["addexclusion".as_ref(), "-p".as_ref(), to]) {
-            Ok(s) if s.success() => {
-                let _ = tm(&["removeexclusion".as_ref(), "-p".as_ref(), from]);
-                println!("Time Machine leaves {} out, as it did {}.", m.to.display(), m.from.display());
-            }
-            _ => println!("Keep {} out of Time Machine: sudo tmutil addexclusion -p {:?}", m.to.display(), m.to),
+        let tm = |what: &str, p: &Path| Command::new("/usr/bin/tmutil").args([what, "-p"]).arg(p).status();
+        if tm("addexclusion", &m.to).is_ok_and(|s| s.success()) {
+            let _ = tm("removeexclusion", &m.from);
+            println!("Time Machine leaves {} out, as it did {}.", m.to.display(), m.from.display());
+        } else {
+            println!("Keep {} out of Time Machine: sudo tmutil addexclusion -p {:?}", m.to.display(), m.to);
         }
     }
 
-    pub(super) fn make_room(_: &Drive, _: &mut Vec<Undo>) -> Result<(), String> {
-        Ok(())
-    }
-
-    pub(super) fn restore(path: &Path, text: &str, _: Option<&str>) -> Result<(), String> {
-        fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
-    }
-
-    fn conf_args(command: &str, d: &Drive) -> Vec<String> {
-        vec![command.to_string(), "-c".into(), d.conf_new.display().to_string()]
-    }
-
-    pub(super) fn install_new(d: &Drive) -> Result<(), String> {
-        launchd::command(&conf_args("install", d))?;
+    pub fn install_new(d: &Drive) -> Result<(), String> {
+        super::command("install", d, &[])?;
         if !d.old.at_boot {
             launchd::disable_label(&new_service(&d.cfg_new))?;
         }
         Ok(())
     }
 
-    pub(super) fn start_new(d: &Drive) -> Result<(), String> {
-        launchd::command(&conf_args("start", d))
-    }
-
-    pub(super) fn uninstall_new(d: &Drive) -> Result<(), String> {
-        launchd::command(&conf_args("uninstall", d))
-    }
-
-    pub(super) fn remove_old(d: &Drive) -> Result<(), String> {
+    pub fn remove_old(d: &Drive) -> Result<(), String> {
         launchd::remove_label(&d.old.service)
-    }
-
-    /// The program that nasdisk's `service install` copied.
-    pub(crate) struct Leftovers {
-        copied: Option<PathBuf>,
-    }
-
-    pub(super) fn leftovers() -> Leftovers {
-        Leftovers { copied: Some(PathBuf::from("/usr/local/bin/nasdisk")).filter(|p| p.exists()) }
-    }
-
-    impl Leftovers {
-        pub(super) fn is_empty(&self) -> bool {
-            self.copied.is_none()
-        }
-
-        pub(super) fn describe(&self) -> Vec<String> {
-            self.copied.iter().map(|p| format!("deletes {}, the old program", p.display())).collect()
-        }
-
-        pub(super) fn clean(&self) -> Vec<String> {
-            let mut notes = Vec::new();
-            if let Some(p) = &self.copied {
-                step(&format!("Deleting {}", p.display()));
-                if let Err(e) = fs::remove_file(p) {
-                    notes.push(format!("cannot delete {}: {e}", p.display()));
-                }
-            }
-            notes
-        }
     }
 }
 
-// ---------------------------------------------------------- elsewhere --
-
+/// Elsewhere there are no services, so no drives either.
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod os {
     use super::*;
-    use crate::drives::Installed;
 
-    pub(crate) struct Extra;
-    pub(crate) struct Leftovers;
+    pub const NOUN: &str = "service";
 
-    pub(super) fn roots() -> Vec<PathBuf> {
+    pub struct Extra;
+
+    pub fn roots() -> Vec<PathBuf> {
         Vec::new()
     }
-    pub(super) fn find_installed() -> Result<Vec<Installed>, String> {
+    pub fn find_installed() -> Result<Vec<Installed>, String> {
         Ok(Vec::new())
     }
-    pub(super) fn find() -> Result<Vec<Old>, String> {
+    pub fn new_installed() -> Result<Vec<Installed>, String> {
         Ok(Vec::new())
     }
-    pub(super) fn leftovers() -> Leftovers {
-        Leftovers
+    pub fn look(_: &Installed) -> (bool, Extra) {
+        (false, Extra)
     }
-    pub(super) fn new_service(cfg: &Config) -> String {
+    pub fn new_service(cfg: &Config) -> String {
         cfg.name.clone()
     }
-    pub(super) fn check_new(_: &Old, _: &Config, _: &Path) -> Result<(), String> {
+    pub fn command(_: &[String]) -> Result<(), String> {
         Ok(())
     }
-    pub(super) fn stop(_: &Drive) -> Result<(), String> {
+    pub fn stop(_: &Drive) -> Result<(), String> {
         Ok(())
     }
-    pub(super) fn restart_old(_: &Drive) -> Result<(), String> {
+    pub fn restart_old(_: &Drive) -> Result<(), String> {
         Ok(())
     }
-    pub(super) fn before_move(_: &Move) {}
-    pub(super) fn after_move(_: &Move) {}
-    pub(super) fn make_room(_: &Drive, _: &mut Vec<Undo>) -> Result<(), String> {
+    pub fn install_new(_: &Drive) -> Result<(), String> {
         Ok(())
     }
-    pub(super) fn restore(_: &Path, _: &str, _: Option<&str>) -> Result<(), String> {
+    pub fn remove_old(_: &Drive) -> Result<(), String> {
         Ok(())
-    }
-    pub(super) fn install_new(_: &Drive) -> Result<(), String> {
-        Ok(())
-    }
-    pub(super) fn start_new(_: &Drive) -> Result<(), String> {
-        Ok(())
-    }
-    pub(super) fn uninstall_new(_: &Drive) -> Result<(), String> {
-        Ok(())
-    }
-    pub(super) fn remove_old(_: &Drive) -> Result<(), String> {
-        Ok(())
-    }
-    impl Leftovers {
-        pub(super) fn is_empty(&self) -> bool {
-            true
-        }
-        pub(super) fn describe(&self) -> Vec<String> {
-            Vec::new()
-        }
-        pub(super) fn clean(&self) -> Vec<String> {
-            Vec::new()
-        }
     }
 }
 

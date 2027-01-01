@@ -1,47 +1,41 @@
-//! A fixed pool of threads that run SCSI commands, so that a slow command
-//! does not hold up the connection that received it.
+//! Fixed pools of threads that run SCSI commands, so that a slow one does not hold up its connection.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::thread;
 use work_queue::WorkQueue;
 
-type Job = Box<dyn FnOnce() + Send + 'static>;
+type Job = Box<dyn FnOnce() + Send>;
 
-pub struct Pool {
-    queue: Arc<WorkQueue<Job>>,
-}
+/// Once dropped, its threads run the jobs still queued and end.
+pub struct Pool(Arc<WorkQueue<Job>>);
 
 impl Pool {
     pub fn new(threads: usize, name: &str) -> Pool {
-        let queue = Arc::new(WorkQueue::<Job>::new());
+        let pool = Pool(Arc::new(WorkQueue::new()));
         for i in 0..threads.max(1) {
-            let queue = queue.clone();
-            thread::Builder::new()
-                .name(format!("{}-{}", name, i))
-                .spawn(move || {
-                    let mut w = queue.worker();
-                    // None once the pool is dropped and the jobs queued
-                    // before have run.
-                    while let Some(job) = w.pop() {
-                        if catch_unwind(AssertUnwindSafe(job)).is_err() {
-                            crate::error!("a worker job panicked");
-                        }
+            let queue = pool.0.clone();
+            let run = move || {
+                let mut worker = queue.worker();
+                while let Some(job) = worker.pop() {
+                    if catch_unwind(AssertUnwindSafe(job)).is_err() {
+                        crate::error!("a worker job panicked");
                     }
-                })
-                .expect("cannot start a worker thread");
+                }
+            };
+            thread::Builder::new().name(format!("{name}-{i}")).spawn(run).expect("cannot start a worker thread");
         }
-        Pool { queue }
+        pool
     }
 
     pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
-        self.queue.push(Box::new(job));
+        self.0.push(Box::new(job));
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.queue.close();
+        self.0.close();
     }
 }
 

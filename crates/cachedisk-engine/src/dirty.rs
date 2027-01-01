@@ -4,10 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Where a dirty range's data is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Src {
-    /// In the log; `pos` is the log position of the range's first byte.
+    /// `pos` is the log position of the range's first byte.
     Log { pos: u64 },
     /// Trimmed: reads as zeros.
     Zero,
@@ -22,7 +21,7 @@ impl Src {
     }
 }
 
-/// A dirty range `[start, end)` and the record (`lsn`) that wrote it.
+/// Bytes `[start, end)` of the virtual disk, written by the log record at `lsn`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Extent {
     pub start: u64,
@@ -31,18 +30,18 @@ pub(crate) struct Extent {
     pub src: Src,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Val {
-    end: u64,
-    lsn: u64,
-    src: Src,
+impl Extent {
+    fn clip(self, start: u64, end: u64) -> Extent {
+        let start = start.max(self.start);
+        Extent { start, end: end.min(self.end), src: self.src.advance(start - self.start), ..self }
+    }
 }
 
-/// Non-overlapping dirty extents, with an index by record so that verified
-/// records can be dropped without a full scan.
+/// The ranges of the virtual disk whose newest data is not yet verified on the NAS.
 #[derive(Default)]
 pub(crate) struct DirtyMap {
-    map: BTreeMap<u64, Val>,
+    /// By start; they never overlap.
+    map: BTreeMap<u64, Extent>,
     by_lsn: BTreeSet<(u64, u64)>,
     bytes: u64,
 }
@@ -52,121 +51,85 @@ impl DirtyMap {
         Self::default()
     }
 
-    /// Number of extents.
     pub fn len(&self) -> usize {
         self.map.len()
     }
 
-    /// Bytes covered.
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
 
-    fn add(&mut self, start: u64, end: u64, lsn: u64, src: Src) {
-        debug_assert!(start < end);
-        self.map.insert(start, Val { end, lsn, src });
-        self.by_lsn.insert((lsn, start));
-        self.bytes += end - start;
+    fn add(&mut self, x: Extent) {
+        debug_assert!(x.start < x.end);
+        self.map.insert(x.start, x);
+        self.by_lsn.insert((x.lsn, x.start));
+        self.bytes += x.end - x.start;
     }
 
-    fn take(&mut self, start: u64) -> Val {
-        let v = self.map.remove(&start).expect("dirty extent");
-        self.by_lsn.remove(&(v.lsn, start));
-        self.bytes -= v.end - start;
-        v
+    fn remove(&mut self, start: u64) {
+        let x = self.map.remove(&start).expect("dirty extent");
+        self.by_lsn.remove(&(x.lsn, start));
+        self.bytes -= x.end - start;
     }
 
-    /// Keys of the extents overlapping `[start, end)`, in order.
-    fn overlapping_keys(&self, start: u64, end: u64) -> Vec<u64> {
-        let mut keys = Vec::new();
-        if let Some((&k, v)) = self.map.range(..start).next_back() {
-            if v.end > start {
-                keys.push(k);
-            }
-        }
-        keys.extend(self.map.range(start..end).map(|(&k, _)| k));
-        keys
+    /// The whole extents that overlap `[start, end)`, in order.
+    fn touching(&self, start: u64, end: u64) -> impl Iterator<Item = Extent> + '_ {
+        let before = self.map.range(..start).next_back().filter(|(_, x)| x.end > start);
+        before.into_iter().chain(self.map.range(start..end)).map(|(_, &x)| x)
     }
 
-    /// Records that the newest data of `[start, end)` is `src`, written by
-    /// the record at `lsn`. Parts already mapped to a later record keep
-    /// their mapping, so writes that complete out of order end up ordered by
-    /// their position in the log.
+    /// Maps `[start, end)` to `src`, except where a later record is mapped already: writes that
+    /// complete out of order end up ordered by their position in the log.
     pub fn insert(&mut self, start: u64, end: u64, lsn: u64, src: Src) {
         if start >= end {
             return;
         }
-        let mut free = Vec::new(); // parts of the new range not held by newer extents
-        let mut cursor = start;
-        for k in self.overlapping_keys(start, end) {
-            let v = self.map[&k];
-            if v.lsn > lsn {
-                if k > cursor {
-                    free.push((cursor, k.min(end)));
+        let new = Extent { start, end, lsn, src };
+        let mut cursor = start; // everything before it is mapped
+        for old in self.touching(start, end).collect::<Vec<_>>() {
+            if old.lsn > lsn {
+                if old.start > cursor {
+                    self.add(new.clip(cursor, old.start));
                 }
-                cursor = cursor.max(v.end);
+                cursor = old.end;
                 continue;
             }
-            let v = self.take(k);
-            if k < start {
-                self.add(k, start, v.lsn, v.src);
+            self.remove(old.start);
+            if old.start < start {
+                self.add(old.clip(old.start, start));
             }
-            if v.end > end {
-                self.add(end, v.end, v.lsn, v.src.advance(end - k));
+            if old.end > end {
+                self.add(old.clip(end, old.end));
             }
         }
         if cursor < end {
-            free.push((cursor, end));
-        }
-        for (s, e) in free {
-            self.add(s, e, lsn, src.advance(s - start));
+            self.add(new.clip(cursor, end));
         }
     }
 
-    /// The extents overlapping `[start, end)`, clipped to it, in order.
     pub fn overlapping(&self, start: u64, end: u64) -> Vec<Extent> {
-        self.overlapping_keys(start, end)
-            .into_iter()
-            .map(|k| {
-                let v = self.map[&k];
-                let s = k.max(start);
-                Extent { start: s, end: v.end.min(end), lsn: v.lsn, src: v.src.advance(s - k) }
-            })
-            .collect()
+        self.touching(start, end).map(|x| x.clip(start, end)).collect()
     }
 
-    /// Whether any extent overlaps `[start, end)`; unlike
-    /// [`DirtyMap::overlapping`] it allocates nothing.
     pub fn overlaps(&self, start: u64, end: u64) -> bool {
-        if start >= end {
-            return false;
-        }
-        if let Some((_, v)) = self.map.range(..start).next_back() {
-            if v.end > start {
-                return true;
-            }
-        }
-        self.map.range(start..end).next().is_some()
+        start < end && self.map.range(..end).next_back().is_some_and(|(_, x)| x.end > start)
     }
 
-    /// Drops the extents written by records before `lsn`; returns the bytes
-    /// they covered.
+    /// Drops what records before `lsn` wrote; returns the bytes that covered.
     pub fn remove_before(&mut self, lsn: u64) -> u64 {
-        let keys: Vec<u64> = self.by_lsn.range(..(lsn, 0)).map(|&(_, s)| s).collect();
         let before = self.bytes;
-        for k in keys {
-            self.take(k);
+        for (_, start) in self.by_lsn.range(..(lsn, 0)).copied().collect::<Vec<_>>() {
+            self.remove(start);
         }
         before - self.bytes
     }
 
-    /// All extents in order (for tests and merging batches).
     pub fn extents(&self) -> impl Iterator<Item = Extent> + '_ {
-        self.map.iter().map(|(&start, v)| Extent { start, end: v.end, lsn: v.lsn, src: v.src })
+        self.map.values().copied()
     }
 }
 
-/// A set of byte ranges, merged where they touch.
+/// Byte ranges, merged where they touch.
 #[derive(Default, Debug)]
 pub(crate) struct RangeSet {
     map: BTreeMap<u64, u64>,
@@ -185,31 +148,18 @@ impl RangeSet {
         if start >= end {
             return;
         }
-        if let Some((&k, &v)) = self.map.range(..=start).next_back() {
-            if v >= start {
-                start = k;
-                end = end.max(v);
-                self.map.remove(&k);
-            }
+        if let Some((&s, _)) = self.map.range(..start).next_back().filter(|(_, &e)| e >= start) {
+            start = s;
         }
-        let inside: Vec<(u64, u64)> = self.map.range(start..=end).map(|(&k, &v)| (k, v)).collect();
-        for (k, v) in inside {
-            end = end.max(v);
-            self.map.remove(&k);
+        while let Some((&s, &e)) = self.map.range(start..=end).next() {
+            self.map.remove(&s);
+            end = end.max(e);
         }
         self.map.insert(start, end);
     }
 
     pub fn overlaps(&self, start: u64, end: u64) -> bool {
-        if start >= end {
-            return false;
-        }
-        if let Some((_, &v)) = self.map.range(..=start).next_back() {
-            if v > start {
-                return true;
-            }
-        }
-        self.map.range(start..end).next().is_some()
+        start < end && self.map.range(..end).next_back().is_some_and(|(_, &e)| e > start)
     }
 
     #[cfg(test)]

@@ -6,18 +6,17 @@
 //! are written alternately, so a torn write never leaves no valid copy.
 
 use crate::crc32c::crc32c;
+use crate::storage::Storage;
 use std::fmt;
 use std::io;
 
-/// Size of every header block.
 pub const HEADER_SIZE: usize = 4096;
 const CRC_AT: usize = HEADER_SIZE - 4;
 
-/// Where the two copies of the volume header live on the NAS volume.
+/// Of the two copies, on the NAS volume.
 pub const IMAGE_HEADER_OFFSETS: [u64; 2] = [0, 64 << 10];
 /// Where the virtual disk starts on the NAS volume.
 pub const IMAGE_DATA_OFFSET: u64 = 1 << 20;
-/// Where the two copies of the cache superblock live.
 pub const SUPERBLOCK_OFFSETS: [u64; 2] = [0, 64 << 10];
 
 pub const IMAGE_MAGIC: [u8; 16] = *b"nasdisk image\0\0\0";
@@ -25,20 +24,16 @@ pub const CACHE_MAGIC: [u8; 16] = *b"nasdisk cache\0\0\0";
 pub const CHECKPOINT_MAGIC: [u8; 16] = *b"nasdisk map\0\0\0\0\0";
 pub const FORMAT_VERSION: u32 = 1;
 
-/// Image flag: write-back data for this volume is still on a cache device.
-/// Set while a write log holds writes for it; a volume with it set must only be attached to that
-/// cache.
+/// Image flag: a write log still holds writes for this volume, which must only attach to that cache.
 pub const IMAGE_DIRTY: u32 = 1;
 
 const MIB: u64 = 1 << 20;
-/// Size of a cache line, the unit of cache allocation.
+/// The unit of cache allocation.
 pub const LINE_SIZE: u64 = 256 << 10;
-/// Size of a cache block, the unit of validity within a line.
+/// The unit of validity within a line.
 pub const BLOCK_SIZE: u64 = 4096;
-/// Bytes per entry of the saved cache map.
 pub const ENTRY_SIZE: usize = 32;
 
-/// A 128-bit identifier.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Uuid(pub [u8; 16]);
 
@@ -49,21 +44,16 @@ impl Uuid {
         *self == Self::NIL
     }
 
-    /// Parses the usual 8-4-4-4-12 form (or 32 hex digits).
+    /// Takes 32 hex digits, with dashes anywhere.
     pub fn parse(s: &str) -> Option<Uuid> {
         let hex: Vec<u8> = s.bytes().filter(|&b| b != b'-').collect();
-        if hex.len() != 32 {
-            return None;
+        let mut id = Self::NIL;
+        for (byte, digits) in id.0.iter_mut().zip(hex.chunks(2)) {
+            *byte = u8::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
         }
-        let mut out = [0u8; 16];
-        for (i, pair) in hex.chunks(2).enumerate() {
-            let s = std::str::from_utf8(pair).ok()?;
-            out[i] = u8::from_str_radix(s, 16).ok()?;
-        }
-        Some(Uuid(out))
+        (hex.len() == 32).then_some(id)
     }
 
-    /// Makes a random (version 4) UUID from `bytes`.
     pub fn from_random(mut bytes: [u8; 16]) -> Uuid {
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -73,14 +63,10 @@ impl Uuid {
 
 impl fmt::Display for Uuid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let b = &self.0;
-        for (i, x) in b.iter().enumerate() {
-            if matches!(i, 4 | 6 | 8 | 10) {
-                f.write_str("-")?;
-            }
-            write!(f, "{x:02x}")?;
-        }
-        Ok(())
+        let x = u128::from_be_bytes(self.0);
+        let group = |shift: u32| (x >> shift) as u16;
+        let (a, b, c, d) = (x >> 96, group(80), group(64), group(48));
+        write!(f, "{a:08x}-{b:04x}-{c:04x}-{d:04x}-{:012x}", x & 0xffff_ffff_ffff)
     }
 }
 
@@ -90,33 +76,84 @@ impl fmt::Debug for Uuid {
     }
 }
 
-fn put_u32(b: &mut [u8], at: usize, v: u32) {
-    b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+pub(crate) fn put<const N: usize>(b: &mut [u8], at: usize, v: [u8; N]) {
+    b[at..at + N].copy_from_slice(&v);
 }
 
-fn put_u64(b: &mut [u8], at: usize, v: u64) {
-    b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+pub(crate) fn get<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    b[at..at + N].try_into().unwrap()
 }
 
-fn get_u32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+pub(crate) fn get_u32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(get(b, at))
 }
 
-fn get_u64(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+pub(crate) fn get_u64(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(get(b, at))
 }
 
-fn get_uuid(b: &[u8], at: usize) -> Uuid {
-    Uuid(b[at..at + 16].try_into().unwrap())
-}
-
-fn seal(b: &mut [u8]) {
+pub(crate) fn seal(b: &mut [u8]) {
     let crc = crc32c(&b[..CRC_AT]);
-    put_u32(b, CRC_AT, crc);
+    put(b, CRC_AT, crc.to_le_bytes());
 }
 
-fn sealed(b: &[u8]) -> bool {
-    b.len() == HEADER_SIZE && get_u32(b, CRC_AT) == crc32c(&b[..CRC_AT])
+pub(crate) fn sealed(b: &[u8]) -> bool {
+    get_u32(b, CRC_AT) == crc32c(&b[..CRC_AT])
+}
+
+/// Goes over the fields of a header block, storing them in it or loading them from it.
+struct Fields {
+    block: Vec<u8>,
+    load: bool,
+}
+
+impl Fields {
+    fn store(magic: [u8; 16]) -> Fields {
+        let mut block = vec![0; HEADER_SIZE];
+        put(&mut block, 0, magic);
+        Fields { block, load: false }
+    }
+
+    /// Checks the magic, then the CRC, whose errors are `alien` and `damaged`.
+    fn load(b: &[u8], magic: [u8; 16], alien: &str, damaged: &str) -> io::Result<Fields> {
+        if b.len() != HEADER_SIZE || b[..16] != magic {
+            return Err(bad(alien));
+        }
+        if !sealed(b) {
+            return Err(bad(damaged));
+        }
+        Ok(Fields { block: b.to_vec(), load: true })
+    }
+
+    fn bytes<const N: usize>(&mut self, at: usize, v: [u8; N]) -> [u8; N] {
+        if !self.load {
+            put(&mut self.block, at, v);
+        }
+        get(&self.block, at)
+    }
+
+    fn u32s<const N: usize>(&mut self, fields: [(usize, &mut u32); N]) {
+        for (at, v) in fields {
+            *v = u32::from_le_bytes(self.bytes(at, v.to_le_bytes()));
+        }
+    }
+
+    fn u64s<const N: usize>(&mut self, fields: [(usize, &mut u64); N]) {
+        for (at, v) in fields {
+            *v = u64::from_le_bytes(self.bytes(at, v.to_le_bytes()));
+        }
+    }
+
+    fn uuids<const N: usize>(&mut self, fields: [(usize, &mut Uuid); N]) {
+        for (at, v) in fields {
+            v.0 = self.bytes(at, v.0);
+        }
+    }
+
+    fn sealed(mut self) -> Vec<u8> {
+        seal(&mut self.block);
+        self.block
+    }
 }
 
 fn bad(msg: impl Into<String>) -> io::Error {
@@ -126,103 +163,71 @@ fn bad(msg: impl Into<String>) -> io::Error {
 const LABEL_AT: usize = 128;
 const LABEL_LEN: usize = 64;
 
-fn put_label(b: &mut [u8], label: &str) {
-    let mut n = label.len().min(LABEL_LEN);
-    while !label.is_char_boundary(n) {
-        n -= 1;
-    }
-    b[LABEL_AT..LABEL_AT + n].copy_from_slice(&label.as_bytes()[..n]);
-}
-
-fn get_label(b: &[u8]) -> String {
-    let raw = &b[LABEL_AT..LABEL_AT + LABEL_LEN];
-    let end = raw.iter().position(|&c| c == 0).unwrap_or(LABEL_LEN);
-    String::from_utf8_lossy(&raw[..end]).into_owned()
-}
-
-/// The header at the start of the NAS volume. The virtual disk that Windows
-/// sees starts at `data_offset`.
+/// The header at the start of the NAS volume. The virtual disk that Windows sees starts at `data_offset`.
 ///
-/// Layout: magic 0..16, version 16, flags 20, generation 24, image uuid 32,
-/// cache uuid 48, virtual size 64, data offset 72, logical block 80, physical
-/// block 84, created 88, attached 96, sequence 104, marker 112, label
-/// 128..192, CRC 4092. Headers written before sequence and marker existed
-/// hold zeros there.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Layout: magic 0..16, version 16, flags 20, generation 24, image uuid 32, cache uuid 48, virtual size 64,
+/// data offset 72, logical block 80, physical block 84, created 88, attached 96, sequence 104, marker 112,
+/// label 128..192, CRC 4092. Headers written before sequence and marker existed hold zeros there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageHeader {
     pub version: u32,
     pub flags: u32,
-    /// Increases every time a cache attaches, so a cache can tell whether
-    /// the volume was used elsewhere since it last saw it.
+    /// Counts attaches, so a cache can tell whether the volume was used elsewhere since.
     pub generation: u64,
     pub image_uuid: Uuid,
-    /// The cache that attached last (nil if none).
     pub cache_uuid: Uuid,
-    /// Size of the virtual disk in bytes.
     pub virtual_size: u64,
     pub data_offset: u64,
     pub logical_block: u32,
     pub physical_block: u32,
-    /// Seconds since the Unix epoch.
+    /// Seconds since the Unix epoch, as is `attached`.
     pub created: u64,
     pub attached: u64,
-    /// Counts header writes within a generation. Each write goes to the
-    /// copy that does not hold the newest header, so a torn write leaves
-    /// the previous one. Zero in headers that predate it.
+    /// Counts header writes; zero in headers that predate it.
     pub sequence: u64,
-    /// Write-back: the cache's verified log position when this header was
-    /// written. Writeback writes it just before the NAS flush that makes
-    /// the data before it durable, so the marker on the NAS is never behind
-    /// the cache's verified point unless the volume went back in time.
+    /// The cache's verified log position when this was written, just before the NAS flush that makes
+    /// the data before it durable: it is behind the cache only if the volume went back in time.
     pub marker: u64,
+    /// At most 64 bytes are stored.
     pub label: String,
 }
 
 impl ImageHeader {
+    fn fields(&mut self, f: &mut Fields) {
+        f.u32s([
+            (16, &mut self.version),
+            (20, &mut self.flags),
+            (80, &mut self.logical_block),
+            (84, &mut self.physical_block),
+        ]);
+        f.uuids([(32, &mut self.image_uuid), (48, &mut self.cache_uuid)]);
+        f.u64s([
+            (24, &mut self.generation),
+            (64, &mut self.virtual_size),
+            (72, &mut self.data_offset),
+            (88, &mut self.created),
+            (96, &mut self.attached),
+            (104, &mut self.sequence),
+            (112, &mut self.marker),
+        ]);
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = vec![0u8; HEADER_SIZE];
-        b[..16].copy_from_slice(&IMAGE_MAGIC);
-        put_u32(&mut b, 16, self.version);
-        put_u32(&mut b, 20, self.flags);
-        put_u64(&mut b, 24, self.generation);
-        b[32..48].copy_from_slice(&self.image_uuid.0);
-        b[48..64].copy_from_slice(&self.cache_uuid.0);
-        put_u64(&mut b, 64, self.virtual_size);
-        put_u64(&mut b, 72, self.data_offset);
-        put_u32(&mut b, 80, self.logical_block);
-        put_u32(&mut b, 84, self.physical_block);
-        put_u64(&mut b, 88, self.created);
-        put_u64(&mut b, 96, self.attached);
-        put_u64(&mut b, 104, self.sequence);
-        put_u64(&mut b, 112, self.marker);
-        put_label(&mut b, &self.label);
-        seal(&mut b);
-        b
+        let mut f = Fields::store(IMAGE_MAGIC);
+        self.clone().fields(&mut f);
+        let mut n = self.label.len().min(LABEL_LEN);
+        while !self.label.is_char_boundary(n) {
+            n -= 1;
+        }
+        f.block[LABEL_AT..LABEL_AT + n].copy_from_slice(&self.label.as_bytes()[..n]);
+        f.sealed()
     }
 
     pub fn decode(b: &[u8]) -> io::Result<ImageHeader> {
-        if b.len() != HEADER_SIZE || b[..16] != IMAGE_MAGIC {
-            return Err(bad("not a cachedisk volume header"));
-        }
-        if !sealed(b) {
-            return Err(bad("volume header checksum mismatch"));
-        }
-        let h = ImageHeader {
-            version: get_u32(b, 16),
-            flags: get_u32(b, 20),
-            generation: get_u64(b, 24),
-            image_uuid: get_uuid(b, 32),
-            cache_uuid: get_uuid(b, 48),
-            virtual_size: get_u64(b, 64),
-            data_offset: get_u64(b, 72),
-            logical_block: get_u32(b, 80),
-            physical_block: get_u32(b, 84),
-            created: get_u64(b, 88),
-            attached: get_u64(b, 96),
-            sequence: get_u64(b, 104),
-            marker: get_u64(b, 112),
-            label: get_label(b),
-        };
+        let mut f = Fields::load(b, IMAGE_MAGIC, "not a cachedisk volume header", "volume header checksum mismatch")?;
+        let label = b[LABEL_AT..LABEL_AT + LABEL_LEN].split(|&c| c == 0).next().unwrap_or_default();
+        let mut h = ImageHeader { label: String::from_utf8_lossy(label).into_owned(), ..Default::default() };
+        h.fields(&mut f);
         if h.version != FORMAT_VERSION {
             return Err(bad(format!("volume header version {} is not supported", h.version)));
         }
@@ -230,64 +235,50 @@ impl ImageHeader {
     }
 }
 
-/// Picks the newest valid copy of two header blocks.
-fn newest<T>(copies: [io::Result<T>; 2], seq: impl Fn(&T) -> u64) -> io::Result<(T, usize)> {
-    let [a, b] = copies;
-    match (a, b) {
-        (Ok(a), Ok(b)) => Ok(if seq(&b) > seq(&a) { (b, 1) } else { (a, 0) }),
-        (Ok(a), Err(_)) => Ok((a, 0)),
-        (Err(_), Ok(b)) => Ok((b, 1)),
-        (Err(e), Err(_)) => Err(e),
+/// The valid copy with the higher key (the first on a tie), and its number.
+fn newest<T, K: PartialOrd>(copies: [io::Result<T>; 2], key: impl Fn(&T) -> K) -> io::Result<(T, usize)> {
+    match copies {
+        [a, Ok(b)] if a.as_ref().map_or(true, |a| key(&b) > key(a)) => Ok((b, 1)),
+        [a, _] => Ok((a?, 0)),
     }
 }
 
-/// State of the header area of a NAS volume.
 #[derive(Debug)]
 pub enum ImageState {
-    /// Both header copies are all zeros: a blank volume.
     Blank,
-    /// At least one valid copy; `copy` says which one (0 = A, 1 = B).
-    Formatted { header: ImageHeader, copy: usize },
+    /// The newest valid header; `copy` is 0 or 1.
+    Formatted {
+        header: ImageHeader,
+        copy: usize,
+    },
 }
 
-/// Reads the volume header from a NAS volume.
-pub fn read_image(nas: &dyn crate::Storage) -> io::Result<ImageState> {
-    let mut blocks = [vec![0u8; HEADER_SIZE], vec![0u8; HEADER_SIZE]];
-    for (i, b) in blocks.iter_mut().enumerate() {
-        nas.read_at(IMAGE_HEADER_OFFSETS[i], b)?;
+pub fn read_image(nas: &dyn Storage) -> io::Result<ImageState> {
+    let mut blocks = [[0; HEADER_SIZE]; 2];
+    for (block, off) in blocks.iter_mut().zip(IMAGE_HEADER_OFFSETS) {
+        nas.read_at(off, block)?;
     }
+    parse_image([&blocks[0], &blocks[1]])
+}
+
+pub(crate) fn parse_image(blocks: [&[u8]; 2]) -> io::Result<ImageState> {
     if blocks.iter().all(|b| b.iter().all(|&x| x == 0)) {
         return Ok(ImageState::Blank);
     }
-    pick_image([ImageHeader::decode(&blocks[0]), ImageHeader::decode(&blocks[1])])
+    pick_image(blocks.map(ImageHeader::decode))
 }
 
-/// The newest of two decoded header copies: the higher generation, then the
-/// higher sequence. Comparing the generation first also orders headers
-/// written by versions that leave the sequence at zero.
+/// The newest of two decoded copies. The generation counts first, which also orders headers of
+/// versions that leave the sequence at zero.
 pub fn pick_image(copies: [io::Result<ImageHeader>; 2]) -> io::Result<ImageState> {
-    let [a, b] = copies;
-    let (header, copy) = match (a, b) {
-        (Ok(a), Ok(b)) => {
-            if (b.generation, b.sequence) > (a.generation, a.sequence) {
-                (b, 1)
-            } else {
-                (a, 0)
-            }
-        }
-        (Ok(a), Err(_)) => (a, 0),
-        (Err(_), Ok(b)) => (b, 1),
-        (Err(e), Err(_)) => return Err(e),
-    };
+    let (header, copy) = newest(copies, |h| (h.generation, h.sequence))?;
     Ok(ImageState::Formatted { header, copy })
 }
 
-/// Writes the header that follows `h`, the newest header, found in copy
-/// `copy`: it applies `change`, counts the write in the sequence and puts
-/// it in the other copy, so that a torn write leaves `h`. Returns the
-/// header written and its copy. The caller flushes.
+/// Writes the header that follows `h`, the newest one, over the copy that does not hold it, so that
+/// a torn write leaves `h`. Returns what it wrote and to which copy. The caller flushes.
 pub fn write_next_image(
-    nas: &dyn crate::Storage,
+    nas: &dyn Storage,
     h: &ImageHeader,
     copy: usize,
     change: impl FnOnce(&mut ImageHeader),
@@ -298,7 +289,6 @@ pub fn write_next_image(
     Ok((next, other))
 }
 
-/// The header that follows `h` after `change`, with its sequence counted.
 pub fn next_image(h: &ImageHeader, change: impl FnOnce(&mut ImageHeader)) -> ImageHeader {
     let mut next = h.clone();
     change(&mut next);
@@ -306,116 +296,100 @@ pub fn next_image(h: &ImageHeader, change: impl FnOnce(&mut ImageHeader)) -> Ima
     next
 }
 
-/// Superblock state: the cache was closed cleanly and its map was saved.
+/// Closed cleanly, with its map saved.
 pub const STATE_CLEAN: u32 = 1;
-/// Superblock state: the cache is (or was, at a crash) in use.
+/// In use, or was at a crash.
 pub const STATE_OPEN: u32 = 2;
 /// `checkpoint_copy` when no cache map is saved.
 pub const NO_CHECKPOINT: u32 = u32::MAX;
 
 /// The cache device's superblock.
 ///
-/// Layout: magic 0..16, version 16, state 20, sequence 24, cache uuid 32,
-/// image uuid 48, image generation 64, total size 72, line size 80, block
-/// size 84, slot count 88, data offset 96, checkpoint offsets 104 and 112,
-/// checkpoint area size 120, checkpoint copy 128, checkpoint entries 136,
-/// checkpoint CRC 144, log offset 152, log size 160, created 168, closed
-/// 176, log tail 184, log tail sequence 192, log epoch 200, log head 208,
+/// Layout: magic 0..16, version 16, state 20, sequence 24, cache uuid 32, image uuid 48, image generation 64,
+/// total size 72, line size 80, block size 84, slot count 88, data offset 96, checkpoint offsets 104 and 112,
+/// checkpoint area size 120, checkpoint copy 128, checkpoint entries 136, checkpoint CRC 144, log offset 152,
+/// log size 160, created 168, closed 176, log tail 184, log tail sequence 192, log epoch 200, log head 208,
 /// boot 216, log tail boot 224, CRC 4092.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Superblock {
     pub version: u32,
     pub state: u32,
-    /// Increases with every superblock write; the higher copy wins.
+    /// Counts superblock writes; the higher copy wins.
     pub sequence: u64,
     pub cache_uuid: Uuid,
-    /// The volume this cache holds data of (nil until first attached).
+    /// The volume this cache holds data of; nil until first attached.
     pub image_uuid: Uuid,
     /// The volume's generation when this cache last attached it.
     pub image_generation: u64,
     pub layout: Layout,
-    /// Which checkpoint area holds the saved map, or [`NO_CHECKPOINT`].
+    /// The checkpoint area that holds the saved map, or [`NO_CHECKPOINT`].
     pub checkpoint_copy: u32,
     pub checkpoint_entries: u64,
     pub checkpoint_crc: u32,
     pub created: u64,
     pub closed: u64,
-    /// The write log's tail: every record before it is durable on the NAS.
+    /// Every log record before it is durable on the NAS.
     pub log_tail: u64,
     /// Sequence number of the record expected at the tail.
     pub log_tail_seq: u64,
-    /// Epoch number for the next records, at the last update.
+    /// For the next records, at the last update.
     pub log_epoch: u64,
-    /// End of the last record, written at a clean close (0 otherwise).
+    /// End of the last record at a clean close, 0 otherwise.
     pub log_head: u64,
-    /// Counts opens; stamped on log records (see [`crate::log`]).
+    /// Counts opens; stamped on log records.
     pub boot: u64,
-    /// The lowest boot number the record at the log's tail can have: a
-    /// record there from an earlier boot is stale.
+    /// A record at the tail from an earlier boot than this is stale.
     pub log_tail_boot: u64,
 }
 
-/// Where everything lives on the cache device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where everything lives on the cache device: superblocks in the first MiB, two areas for saved
+/// maps, the write log, then the line slots. In bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
-    /// Bytes of the device in use.
     pub total: u64,
     pub line_size: u32,
     pub block_size: u32,
-    /// Number of cache line slots in the data area.
     pub slots: u64,
-    /// Start of the data area.
     pub data_offset: u64,
-    /// The two areas that hold saved cache maps.
     pub checkpoint_offsets: [u64; 2],
     pub checkpoint_size: u64,
-    /// The write log; empty for a write-through cache.
     pub log_offset: u64,
+    /// 0 for a write-through cache.
     pub log_size: u64,
 }
 
-/// Smallest write log the format accepts. Records are split to at most a
-/// quarter of the log, so any size works; tools should suggest far more
-/// (see [`SUGGESTED_MIN_LOG_SIZE`]).
+/// What the format accepts; tools should suggest at least [`SUGGESTED_MIN_LOG_SIZE`].
 pub const MIN_LOG_SIZE: u64 = 1 << 20;
-
-/// Smallest write log worth using on a real disk: room for several records
-/// of the largest size.
+/// Holds several records of the largest size.
 pub const SUGGESTED_MIN_LOG_SIZE: u64 = 64 << 20;
 
+fn valid_log_size(size: u64) -> bool {
+    size == 0 || (size % MIB == 0 && size >= MIN_LOG_SIZE)
+}
+
+/// Bytes a saved map of `slots` lines takes.
+fn map_size(slots: u64) -> u64 {
+    HEADER_SIZE as u64 + slots * ENTRY_SIZE as u64
+}
+
 impl Layout {
-    /// Lays out a write-through cache device of `size` bytes.
     pub fn compute(size: u64) -> Option<Layout> {
         Self::compute_with_log(size, 0)
     }
 
-    /// Lays out a cache device of `size` bytes: superblocks in the first MiB,
-    /// two checkpoint areas, a write log of `log_size` bytes (0, or a
-    /// multiple of 1 MiB of at least [`MIN_LOG_SIZE`]), then the line slots.
+    /// `log_size` is 0 or whole MiB of at least [`MIN_LOG_SIZE`]. `None` if that or the device is unfit.
     pub fn compute_with_log(size: u64, log_size: u64) -> Option<Layout> {
         let total = size / MIB * MIB;
-        if log_size != 0 && (log_size % MIB != 0 || log_size < MIN_LOG_SIZE) {
+        if !valid_log_size(log_size) || total < 4 * MIB + log_size {
             return None;
         }
-        if total < 4 * MIB + log_size {
-            return None;
-        }
-        let avail = total - MIB - log_size;
-        let est = avail / (LINE_SIZE + 2 * ENTRY_SIZE as u64);
-        let checkpoint_size = (HEADER_SIZE as u64 + est * ENTRY_SIZE as u64).next_multiple_of(MIB);
+        let most_slots = (total - MIB - log_size) / (LINE_SIZE + 2 * ENTRY_SIZE as u64);
+        let checkpoint_size = map_size(most_slots).next_multiple_of(MIB);
         let log_offset = MIB + 2 * checkpoint_size;
         let data_offset = log_offset + log_size;
-        if data_offset >= total {
-            return None;
-        }
-        let mut slots = (total - data_offset) / LINE_SIZE;
-        while slots > 0 && HEADER_SIZE as u64 + slots * ENTRY_SIZE as u64 > checkpoint_size {
-            slots -= 1;
-        }
-        if slots < 2 || slots > u32::MAX as u64 {
-            return None;
-        }
-        Some(Layout {
+        let slots = (total.checked_sub(data_offset)? / LINE_SIZE)
+            .min((checkpoint_size - HEADER_SIZE as u64) / ENTRY_SIZE as u64);
+        (2..=u32::MAX as u64).contains(&slots).then_some(Layout {
             total,
             line_size: LINE_SIZE as u32,
             block_size: BLOCK_SIZE as u32,
@@ -428,110 +402,80 @@ impl Layout {
         })
     }
 
-    /// Checks that a layout read from disk is one this version can use on a
-    /// device of `device_size` bytes.
+    /// Whether this version can use a layout read from a device of `device_size` bytes.
     pub fn validate(&self, device_size: u64) -> io::Result<()> {
+        if self.total > device_size {
+            return Err(bad(format!(
+                "the cache was made for {} bytes but the device has only {device_size}",
+                self.total
+            )));
+        }
+        let [a, b] = self.checkpoint_offsets;
         let ok = self.line_size as u64 == LINE_SIZE
             && self.block_size as u64 == BLOCK_SIZE
-            && self.total <= device_size
-            && self.slots >= 2
-            && self.slots <= u32::MAX as u64
-            && (self.log_size == 0 || (self.log_size % MIB == 0 && self.log_size >= MIN_LOG_SIZE))
+            && (2..=u32::MAX as u64).contains(&self.slots)
+            && valid_log_size(self.log_size)
             && self.log_offset % MIB == 0
             && self.data_offset % MIB == 0
-            && self.checkpoint_offsets[0] >= MIB
-            && self.checkpoint_offsets[1] >= self.checkpoint_offsets[0] + self.checkpoint_size
-            && self.checkpoint_offsets[1] + self.checkpoint_size <= self.log_offset
-            && self.log_offset.checked_add(self.log_size).is_some_and(|e| e <= self.data_offset)
-            && HEADER_SIZE as u64 + self.slots * ENTRY_SIZE as u64 <= self.checkpoint_size
-            && self
-                .slots
-                .checked_mul(LINE_SIZE)
-                .and_then(|d| d.checked_add(self.data_offset))
-                .is_some_and(|e| e <= self.total);
-        if ok {
-            Ok(())
-        } else if self.total > device_size {
-            Err(bad(format!("the cache was made for {} bytes but the device has only {device_size}", self.total)))
-        } else {
-            Err(bad(format!("unsupported cache layout {self:?}")))
+            && a >= MIB
+            && b >= a.saturating_add(self.checkpoint_size)
+            && self.log_offset >= b.saturating_add(self.checkpoint_size)
+            && self.data_offset >= self.log_offset.saturating_add(self.log_size)
+            && self.checkpoint_size >= map_size(self.slots)
+            && self.total >= self.data_offset.saturating_add(self.slots * LINE_SIZE);
+        if !ok {
+            return Err(bad(format!("unsupported cache layout {self:?}")));
         }
+        Ok(())
     }
 }
 
 impl Superblock {
+    fn fields(&mut self, f: &mut Fields) {
+        let l = &mut self.layout;
+        let [checkpoint_a, checkpoint_b] = &mut l.checkpoint_offsets;
+        f.u32s([
+            (16, &mut self.version),
+            (20, &mut self.state),
+            (80, &mut l.line_size),
+            (84, &mut l.block_size),
+            (128, &mut self.checkpoint_copy),
+            (144, &mut self.checkpoint_crc),
+        ]);
+        f.uuids([(32, &mut self.cache_uuid), (48, &mut self.image_uuid)]);
+        f.u64s([
+            (24, &mut self.sequence),
+            (64, &mut self.image_generation),
+            (72, &mut l.total),
+            (88, &mut l.slots),
+            (96, &mut l.data_offset),
+            (104, checkpoint_a),
+            (112, checkpoint_b),
+            (120, &mut l.checkpoint_size),
+            (136, &mut self.checkpoint_entries),
+            (152, &mut l.log_offset),
+            (160, &mut l.log_size),
+            (168, &mut self.created),
+            (176, &mut self.closed),
+            (184, &mut self.log_tail),
+            (192, &mut self.log_tail_seq),
+            (200, &mut self.log_epoch),
+            (208, &mut self.log_head),
+            (216, &mut self.boot),
+            (224, &mut self.log_tail_boot),
+        ]);
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = vec![0u8; HEADER_SIZE];
-        let l = &self.layout;
-        b[..16].copy_from_slice(&CACHE_MAGIC);
-        put_u32(&mut b, 16, self.version);
-        put_u32(&mut b, 20, self.state);
-        put_u64(&mut b, 24, self.sequence);
-        b[32..48].copy_from_slice(&self.cache_uuid.0);
-        b[48..64].copy_from_slice(&self.image_uuid.0);
-        put_u64(&mut b, 64, self.image_generation);
-        put_u64(&mut b, 72, l.total);
-        put_u32(&mut b, 80, l.line_size);
-        put_u32(&mut b, 84, l.block_size);
-        put_u64(&mut b, 88, l.slots);
-        put_u64(&mut b, 96, l.data_offset);
-        put_u64(&mut b, 104, l.checkpoint_offsets[0]);
-        put_u64(&mut b, 112, l.checkpoint_offsets[1]);
-        put_u64(&mut b, 120, l.checkpoint_size);
-        put_u32(&mut b, 128, self.checkpoint_copy);
-        put_u64(&mut b, 136, self.checkpoint_entries);
-        put_u32(&mut b, 144, self.checkpoint_crc);
-        put_u64(&mut b, 152, l.log_offset);
-        put_u64(&mut b, 160, l.log_size);
-        put_u64(&mut b, 168, self.created);
-        put_u64(&mut b, 176, self.closed);
-        put_u64(&mut b, 184, self.log_tail);
-        put_u64(&mut b, 192, self.log_tail_seq);
-        put_u64(&mut b, 200, self.log_epoch);
-        put_u64(&mut b, 208, self.log_head);
-        put_u64(&mut b, 216, self.boot);
-        put_u64(&mut b, 224, self.log_tail_boot);
-        seal(&mut b);
-        b
+        let mut f = Fields::store(CACHE_MAGIC);
+        self.clone().fields(&mut f);
+        f.sealed()
     }
 
     pub fn decode(b: &[u8]) -> io::Result<Superblock> {
-        if b.len() != HEADER_SIZE || b[..16] != CACHE_MAGIC {
-            return Err(bad("not a cachedisk cache"));
-        }
-        if !sealed(b) {
-            return Err(bad("cache superblock checksum mismatch"));
-        }
-        let s = Superblock {
-            version: get_u32(b, 16),
-            state: get_u32(b, 20),
-            sequence: get_u64(b, 24),
-            cache_uuid: get_uuid(b, 32),
-            image_uuid: get_uuid(b, 48),
-            image_generation: get_u64(b, 64),
-            layout: Layout {
-                total: get_u64(b, 72),
-                line_size: get_u32(b, 80),
-                block_size: get_u32(b, 84),
-                slots: get_u64(b, 88),
-                data_offset: get_u64(b, 96),
-                checkpoint_offsets: [get_u64(b, 104), get_u64(b, 112)],
-                checkpoint_size: get_u64(b, 120),
-                log_offset: get_u64(b, 152),
-                log_size: get_u64(b, 160),
-            },
-            checkpoint_copy: get_u32(b, 128),
-            checkpoint_entries: get_u64(b, 136),
-            checkpoint_crc: get_u32(b, 144),
-            created: get_u64(b, 168),
-            closed: get_u64(b, 176),
-            log_tail: get_u64(b, 184),
-            log_tail_seq: get_u64(b, 192),
-            log_epoch: get_u64(b, 200),
-            log_head: get_u64(b, 208),
-            boot: get_u64(b, 216),
-            log_tail_boot: get_u64(b, 224),
-        };
+        let mut f = Fields::load(b, CACHE_MAGIC, "not a cachedisk cache", "cache superblock checksum mismatch")?;
+        let mut s = Superblock::default();
+        s.fields(&mut f);
         if s.version != FORMAT_VERSION {
             return Err(bad(format!("cache version {} is not supported; create the cache again", s.version)));
         }
@@ -539,36 +483,31 @@ impl Superblock {
     }
 }
 
-/// Reads the newest valid superblock.
-pub fn read_superblock(ssd: &dyn crate::Storage) -> io::Result<Superblock> {
-    let mut copies = Vec::with_capacity(2);
-    for off in SUPERBLOCK_OFFSETS {
-        let mut b = vec![0u8; HEADER_SIZE];
-        copies.push(ssd.read_at(off, &mut b).and_then(|_| Superblock::decode(&b)));
-    }
-    let b = copies.pop().unwrap();
-    let a = copies.pop().unwrap();
-    newest([a, b], |s| s.sequence).map(|(s, _)| s)
+pub fn read_superblock(ssd: &dyn Storage) -> io::Result<Superblock> {
+    let copies = SUPERBLOCK_OFFSETS.map(|off| {
+        let mut b = [0; HEADER_SIZE];
+        ssd.read_at(off, &mut b)?;
+        Superblock::decode(&b)
+    });
+    Ok(newest(copies, |s| s.sequence)?.0)
 }
 
-/// Writes a superblock into the copy chosen by its sequence number, so the
-/// other copy keeps the previous state. The caller flushes.
-pub fn write_superblock(ssd: &dyn crate::Storage, s: &Superblock) -> io::Result<()> {
+/// Its sequence number chooses the copy, so the other keeps the previous state. The caller flushes.
+pub fn write_superblock(ssd: &dyn Storage, s: &Superblock) -> io::Result<()> {
     ssd.write_at(SUPERBLOCK_OFFSETS[(s.sequence % 2) as usize], &s.encode())
 }
 
-/// Which queue of the replacement policy a saved line was in.
+/// The replacement queue a saved line was in.
 pub const QUEUE_SMALL: u8 = 1;
 pub const QUEUE_MAIN: u8 = 2;
 
-/// One line of the saved cache map: 32 bytes on disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapEntry {
-    /// Line number on the virtual disk (byte offset / 256 KiB).
+    /// Offset on the virtual disk / [`LINE_SIZE`].
     pub line: u64,
-    /// 4 KiB blocks of the line that hold valid data.
+    /// One bit per block that holds valid data.
     pub valid: u64,
-    /// Valid blocks that have been read since they were cached.
+    /// The valid blocks that have been read since they were cached.
     pub referenced: u64,
     pub slot: u32,
     pub freq: u8,
@@ -577,14 +516,11 @@ pub struct MapEntry {
 
 impl MapEntry {
     pub fn encode(&self, b: &mut [u8]) {
-        put_u64(b, 0, self.line);
-        put_u64(b, 8, self.valid);
-        put_u64(b, 16, self.referenced);
-        put_u32(b, 24, self.slot);
-        b[28] = self.freq;
-        b[29] = self.queue;
-        b[30] = 0;
-        b[31] = 0;
+        put(b, 0, self.line.to_le_bytes());
+        put(b, 8, self.valid.to_le_bytes());
+        put(b, 16, self.referenced.to_le_bytes());
+        put(b, 24, self.slot.to_le_bytes());
+        put(b, 28, [self.freq, self.queue, 0, 0]);
     }
 
     pub fn decode(b: &[u8]) -> MapEntry {
@@ -599,23 +535,17 @@ impl MapEntry {
     }
 }
 
-/// The first block of a checkpoint area: magic 0..16, sequence 16, entries
-/// 24, CRC of the entries 32.
-pub fn checkpoint_header(sequence: u64, entries: u64, crc: u32) -> Vec<u8> {
-    let mut b = vec![0u8; HEADER_SIZE];
-    b[..16].copy_from_slice(&CHECKPOINT_MAGIC);
-    put_u64(&mut b, 16, sequence);
-    put_u64(&mut b, 24, entries);
-    put_u32(&mut b, 32, crc);
-    seal(&mut b);
-    b
+/// The first block of a saved cache map; `crc` is that of its entries.
+pub fn checkpoint_header(mut sequence: u64, mut entries: u64, mut crc: u32) -> Vec<u8> {
+    let mut f = Fields::store(CHECKPOINT_MAGIC);
+    f.u64s([(16, &mut sequence), (24, &mut entries)]);
+    f.u32s([(32, &mut crc)]);
+    f.sealed()
 }
 
-/// Decodes a checkpoint header into (sequence, entries, CRC).
 pub fn parse_checkpoint_header(b: &[u8]) -> io::Result<(u64, u64, u32)> {
-    if b.len() != HEADER_SIZE || b[..16] != CHECKPOINT_MAGIC || !sealed(b) {
-        return Err(bad("saved cache map header is damaged"));
-    }
+    let damaged = "saved cache map header is damaged";
+    Fields::load(b, CHECKPOINT_MAGIC, damaged, damaged)?;
     Ok((get_u64(b, 16), get_u64(b, 24), get_u32(b, 32)))
 }
 

@@ -27,9 +27,12 @@ pub(crate) mod proto;
 #[cfg(test)]
 pub(crate) mod testserver;
 
+use super::disk::defaults_on;
+#[cfg(test)]
+use super::disk::HARD_DISK_FETCH;
 use super::{
-    contents_of, drive_name_from, Answers, Backend, BackendKind, BackendSetup, Candidate, Contents, Defaults, Found,
-    OpenOptions, Pick, PickSettings, Question, Reach, Setting, Settings, UndoStep, VolumeId,
+    contents_of, drive_name_from, AnswerKind, Answers, Backend, BackendKind, BackendSetup, Candidate, Contents,
+    Defaults, Found, OpenOptions, Pick, PickSettings, Question, Reach, Setting, Settings, UndoStep, VolumeId,
 };
 use crate::admin::fmt_size;
 use cachedisk_engine::{NasDevice, Storage};
@@ -43,22 +46,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The backend's name in settings and volume IDs.
 const KIND_NAME: &str = "nbd";
 
-/// How long connecting and opening an export may take.
+/// For connecting and opening an export.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The same, when the engine opens the export again: it gives up on the
-/// attempt after 5 s at most.
+/// The same for the engine's later opens: it gives up on an attempt after 5 s.
 const REOPEN_TIMEOUT: Duration = Duration::from_secs(4);
-
-/// `nbd_settle`'s default.
-const SETTLE: Duration = Duration::from_secs(5);
-
-/// Bytes fetched for a read the cache misses when the server says its
-/// export is on a hard disk.
-const HARD_DISK_FETCH: u32 = 256 << 10;
 
 /// The most exports `volumes nbd` looks into.
 const MAX_LOOKED: usize = 64;
@@ -76,7 +70,7 @@ static SETTINGS: [Setting; 3] = [
                 unix:/path/to/socket",
         needed: true,
         path: false,
-        check: |v| Address::parse(v).map(|_| ()),
+        check: |v| Address::parse(v).map(drop),
     },
     Setting {
         key: "nbd_export",
@@ -91,11 +85,11 @@ static SETTINGS: [Setting; 3] = [
                 the server carries out the ones it has first (default 5; 0 to 60)",
         needed: false,
         path: false,
-        check: |v| settle(v).map(|_| ()),
+        check: |v| settle(v).map(drop),
     },
 ];
 
-/// An export name a settings file can hold.
+/// Whether a settings file can hold the export name.
 fn export_name(v: &str) -> Result<(), String> {
     if v.len() > proto::MAX_NAME {
         return Err(format!("nbd_export is longer than NBD allows ({} bytes)", proto::MAX_NAME));
@@ -109,8 +103,8 @@ fn export_name(v: &str) -> Result<(), String> {
 }
 
 fn settle(v: &str) -> Result<Duration, String> {
-    match v.parse::<u64>() {
-        Ok(s) if s <= 60 => Ok(Duration::from_secs(s)),
+    match v.parse() {
+        Ok(s @ 0..=60) => Ok(Duration::from_secs(s)),
         _ => Err("nbd_settle must be a number of seconds from 0 to 60".into()),
     }
 }
@@ -135,9 +129,9 @@ impl BackendKind for Kind {
 
     fn configure(&self, s: &Settings) -> Result<Arc<dyn Backend>, String> {
         let addr = Address::parse(s.get("nbd_address").ok_or("set nbd_address")?)?;
-        let export = s.get("nbd_export").unwrap_or("").to_string();
-        let settle = s.get("nbd_settle").map(settle).transpose()?.unwrap_or(SETTLE);
-        Ok(Arc::new(Nbd { addr, export, gate: Arc::new(Gate::new(settle)), rotational: Mutex::new(None) }))
+        let export = s.get("nbd_export").unwrap_or_default().into();
+        let gate = Arc::new(Gate::new(settle(s.get("nbd_settle").unwrap_or("5"))?));
+        Ok(Arc::new(Nbd { at: Place { addr, export, gate }, rotational: Mutex::new(None) }))
     }
 
     fn setup(&self) -> Option<&'static dyn BackendSetup> {
@@ -145,36 +139,41 @@ impl BackendKind for Kind {
     }
 }
 
-/// A drive's volume on an NBD export.
-#[derive(Debug)]
-pub(crate) struct Nbd {
-    pub addr: Address,
+/// Where an export is, and what every connection to it shares.
+#[derive(Clone, Debug)]
+struct Place {
+    addr: Address,
     /// "" for the server's default export.
-    pub export: String,
+    export: String,
     gate: Arc<Gate>,
-    /// Whether the server says the export is on a hard disk, as last opened.
-    rotational: Mutex<Option<bool>>,
 }
 
-impl Nbd {
+impl Place {
+    fn uri(&self) -> String {
+        self.addr.uri(&self.export)
+    }
+
+    /// A new connection, and what it is on: "nbd://nbd.lan:10809/media (100.0 GiB, 512-byte sectors)".
     fn connect(&self, timeout: Duration) -> Result<(Conn, String), String> {
         let c = Conn::open(&self.addr, &self.export, timeout, self.gate.clone())?;
-        *self.rotational.lock().unwrap() = Some(c.export().rotational());
-        let desc = describe(&self.addr.uri(&self.export), c.export());
+        let e = c.export();
+        let desc = format!(
+            "{} ({}, {}-byte sectors{}{})",
+            self.uri(),
+            fmt_size(e.usable_size()),
+            e.sector(),
+            if e.rotational() { ", on a hard disk" } else { "" },
+            if e.trims() { "" } else { ", without trims" }
+        );
         Ok((c, desc))
     }
 }
 
-/// "nbd://nbd.lan:10809/media (100.0 GiB, 512-byte sectors)".
-fn describe(uri: &str, e: &Export) -> String {
-    let mut s = format!("{uri} ({}, {}-byte sectors", fmt_size(e.usable_size()), e.sector());
-    if e.rotational() {
-        s += ", on a hard disk";
-    }
-    if !e.trims() {
-        s += ", without trims";
-    }
-    s + ")"
+#[derive(Debug)]
+pub(crate) struct Nbd {
+    at: Place,
+    /// Whether the server says the export is on a hard disk, as last opened.
+    rotational: Mutex<Option<bool>>,
 }
 
 impl Backend for Nbd {
@@ -182,16 +181,13 @@ impl Backend for Nbd {
         &KIND
     }
 
-    /// The export's NBD URI.
     fn id(&self) -> VolumeId {
-        VolumeId { backend: KIND_NAME, value: self.addr.uri(&self.export) }
+        VolumeId { backend: KIND_NAME, value: self.at.uri() }
     }
 
     fn describe(&self) -> String {
-        match self.export.as_str() {
-            "" => format!("the default export at {}", self.addr),
-            e => format!("{e} at {}", self.addr),
-        }
+        let export = if self.at.export.is_empty() { "the default export" } else { &self.at.export };
+        format!("{export} at {}", self.at.addr)
     }
 
     fn noun(&self) -> &'static str {
@@ -202,36 +198,27 @@ impl Backend for Nbd {
         "NBD server"
     }
 
-    /// A server on a Unix socket or a loopback address needs no network.
     fn needs_network(&self) -> bool {
-        !self.addr.is_local()
+        !self.at.addr.is_local()
     }
 
     fn open(&self, _: OpenOptions) -> Result<(Arc<dyn Storage>, String), String> {
-        let (c, desc) = self.connect(OPEN_TIMEOUT)?;
+        let (c, desc) = self.at.connect(OPEN_TIMEOUT)?;
+        *self.rotational.lock().unwrap() = Some(c.export().rotational());
         Ok((Arc::new(c), desc))
     }
 
     fn device(&self, _cache_id: Option<&[u8]>) -> Result<(Arc<dyn NasDevice>, String), String> {
-        let (c, desc) = self.connect(OPEN_TIMEOUT)?;
-        let device = NbdDevice {
-            addr: self.addr.clone(),
-            export: self.export.clone(),
-            gate: self.gate.clone(),
-            first: Mutex::new(Some(Arc::new(c))),
-        };
-        Ok((Arc::new(device), desc))
+        let (first, desc) = self.open(OpenOptions::default())?;
+        Ok((Arc::new(NbdDevice { at: self.at.clone(), first: Mutex::new(Some(first)) }), desc))
     }
 
     fn defaults(&self) -> Defaults {
-        match *self.rotational.lock().unwrap() {
-            Some(true) => Defaults { fetch_unit: HARD_DISK_FETCH, ..Defaults::default() },
-            _ => Defaults::default(),
-        }
+        defaults_on(*self.rotational.lock().unwrap())
     }
 
     fn facts(&self) -> Vec<(&'static str, String)> {
-        vec![("nbd_address", self.addr.to_string()), ("nbd_export", self.export.clone())]
+        vec![("nbd_address", self.at.addr.to_string()), ("nbd_export", self.at.export.clone())]
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -239,14 +226,11 @@ impl Backend for Nbd {
     }
 }
 
-/// The export for serve: every open after the first is a new connection,
-/// which the engine treats as a new incarnation (the server may have lost
-/// what was not flushed), and writes on it wait for the gate.
+/// The export for serve. The engine takes each new connection for a new incarnation of the volume: the
+/// server may have lost what was not flushed.
 struct NbdDevice {
-    addr: Address,
-    export: String,
-    gate: Arc<Gate>,
-    /// The first connection, handed to the engine's first open.
+    at: Place,
+    /// For the engine's first open.
     first: Mutex<Option<Arc<dyn Storage>>>,
 }
 
@@ -255,8 +239,8 @@ impl NasDevice for NbdDevice {
         if let Some(s) = self.first.lock().unwrap().take() {
             return Ok(s);
         }
-        let c = Conn::open(&self.addr, &self.export, REOPEN_TIMEOUT, self.gate.clone()).map_err(io::Error::other)?;
-        info!("connected to the NBD server again: {}", describe(&self.addr.uri(&self.export), c.export()));
+        let (c, desc) = self.at.connect(REOPEN_TIMEOUT).map_err(io::Error::other)?;
+        info!("connected to the NBD server again: {desc}");
         Ok(Arc::new(c))
     }
 }
@@ -267,7 +251,7 @@ static QUESTIONS: [Question; 2] = [
         title: "NBD server",
         about: "The server's address or host name, and its port if not 10809 (on Linux and macOS also \
                 unix:/path/to/socket)",
-        answer: super::AnswerKind::Text,
+        answer: AnswerKind::Text,
         needed: true,
         with: None,
     },
@@ -275,7 +259,7 @@ static QUESTIONS: [Question; 2] = [
         key: "nbd_export",
         title: "Export name",
         about: "If the server does not list its exports: the name of the one to use (none: its default export)",
-        answer: super::AnswerKind::Text,
+        answer: AnswerKind::Text,
         needed: false,
         with: None,
     },
@@ -290,31 +274,25 @@ impl BackendSetup for Setup {
         &QUESTIONS
     }
 
-    /// The exports the server lists (or the one named), each opened to see
-    /// what it is and what it holds.
     fn find(&self, answers: &Answers) -> Result<Found, String> {
         let addr = answers.get("nbd_address").ok_or("the NBD server's address is needed (nbd_address)")?;
         let addr = Address::parse(addr)?;
         let mut about = vec![("server", addr.to_string())];
-        let default = || vec![Listed { name: String::new(), about: String::new() }];
         let listed = match answers.get("nbd_export") {
-            Some(name) => vec![Listed { name: name.clone(), about: String::new() }],
+            Some(name) => vec![Listed { name: name.clone(), ..Listed::default() }],
             None => match proto::list(&addr, OPEN_TIMEOUT)? {
                 Ok(l) if !l.is_empty() => l,
-                Ok(_) => {
-                    about.push(("listed", "the server lists no exports: this is its default export".into()));
-                    default()
-                }
-                Err(r) => {
-                    let said = if r.text.is_empty() { String::new() } else { format!(" ({})", r.text) };
-                    about.push((
-                        "listed",
-                        format!(
-                            "the server does not list its exports{said}: this is its default export; name another \
-                             one to see it"
+                none => {
+                    let why = match none {
+                        Ok(_) => "the server lists no exports: this is its default export".into(),
+                        Err(r) => format!(
+                            "the server does not list its exports{}: this is its default export; name another one \
+                             to see it",
+                            r.said()
                         ),
-                    ));
-                    default()
+                    };
+                    about.push(("listed", why));
+                    vec![Listed::default()]
                 }
             },
         };
@@ -334,8 +312,7 @@ impl BackendSetup for Setup {
     }
 }
 
-/// Opens an export to see what it is and what its first and last MiB hold
-/// (only reads).
+/// Opens an export, only reading, to see what it is and what its first and last MiB hold.
 fn look(addr: &Address, name: &str) -> Result<(Export, Contents), String> {
     let c = Conn::look(addr, name, OPEN_TIMEOUT)?;
     let e = *c.export();
@@ -343,10 +320,10 @@ fn look(addr: &Address, name: &str) -> Result<(Export, Contents), String> {
     if size < 2 * MIB {
         return Ok((e, Contents::Other(format!("too small ({})", fmt_size(size)))));
     }
-    let read = |off: u64| -> Result<Vec<u8>, String> {
-        let mut b = vec![0u8; MIB as usize];
+    let read = |off: u64| {
+        let mut b = vec![0; MIB as usize];
         c.read_at(off, &mut b).map_err(|e| format!("cannot read the export at {off}: {e}"))?;
-        Ok(b)
+        Ok::<_, String>(b)
     };
     let (first, last) = (read(0)?, read((size - MIB) / s * s)?);
     Ok((e, contents_of(&first, &last, s as usize)))
@@ -355,66 +332,42 @@ fn look(addr: &Address, name: &str) -> Result<(Export, Contents), String> {
 /// One export as `volumes nbd` lists it.
 fn candidate(addr: &Address, l: &Listed, looked: Result<(Export, Contents), String>) -> Candidate {
     let uri = addr.uri(&l.name);
-    let title = if l.name.is_empty() { "the default export".to_string() } else { l.name.clone() };
-    let detail = if l.about.is_empty() { uri.clone() } else { format!("{}, {uri}", l.about) };
-    let mut warnings = Vec::new();
+    let mut c = Candidate {
+        pick: vec![("nbd_export", l.name.clone())],
+        title: if l.name.is_empty() { "the default export".into() } else { l.name.clone() },
+        detail: if l.about.is_empty() { uri.clone() } else { format!("{}, {uri}", l.about) },
+        named: uri.clone(),
+        size: None,
+        sector: None,
+        contents: Ok(Contents::Blank),
+        erases: None,
+        warnings: Vec::new(),
+        blocked: None,
+        volume: Some(VolumeId { backend: KIND_NAME, value: uri }),
+        in_use_by: None,
+        name: drive_name_from(&l.name),
+    };
     if !addr.is_local() {
-        warnings.push(
+        c.warnings.push(
             "NBD has no login and is not encrypted: anyone on the network who can reach the server can read and \
              change the export"
-                .to_string(),
+                .into(),
         );
     }
-    let volume = Some(VolumeId { backend: KIND_NAME, value: uri.clone() });
-    let pick = vec![("nbd_export", l.name.clone())];
-    let name = drive_name_from(&l.name);
-    match looked {
-        Ok((e, contents)) => {
-            if !e.trims() {
-                warnings.push("the server takes no trims: deleted files will not free space on it".to_string());
-            }
-            let blocked = e
-                .unusable()
-                .or_else(|| {
-                    matches!(&contents, Contents::Other(w) if w.starts_with("too small"))
-                        .then(|| "it is too small".to_string())
-                })
-                .or_else(|| export_name(&l.name).err());
-            Candidate {
-                pick,
-                title,
-                detail,
-                named: uri,
-                size: Some(e.usable_size()),
-                sector: Some(e.sector()),
-                erases: match &contents {
-                    Contents::Other(what) => Some(format!("what it holds ({what})")),
-                    _ => None,
-                },
-                warnings,
-                contents: Ok(contents),
-                blocked,
-                volume,
-                in_use_by: None,
-                name,
-            }
-        }
-        Err(e) => Candidate {
-            pick,
-            title,
-            detail,
-            named: uri,
-            size: None,
-            sector: None,
-            contents: Err(e.clone()),
-            erases: None,
-            warnings,
-            blocked: Some(e),
-            volume,
-            in_use_by: None,
-            name,
-        },
+    let (e, contents) = match looked {
+        Ok(found) => found,
+        Err(e) => return Candidate { contents: Err(e.clone()), blocked: Some(e), ..c },
+    };
+    if !e.trims() {
+        c.warnings.push("the server takes no trims: deleted files will not free space on it".into());
     }
+    let mut too_small = None;
+    if let Contents::Other(what) = &contents {
+        c.erases = Some(format!("what it holds ({what})"));
+        too_small = what.starts_with("too small").then(|| "it is too small".into());
+    }
+    let blocked = e.unusable().or(too_small).or_else(|| export_name(&l.name).err());
+    Candidate { size: Some(e.usable_size()), sector: Some(e.sector()), contents: Ok(contents), blocked, ..c }
 }
 
 /// An export picked for a new drive.
@@ -444,8 +397,6 @@ impl Pick for Picked {
         PickSettings { lines, files: Vec::new() }
     }
 
-    /// Nothing to prepare: the server serves the export, and setup opens
-    /// it next.
     fn reach(&self, _: &Reach, _: &mut Vec<UndoStep>) -> Result<(), String> {
         Ok(())
     }

@@ -1,178 +1,112 @@
-//! The writer's send queue. PDUs are queued and then go out in vectored
-//! send calls of whole PDUs, up to a size per call. Headers, small data
-//! segments and padding are copied into one buffer; large data segments are
-//! sent straight from the buffers they were read into, which saves copying
-//! every byte of a large read once more.
+//! The writer's send queue: PDUs go out in vectored calls of whole PDUs. Headers, small data segments and
+//! padding are copied into one buffer; large segments are sent from the buffers they were read into.
 
-use crate::pdu::{self, Bhs};
+use crate::pdu::{self, Bhs, BHS_LEN};
 use aligned_buf::AlignedBuf;
 use std::io::{self, IoSlice, Write};
 
-/// Data segments at least this long are sent from their own buffers; shorter
-/// ones are copied, which costs less than another piece in the send call.
+/// From this length on, a copy costs more than another slice in the send call.
 pub(crate) const DIRECT_MIN: usize = 16 * 1024;
 
 pub(crate) struct SendQueue<W> {
     out: W,
-    /// Headers, copied data segments and padding.
+    /// The PDUs but for the kept data.
     bytes: Vec<u8>,
-    /// What to send, in order: runs of `bytes` and pieces of `bufs`.
-    parts: Vec<Part>,
-    /// Where the run of `bytes` not in `parts` yet begins.
-    run: usize,
-    /// The data buffers that `parts` refer to.
+    pdus: Vec<Pdu>,
     bufs: Vec<AlignedBuf>,
-    /// Bytes queued from `bufs`.
+    /// Bytes to send from `bufs`.
     kept_len: usize,
-    /// Where each queued PDU ends, counted in bytes from the start of the
-    /// queue.
-    ends: Vec<usize>,
-    /// The most a send call carries (whole PDUs; a longer one goes alone).
     max_send: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
-    /// `bytes[start..end]`.
-    Bytes(usize, usize),
-    /// `bufs[buf][start..end]`.
-    Data { buf: usize, start: usize, end: usize },
+struct Pdu {
+    /// To send, with the kept data.
+    len: usize,
+    /// In `bytes`.
+    end: usize,
+    /// The index and range of a kept buffer to send after the header.
+    kept: Option<(usize, usize, usize)>,
 }
 
-/// A data buffer kept in the queue until the next send.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Kept(usize);
-
 impl<W: Write> SendQueue<W> {
+    /// A call carries up to `max_send` bytes; a longer PDU goes alone.
     pub(crate) fn new(out: W, max_send: usize) -> Self {
-        SendQueue {
-            out,
-            bytes: Vec::with_capacity(64 * 1024),
-            parts: Vec::new(),
-            run: 0,
-            bufs: Vec::new(),
-            kept_len: 0,
-            ends: Vec::new(),
-            max_send: max_send.max(1),
-        }
+        let bytes = Vec::with_capacity(64 * 1024);
+        SendQueue { out, bytes, pdus: Vec::new(), bufs: Vec::new(), kept_len: 0, max_send }
     }
 
     pub(crate) fn get_ref(&self) -> &W {
         &self.out
     }
 
-    /// Queues a PDU, copying its data segment.
+    /// Queues a PDU with a copy of its data.
     pub(crate) fn pdu(&mut self, bhs: &Bhs, data: &[u8]) {
-        debug_assert_eq!(bhs.data_len(), data.len());
-        self.bytes.extend_from_slice(&bhs.0);
-        self.bytes.extend_from_slice(data);
-        self.pad(data.len());
-        self.ends.push(self.len());
+        self.push(bhs, data, data.len(), None);
     }
 
-    /// Keeps a data buffer until the next send, so that PDUs can send
-    /// pieces of it without copying them.
-    pub(crate) fn keep(&mut self, buf: AlignedBuf) -> Kept {
+    /// Keeps a buffer until the next send; returns its index, for [`SendQueue::pdu_kept`].
+    pub(crate) fn keep(&mut self, buf: AlignedBuf) -> usize {
         self.bufs.push(buf);
-        Kept(self.bufs.len() - 1)
+        self.bufs.len() - 1
     }
 
-    /// Queues a PDU whose data segment is `start..end` of a kept buffer.
-    pub(crate) fn pdu_kept(&mut self, bhs: &Bhs, kept: Kept, start: usize, end: usize) {
-        debug_assert_eq!(bhs.data_len(), end - start);
-        assert!(start <= end && end <= self.bufs[kept.0].len(), "piece out of the buffer");
+    /// Queues a PDU whose data is `start..end` of a kept buffer.
+    pub(crate) fn pdu_kept(&mut self, bhs: &Bhs, buf: usize, start: usize, end: usize) {
+        self.kept_len += end - start;
+        self.push(bhs, &[], end - start, Some((buf, start, end)));
+    }
+
+    fn push(&mut self, bhs: &Bhs, copied: &[u8], data_len: usize, kept: Option<(usize, usize, usize)>) {
+        debug_assert_eq!(bhs.data_len(), data_len);
         self.bytes.extend_from_slice(&bhs.0);
-        self.end_run();
-        if end > start {
-            self.parts.push(Part::Data { buf: kept.0, start, end });
-            self.kept_len += end - start;
-        }
-        self.pad(end - start);
-        self.ends.push(self.len());
-    }
-
-    fn pad(&mut self, len: usize) {
-        const ZEROS: [u8; 3] = [0; 3];
-        self.bytes.extend_from_slice(&ZEROS[..pdu::padding(len)]);
-    }
-
-    /// Ends the current run of copied bytes.
-    fn end_run(&mut self) {
-        if self.bytes.len() > self.run {
-            self.parts.push(Part::Bytes(self.run, self.bytes.len()));
-            self.run = self.bytes.len();
-        }
+        self.bytes.extend_from_slice(copied);
+        self.bytes.extend_from_slice(&[0; 3][..pdu::padding(data_len)]);
+        self.pdus.push(Pdu { len: BHS_LEN + data_len + pdu::padding(data_len), end: self.bytes.len(), kept });
     }
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.bytes.is_empty() && self.parts.is_empty()
+        self.bytes.is_empty() && self.pdus.is_empty()
     }
 
-    /// The bytes queued for the next send.
+    /// In bytes.
     pub(crate) fn len(&self) -> usize {
         self.bytes.len() + self.kept_len
     }
 
-    /// Sends everything queued: one vectored call per run of whole PDUs of
-    /// up to `max_send` bytes (more calls if the socket takes one in
-    /// pieces). Then hands the kept buffers to `done`, also when a send
-    /// failed.
-    pub(crate) fn send(&mut self, mut done: impl FnMut(AlignedBuf)) -> io::Result<()> {
-        self.end_run();
-        let r = {
-            let pieces: Vec<&[u8]> = self
-                .parts
-                .iter()
-                .map(|p| match *p {
-                    Part::Bytes(start, end) => &self.bytes[start..end],
-                    Part::Data { buf, start, end } => &self.bufs[buf][start..end],
-                })
-                .collect();
-            send_chunks(&mut self.out, &pieces, &self.ends, self.max_send)
-        };
+    /// Sends what is queued. Then hands the kept buffers to `done`, also after an error.
+    pub(crate) fn send(&mut self, done: impl FnMut(AlignedBuf)) -> io::Result<()> {
+        let r = self.write();
         self.bytes.clear();
-        self.parts.clear();
-        self.run = 0;
+        self.pdus.clear();
         self.kept_len = 0;
-        self.ends.clear();
-        for b in self.bufs.drain(..) {
-            done(b);
-        }
+        self.bufs.drain(..).for_each(done);
         r
     }
-}
 
-/// Writes `pieces`, whose PDUs end at the offsets `ends`, in calls of whole
-/// PDUs of up to `max` bytes (a longer PDU goes alone).
-fn send_chunks<W: Write>(out: &mut W, pieces: &[&[u8]], ends: &[usize], max: usize) -> io::Result<()> {
-    let (mut piece, mut at) = (0usize, 0usize); // the next byte to send
-    let (mut sent, mut next) = (0usize, 0usize); // bytes sent; index into ends
-    while next < ends.len() {
-        let mut end = ends[next];
-        next += 1;
-        while next < ends.len() && ends[next] - sent <= max {
-            end = ends[next];
-            next += 1;
-        }
-        let mut need = end - sent;
-        let mut call = Vec::new();
-        while need > 0 {
-            let p = &pieces[piece][at..];
-            let n = p.len().min(need);
-            call.push(IoSlice::new(&p[..n]));
-            need -= n;
-            if n == p.len() {
-                piece += 1;
-                at = 0;
-            } else {
-                at += n;
+    fn write(&mut self) -> io::Result<()> {
+        let mut pdus = self.pdus.iter().peekable();
+        let mut at = 0; // in `bytes`
+        while pdus.peek().is_some() {
+            let mut call = Vec::new();
+            let (mut size, mut run) = (0, at); // of this call; where its copied bytes not in a slice yet begin
+            while let Some(p) = pdus.next_if(|p| size == 0 || size + p.len <= self.max_send) {
+                size += p.len;
+                if let Some((buf, start, end)) = p.kept {
+                    let header_end = at + BHS_LEN;
+                    call.push(IoSlice::new(&self.bytes[run..header_end]));
+                    call.push(IoSlice::new(&self.bufs[buf][start..end]));
+                    run = header_end;
+                }
+                at = p.end;
             }
+            if run < at {
+                call.push(IoSlice::new(&self.bytes[run..at]));
+            }
+            pdu::write_all_vectored(&mut self.out, &mut call)?;
         }
-        pdu::write_all_vectored(out, &mut call)?;
-        sent = end;
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]

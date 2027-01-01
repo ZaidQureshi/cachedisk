@@ -1,20 +1,13 @@
-//! iSCSI PDU framing (RFC 7143, section 11).
-//!
-//! Every PDU starts with a 48-byte Basic Header Segment (BHS), optionally
-//! followed by Additional Header Segments and a data segment padded to a
-//! multiple of 4 bytes. Digests are never negotiated by this target.
+//! PDU framing (RFC 7143, section 11): a 48-byte Basic Header Segment (BHS), Additional Header Segments
+//! (AHS) and a data segment padded to 4 bytes. There are no digests.
 
 use std::io::{self, IoSlice, Read, Write};
 
-/// Length of the Basic Header Segment.
 pub const BHS_LEN: usize = 48;
-
-/// The reserved tag value 0xffffffff.
 pub const RESERVED_TAG: u32 = 0xffff_ffff;
 
-/// PDU opcodes.
+/// Opcodes; those from 0x20 on are the target's.
 pub mod op {
-    // Initiator to target.
     pub const NOP_OUT: u8 = 0x00;
     pub const SCSI_CMD: u8 = 0x01;
     pub const TMF_REQ: u8 = 0x02;
@@ -23,7 +16,6 @@ pub mod op {
     pub const DATA_OUT: u8 = 0x05;
     pub const LOGOUT_REQ: u8 = 0x06;
     pub const SNACK_REQ: u8 = 0x10;
-    // Target to initiator.
     pub const NOP_IN: u8 = 0x20;
     pub const SCSI_RSP: u8 = 0x21;
     pub const TMF_RSP: u8 = 0x22;
@@ -50,7 +42,7 @@ pub mod reject {
     pub const WAITING_FOR_LOGOUT: u8 = 0x0c;
 }
 
-/// A Basic Header Segment. Multi-byte fields are big-endian.
+/// Fields are big-endian.
 #[derive(Clone, Copy)]
 pub struct Bhs(pub [u8; BHS_LEN]);
 
@@ -62,14 +54,8 @@ impl Default for Bhs {
 
 impl std::fmt::Debug for Bhs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Bhs {{ op: {:#04x}, flags: {:#04x}, itt: {:#x}, dlen: {} }}",
-            self.opcode(),
-            self.flags(),
-            self.itt(),
-            self.data_len()
-        )
+        let (op, flags, itt, dlen) = (self.opcode(), self.flags(), self.itt(), self.data_len());
+        write!(f, "Bhs {{ op: {op:#04x}, flags: {flags:#04x}, itt: {itt:#x}, dlen: {dlen} }}")
     }
 }
 
@@ -84,7 +70,6 @@ impl Bhs {
         self.0[0] & 0x3f
     }
 
-    /// The I bit: the command is delivered for immediate execution.
     pub fn is_immediate(&self) -> bool {
         self.0[0] & 0x40 != 0
     }
@@ -97,19 +82,18 @@ impl Bhs {
         self.0[1] = flags;
     }
 
-    /// Length of the Additional Header Segments in bytes.
+    /// In bytes.
     pub fn ahs_len(&self) -> usize {
         self.0[4] as usize * 4
     }
 
     pub fn data_len(&self) -> usize {
-        u32::from_be_bytes([0, self.0[5], self.0[6], self.0[7]]) as usize
+        self.u32_at(4) as usize & 0xff_ffff
     }
 
     pub fn set_data_len(&mut self, len: usize) {
         assert!(len < 1 << 24, "data segment too long");
-        let b = (len as u32).to_be_bytes();
-        self.0[5..8].copy_from_slice(&b[1..]);
+        self.0[5..8].copy_from_slice(&(len as u32).to_be_bytes()[1..]);
     }
 
     pub fn u8_at(&self, off: usize) -> u8 {
@@ -136,7 +120,7 @@ impl Bhs {
         self.0[off..off + 4].copy_from_slice(&v.to_be_bytes());
     }
 
-    /// The 8-byte LUN field, as an opaque big-endian value.
+    /// The raw LUN field; see [`decode_lun`].
     pub fn lun(&self) -> u64 {
         u64::from_be_bytes(self.0[8..16].try_into().unwrap())
     }
@@ -145,7 +129,6 @@ impl Bhs {
         self.0[8..16].copy_from_slice(&lun.to_be_bytes());
     }
 
-    /// Initiator Task Tag.
     pub fn itt(&self) -> u32 {
         self.u32_at(16)
     }
@@ -155,39 +138,32 @@ impl Bhs {
     }
 }
 
-/// Decodes the LUN number from an 8-byte SAM LUN in peripheral or flat
-/// addressing. Returns `None` for formats this target never assigns.
+/// The LUN of a SAM field in peripheral (one byte) or flat (14 bits) addressing; `None` for any other.
 pub fn decode_lun(raw: u64) -> Option<u16> {
-    let b = raw.to_be_bytes();
-    if b[2..].iter().any(|&x| x != 0) {
-        return None;
-    }
-    match b[0] >> 6 {
-        0b00 if b[0] == 0 => Some(b[1] as u16),
-        0b01 => Some((((b[0] & 0x3f) as u16) << 8) | b[1] as u16),
+    let top = (raw >> 48) as u16;
+    match top >> 14 {
+        _ if raw << 16 != 0 => None,
+        0 if top < 256 => Some(top),
+        1 => Some(top & 0x3fff),
         _ => None,
     }
 }
 
-/// Number of padding bytes after a data segment of `len` bytes.
 pub fn padding(len: usize) -> usize {
-    (4 - (len % 4)) % 4
+    len.wrapping_neg() % 4
 }
 
-/// Reads one Basic Header Segment.
 pub fn read_bhs<R: Read>(r: &mut R) -> io::Result<Bhs> {
     let mut b = Bhs::default();
     r.read_exact(&mut b.0)?;
     Ok(b)
 }
 
-/// Reads the next header, or returns `None` if the stream ended cleanly
-/// before it. A stream that ends inside the header is an error
-/// ([`io::ErrorKind::UnexpectedEof`]).
+/// Like [`read_bhs`], but `None` if the stream ends before the header rather than inside it.
 pub fn next_bhs<R: Read>(r: &mut R) -> io::Result<Option<Bhs>> {
     let mut b = Bhs::default();
     let mut got = 0;
-    while got < b.0.len() {
+    while got < BHS_LEN {
         match r.read(&mut b.0[got..]) {
             Ok(0) if got == 0 => return Ok(None),
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stream ended inside a header")),
@@ -199,24 +175,21 @@ pub fn next_bhs<R: Read>(r: &mut R) -> io::Result<Option<Bhs>> {
     Ok(Some(b))
 }
 
-/// Reads and discards `len` bytes.
 pub fn skip<R: Read>(r: &mut R, mut len: usize) -> io::Result<()> {
-    let mut tmp = [0u8; 4096];
+    let mut scratch = [0; 4096];
     while len > 0 {
-        let n = len.min(tmp.len());
-        r.read_exact(&mut tmp[..n])?;
+        let n = len.min(scratch.len());
+        r.read_exact(&mut scratch[..n])?;
         len -= n;
     }
     Ok(())
 }
 
-/// Reads at or above this size bypass `PduReader`'s buffer.
+/// Reads of at least this size bypass the buffer of a [`PduReader`].
 const DIRECT_READ_MIN: usize = 16 * 1024;
 
-/// A buffered reader for an iSCSI byte stream. Headers and short data
-/// segments come out of an internal buffer, so many small PDUs cost one
-/// system call; large data segments are read straight from the socket into
-/// their destination, so bulk data is copied only once.
+/// A buffered reader: many small PDUs cost one system call, while large data segments go straight to
+/// their destination and are copied only once.
 pub struct PduReader<R> {
     inner: R,
     buf: Box<[u8]>,
@@ -226,58 +199,46 @@ pub struct PduReader<R> {
 
 impl<R: Read> PduReader<R> {
     pub fn new(inner: R, capacity: usize) -> Self {
-        PduReader { inner, buf: vec![0u8; capacity.max(DIRECT_READ_MIN)].into_boxed_slice(), pos: 0, filled: 0 }
+        PduReader { inner, buf: vec![0; capacity.max(DIRECT_READ_MIN)].into(), pos: 0, filled: 0 }
     }
 }
 
 impl<R: Read> Read for PduReader<R> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.pos < self.filled {
-            let n = (self.filled - self.pos).min(out.len());
-            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-            self.pos += n;
-            return Ok(n);
+        if self.pos == self.filled {
+            if out.len() >= DIRECT_READ_MIN {
+                return self.inner.read(out);
+            }
+            self.filled = self.inner.read(&mut self.buf)?;
+            self.pos = 0;
         }
-        if out.len() >= DIRECT_READ_MIN {
-            return self.inner.read(out);
-        }
-        self.pos = 0;
-        self.filled = self.inner.read(&mut self.buf)?;
-        let n = self.filled.min(out.len());
-        out[..n].copy_from_slice(&self.buf[..n]);
-        self.pos = n;
+        let n = (self.filled - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
         Ok(n)
     }
 }
 
-/// Reads a data segment of `dst.len()` bytes followed by its padding.
+/// Fills `dst` with a data segment and discards its padding.
 pub fn read_data<R: Read>(r: &mut R, dst: &mut [u8]) -> io::Result<()> {
     r.read_exact(dst)?;
-    let pad = padding(dst.len());
-    if pad > 0 {
-        let mut p = [0u8; 3];
-        r.read_exact(&mut p[..pad])?;
-    }
-    Ok(())
+    r.read_exact(&mut [0; 3][..padding(dst.len())])
 }
 
-/// Discards a data segment of `len` bytes and its padding.
 pub fn skip_data<R: Read>(r: &mut R, len: usize) -> io::Result<()> {
     skip(r, len + padding(len))
 }
 
-/// Writes a PDU: header, data segment and padding. The header's data length
-/// field must already match `data`.
+/// Writes header, data and padding. The header must already hold the length of `data`.
 pub fn write_pdu<W: Write>(w: &mut W, bhs: &Bhs, data: &[u8]) -> io::Result<()> {
     debug_assert_eq!(bhs.data_len(), data.len());
-    const ZEROS: [u8; 3] = [0; 3];
-    let pad = padding(data.len());
-    let mut bufs = [IoSlice::new(&bhs.0), IoSlice::new(data), IoSlice::new(&ZEROS[..pad])];
-    write_all_vectored(w, &mut bufs)
+    let pad = &[0; 3][..padding(data.len())];
+    write_all_vectored(w, &mut [IoSlice::new(&bhs.0), IoSlice::new(data), IoSlice::new(pad)])
 }
 
-/// `Write::write_all_vectored` is not stable yet; this is the same loop.
+/// `Write::write_all_vectored` is not stable yet.
 pub fn write_all_vectored<W: Write>(w: &mut W, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+    // Drops empty slices at the front, which would make a write return 0.
     IoSlice::advance_slices(&mut bufs, 0);
     while !bufs.is_empty() {
         match w.write_vectored(bufs) {

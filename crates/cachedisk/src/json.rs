@@ -1,10 +1,7 @@
-//! A small JSON writer for the commands' `--json` output (programs such as
-//! the cachedisk app read it). Writing only: cachedisk never reads JSON.
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// A JSON value. Objects keep their keys in the order they were added.
+/// Objects keep their keys in the order they were added.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Json {
     Null,
@@ -16,48 +13,24 @@ pub enum Json {
     Obj(Vec<(String, Json)>),
 }
 
-impl From<bool> for Json {
-    fn from(v: bool) -> Json {
-        Json::Bool(v)
-    }
+macro_rules! json_from {
+    ($($v:ident: $t:ty => $json:expr;)*) => {
+        $(impl From<$t> for Json {
+            fn from($v: $t) -> Json {
+                $json
+            }
+        })*
+    };
 }
 
-impl From<u32> for Json {
-    fn from(v: u32) -> Json {
-        Json::Int(v.into())
-    }
-}
-
-impl From<u64> for Json {
-    fn from(v: u64) -> Json {
-        // Sizes and times fit an i64; JSON readers lose precision past 2^53
-        // anyway.
-        Json::Int(i64::try_from(v).unwrap_or(i64::MAX))
-    }
-}
-
-impl From<f64> for Json {
-    fn from(v: f64) -> Json {
-        Json::Num(v)
-    }
-}
-
-impl From<&str> for Json {
-    fn from(v: &str) -> Json {
-        Json::Str(v.to_string())
-    }
-}
-
-impl From<String> for Json {
-    fn from(v: String) -> Json {
-        Json::Str(v)
-    }
-}
-
-impl From<&Path> for Json {
-    fn from(v: &Path) -> Json {
-        Json::Str(v.to_string_lossy().into_owned())
-    }
+json_from! {
+    v: bool => Json::Bool(v);
+    v: u32 => Json::Int(v.into());
+    v: u64 => Json::Int(i64::try_from(v).unwrap_or(i64::MAX));
+    v: f64 => Json::Num(v);
+    v: &str => Json::Str(v.into());
+    v: String => Json::Str(v);
+    v: &Path => Json::Str(v.to_string_lossy().into());
 }
 
 impl<T: Into<Json>> From<Option<T>> for Json {
@@ -72,110 +45,92 @@ impl<T: Into<Json>> From<Vec<T>> for Json {
     }
 }
 
-/// Builds an object: `obj().add("name", "games").add("size", 5u64)`.
 pub fn obj() -> Json {
     Json::Obj(Vec::new())
 }
 
 impl Json {
-    /// Adds a key to an object (a no-op on anything else).
+    /// Adds a key to an object; does nothing to other values.
     pub fn add(mut self, key: &str, value: impl Into<Json>) -> Json {
         if let Json::Obj(v) = &mut self {
-            v.push((key.to_string(), value.into()));
+            v.push((key.into(), value.into()));
         }
         self
     }
 
-    /// Two-space indented text, ending in a newline.
+    /// Indented by two spaces, ending in a newline.
     pub fn pretty(&self) -> String {
         let mut s = String::new();
-        self.write(&mut s, 0);
-        s.push('\n');
-        s
+        self.write(&mut s, "\n");
+        s + "\n"
     }
 
-    fn write(&self, out: &mut String, depth: usize) {
-        let indent = |out: &mut String, d: usize| {
-            out.push('\n');
-            for _ in 0..d {
-                out.push_str("  ");
-            }
-        };
+    /// `line` is a line break and the indentation of the line the value starts on.
+    fn write(&self, out: &mut String, line: &str) {
         match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Json::Int(n) => out.push_str(&n.to_string()),
             Json::Num(n) if n.is_finite() => {
-                let mut t = format!("{n}");
-                if !t.contains(['.', 'e', 'E']) {
-                    t.push_str(".0");
+                let t = n.to_string();
+                *out += &t;
+                if !t.contains('.') {
+                    *out += ".0";
                 }
-                out.push_str(&t);
             }
-            Json::Num(_) => out.push_str("null"),
-            Json::Str(s) => string(out, s),
-            Json::Arr(v) if v.is_empty() => out.push_str("[]"),
-            Json::Arr(v) => {
-                out.push('[');
-                for (i, x) in v.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    indent(out, depth + 1);
-                    x.write(out, depth + 1);
-                }
-                indent(out, depth);
-                out.push(']');
-            }
-            Json::Obj(v) if v.is_empty() => out.push_str("{}"),
-            Json::Obj(v) => {
-                out.push('{');
-                for (i, (k, x)) in v.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    indent(out, depth + 1);
-                    string(out, k);
-                    out.push_str(": ");
-                    x.write(out, depth + 1);
-                }
-                indent(out, depth);
-                out.push('}');
-            }
+            Json::Null | Json::Num(_) => *out += "null",
+            Json::Bool(b) => *out += &b.to_string(),
+            Json::Int(n) => *out += &n.to_string(),
+            Json::Str(s) => quote(out, s),
+            Json::Arr(v) => items(out, line, ['[', ']'], v, |out, x, line| x.write(out, line)),
+            Json::Obj(v) => items(out, line, ['{', '}'], v, |out, (k, x), line| {
+                quote(out, k);
+                *out += ": ";
+                x.write(out, line);
+            }),
         }
     }
 }
 
-fn string(out: &mut String, s: &str) {
+fn items<T>(out: &mut String, line: &str, [open, close]: [char; 2], v: &[T], write: impl Fn(&mut String, &T, &str)) {
+    out.push(open);
+    let inner = format!("{line}  ");
+    for (i, x) in v.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        *out += &inner;
+        write(out, x, &inner);
+    }
+    if !v.is_empty() {
+        *out += line;
+    }
+    out.push(close);
+}
+
+fn quote(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            '"' => *out += "\\\"",
+            '\\' => *out += "\\\\",
+            '\n' => *out += "\\n",
+            '\r' => *out += "\\r",
+            '\t' => *out += "\\t",
+            c if c.is_ascii_control() => *out += &format!("\\u{:04x}", c as u32),
             c => out.push(c),
         }
     }
     out.push('"');
 }
 
-/// A status file's keys as an object: the raw numbers (keys ending in
-/// `_bytes`, `_unix` or `_unix_ms`, and `pid`, `nas_outages` and the
-/// prefetch job's number and queue) as numbers, the rest as text.
+/// A status file's keys as an object: what counts or measures as numbers, the rest as text.
 pub fn status_object(st: &BTreeMap<String, String>) -> Json {
-    let mut o = obj();
-    for (k, v) in st {
+    st.iter().fold(obj(), |o, (k, v)| {
         let numeric = matches!(k.as_str(), "pid" | "nas_outages" | "prefetch_job" | "prefetch_queued")
             || crate::status::is_raw_key(k);
-        o = match v.parse::<u64>() {
+        match v.parse::<u64>() {
             Ok(n) if numeric => o.add(k, n),
             _ => o.add(k, v.as_str()),
-        };
-    }
-    o
+        }
+    })
 }
 
 #[cfg(test)]

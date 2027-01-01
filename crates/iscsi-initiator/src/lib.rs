@@ -20,6 +20,6 @@ mod session;
 
 pub use scsi::{Disk, DiskInfo, ScsiError, Sense};
 pub use session::{
-    discover, isid_from_seed, login_status, random_isid, AsyncEvent, CommandError, Completion, Dir, DiscoveredTarget,
-    LoginError, LoginOptions, Negotiated, Session, Stats,
+    discover, isid_from_seed, login_status, random_isid, with_port, AsyncEvent, CommandError, Completion, Dir,
+    DiscoveredTarget, LoginError, LoginOptions, Negotiated, Session, Stats,
 };

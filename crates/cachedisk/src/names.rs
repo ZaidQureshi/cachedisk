@@ -13,26 +13,25 @@
 
 use std::fmt;
 
-/// Which names the drive uses.
+/// The names a drive gives itself where other systems keep them. Drives set up before the program was
+/// renamed say nothing in their settings, and must keep the identity Windows and the NAS know.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Names {
-    /// cachedisk's names, for drives set up by cachedisk 0.3 and later.
     Cachedisk,
-    /// The names drives set up before the rename have.
     #[default]
     Nasdisk,
 }
 
 impl Names {
     pub fn parse(v: &str) -> Result<Names, String> {
-        match v.to_ascii_lowercase().as_str() {
-            "cachedisk" => Ok(Names::Cachedisk),
-            "nasdisk" => Ok(Names::Nasdisk),
-            _ => Err("names must be cachedisk (new drives) or nasdisk (drives set up before the rename)".into()),
-        }
+        Names::of_word(&v.to_ascii_lowercase())
+            .ok_or_else(|| "names must be cachedisk (new drives) or nasdisk (drives set up before the rename)".into())
     }
 
-    /// The word every name is made from.
+    fn of_word(word: &str) -> Option<Names> {
+        [Names::Cachedisk, Names::Nasdisk].into_iter().find(|n| n.word() == word)
+    }
+
     pub fn word(self) -> &'static str {
         match self {
             Names::Cachedisk => "cachedisk",
@@ -40,19 +39,17 @@ impl Names {
         }
     }
 
-    /// The drive's iSCSI target name, unless `iqn` sets one (Windows logs
-    /// in to it, and saves it with the login).
+    /// The drive's iSCSI target name, unless `iqn` sets one (Windows logs in to it, and saves it with the
+    /// login).
     pub fn target_iqn(self, drive: &str) -> String {
-        format!("iqn.2026-12.local.{}:{drive}", self.word())
+        format!("iqn.2026-12.local.{self}:{drive}")
     }
 
-    /// The name cachedisk logs in to the NAS with, unless
-    /// `nas_initiator_name` sets one (the NAS may allow only this name).
     pub fn initiator_iqn(self, host: &str) -> String {
-        format!("iqn.2026-12.local.{}.client:{host}", self.word())
+        format!("iqn.2026-12.local.{self}.client:{host}")
     }
 
-    /// The served disk's vendor (8 characters at most) and product (16).
+    /// At most 8 characters, as SCSI takes them; the product at most 16.
     pub fn vendor(self) -> &'static str {
         match self {
             Names::Cachedisk => "CACHEDSK",
@@ -64,34 +61,24 @@ impl Names {
         self.word()
     }
 
-    /// The served disk's serial number, from its volume's UUID (as text,
-    /// with or without dashes): what Windows shows as the disk's serial,
-    /// and what prefetch matches a path's disk with.
+    /// The served disk's serial number, from its volume's UUID with or without dashes.
     pub fn serial(self, volume: &str) -> Option<String> {
-        let hex: String = volume.chars().filter(|c| *c != '-').collect();
-        let prefix = match self {
-            Names::Cachedisk => "CACHEDISK",
-            Names::Nasdisk => "NASDISK",
-        };
-        (hex.len() >= 16 && hex.chars().all(|c| c.is_ascii_hexdigit()))
-            .then(|| format!("{prefix}{}", hex[..16].to_ascii_uppercase()))
+        let hex = volume.replace('-', "");
+        (hex.len() >= 16 && hex.bytes().all(|c| c.is_ascii_hexdigit()))
+            .then(|| format!("{self}{}", &hex[..16]).to_ascii_uppercase())
     }
 
-    /// What an NBD device's backend file says for the drive `drive` on
-    /// `volume`: how a serve that starts again finds the device the last one
-    /// left, and how udev names it.
+    /// The backend name of the drive's NBD device: a serve that starts again finds the device by it.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn backend_id(self, drive: &str, volume: &str) -> String {
-        format!("{}:{drive}:{volume}", self.word())
+        format!("{self}:{drive}:{volume}")
     }
 
-    /// The names and volume of a backend name, if a drive made it.
+    /// The names and the volume in a backend name, if a drive made it.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn of_backend(backend: &str) -> Option<(Names, &str)> {
         let (word, rest) = backend.trim().split_once(':')?;
-        let names = [Names::Cachedisk, Names::Nasdisk].into_iter().find(|n| n.word() == word)?;
-        let (_, volume) = rest.rsplit_once(':')?;
-        Some((names, volume))
+        Some((Names::of_word(word)?, rest.rsplit_once(':')?.1))
     }
 }
 

@@ -1,4 +1,4 @@
-//! XDR (RFC 4506): big-endian, every item padded to four bytes.
+//! XDR (RFC 4506): big-endian, and every item padded with zeros to a multiple of four bytes.
 
 pub(crate) struct Enc {
     pub buf: Vec<u8>,
@@ -10,66 +10,64 @@ impl Enc {
     }
 
     pub fn u32(&mut self, v: u32) -> &mut Enc {
-        self.buf.extend_from_slice(&v.to_be_bytes());
-        self
+        self.fixed(&v.to_be_bytes())
     }
 
     pub fn u64(&mut self, v: u64) -> &mut Enc {
-        self.buf.extend_from_slice(&v.to_be_bytes());
-        self
+        self.fixed(&v.to_be_bytes())
     }
 
     pub fn bool(&mut self, v: bool) -> &mut Enc {
-        self.u32(v as u32)
+        self.u32(v.into())
     }
 
-    /// Fixed-length opaque data, padded.
+    /// Opaque data whose length the reader knows.
     pub fn fixed(&mut self, b: &[u8]) -> &mut Enc {
         self.buf.extend_from_slice(b);
         self.buf.extend_from_slice(pad(b.len()));
         self
     }
 
-    /// Variable-length opaque data or a string: length, bytes, padding.
+    /// Opaque data or a string, after its length.
     pub fn opaque(&mut self, b: &[u8]) -> &mut Enc {
-        self.u32(b.len() as u32);
-        self.fixed(b)
+        self.u32(b.len() as u32).fixed(b)
     }
 }
 
-/// The zeros that pad `len` bytes to a multiple of four.
+/// The zeros after an item of `len` bytes.
 pub(crate) fn pad(len: usize) -> &'static [u8] {
-    &[0u8; 3][..(4 - len % 4) % 4]
+    &[0; 3][..len.wrapping_neg() % 4]
 }
 
-/// The arguments ended early, or a length was out of bounds.
+/// The data ends early, or a length is out of bounds.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Short;
 
 pub(crate) struct Dec<'a> {
-    b: &'a [u8],
+    rest: &'a [u8],
     len: usize,
 }
 
 impl<'a> Dec<'a> {
     pub fn new(b: &'a [u8]) -> Dec<'a> {
-        Dec { b, len: b.len() }
+        Dec { rest: b, len: b.len() }
     }
 
-    /// Bytes taken so far.
+    /// How many bytes were read.
     pub fn pos(&self) -> usize {
-        self.len - self.b.len()
+        self.len - self.rest.len()
     }
 
     pub fn u32(&mut self) -> Result<u32, Short> {
-        let v = self.b.get(..4).ok_or(Short)?;
-        let v = u32::from_be_bytes([v[0], v[1], v[2], v[3]]);
-        self.b = &self.b[4..];
-        Ok(v)
+        let (v, rest) = self.rest.split_first_chunk().ok_or(Short)?;
+        self.rest = rest;
+        Ok(u32::from_be_bytes(*v))
     }
 
     pub fn u64(&mut self) -> Result<u64, Short> {
-        Ok(((self.u32()? as u64) << 32) | self.u32()? as u64)
+        let (v, rest) = self.rest.split_first_chunk().ok_or(Short)?;
+        self.rest = rest;
+        Ok(u64::from_be_bytes(*v))
     }
 
     pub fn bool(&mut self) -> Result<bool, Short> {
@@ -77,21 +75,16 @@ impl<'a> Dec<'a> {
     }
 
     pub fn fixed(&mut self, len: usize) -> Result<&'a [u8], Short> {
-        let padded = len.checked_add((4 - len % 4) % 4).ok_or(Short)?;
-        if self.b.len() < padded {
-            return Err(Short);
-        }
-        let v = &self.b[..len];
-        self.b = &self.b[padded..];
+        let v = self.rest.get(..len).ok_or(Short)?;
+        self.rest = self.rest.get(len + pad(len).len()..).ok_or(Short)?;
         Ok(v)
     }
 
     pub fn opaque(&mut self, max: usize) -> Result<&'a [u8], Short> {
-        let len = self.u32()? as usize;
-        if len > max {
-            return Err(Short);
+        match self.u32()? as usize {
+            len if len <= max => self.fixed(len),
+            _ => Err(Short),
         }
-        self.fixed(len)
     }
 }
 

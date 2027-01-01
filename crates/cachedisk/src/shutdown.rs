@@ -1,166 +1,131 @@
-//! Stop requests: Ctrl+C, console close and signals, `cachedisk stop` (a
-//! named event on Windows, a signal elsewhere), the Service Control Manager
-//! and systemd. They record a request that the main thread polls; the
-//! console handlers wait (on Windows, briefly) for it to finish shutting
-//! down.
+//! Requests to end or restart a serve: from Ctrl+C, signals, `cachedisk stop` (a named event on Windows), the
+//! Service Control Manager and systemd. The main thread polls for them.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
-/// What was asked for. A stronger request replaces a weaker one.
+/// Weakest first: a stronger request replaces a weaker one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
-    /// Write everything back, release the volume, then stop.
+    /// Write everything back and release the volume first.
     Detach = 1,
-    /// Stop serving, but leave the device attached for the next serve to
-    /// take back: the Linux service restarts in place this way, so that a
-    /// new binary takes over without an unmount.
+    /// Leave the device attached for the next serve, so that a new binary takes over without an unmount.
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
-    Restart = 2,
-    Stop = 3,
-    /// The system is shutting down: stop now, whatever holds the drive.
-    Shutdown = 4,
+    Restart,
+    Stop,
+    /// The system goes down: stop, whatever holds the drive.
+    Shutdown,
 }
 
-/// How a serve takes signals: SIGTERM asks a console serve to stop, and
-/// tells a service that the system is shutting down (systemd refuses a
-/// manual stop of the unit).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Console,
+    /// SIGTERM means that the system goes down: systemd refuses to stop the unit by hand.
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     Service,
 }
 
-/// The pending request (a `Reason`), or 0.
-static STOP: AtomicU8 = AtomicU8::new(0);
+/// A `Reason`, or 0.
+static PENDING: AtomicU8 = AtomicU8::new(0);
 static DONE: AtomicBool = AtomicBool::new(false);
 
-/// Asks the main thread to stop, detach or shut down.
+/// Safe in a signal handler.
 pub fn request(r: Reason) {
-    STOP.fetch_max(r as u8, Ordering::SeqCst);
+    PENDING.fetch_max(r as u8, SeqCst);
 }
 
-/// The pending request, if any.
 pub fn reason() -> Option<Reason> {
-    match STOP.load(Ordering::SeqCst) {
-        0 => None,
-        1 => Some(Reason::Detach),
-        2 => Some(Reason::Restart),
-        3 => Some(Reason::Stop),
-        _ => Some(Reason::Shutdown),
-    }
+    let pending = PENDING.load(SeqCst);
+    [Reason::Detach, Reason::Restart, Reason::Stop, Reason::Shutdown].into_iter().find(|r| *r as u8 == pending)
 }
 
-/// Forgets a request that was refused or taken up, unless a stronger one
-/// came meanwhile.
+/// Forgets a request that was refused or taken up, unless a stronger one came meanwhile.
 pub fn clear(r: Reason) {
-    let _ = STOP.compare_exchange(r as u8, 0, Ordering::SeqCst, Ordering::SeqCst);
+    let _ = PENDING.compare_exchange(r as u8, 0, SeqCst, SeqCst);
 }
 
-/// Whether a request is pending.
 pub fn requested() -> bool {
-    STOP.load(Ordering::SeqCst) != 0
+    PENDING.load(SeqCst) != 0
 }
 
-/// Tells a waiting console handler that shutdown has finished.
+/// Lets a console handler that waits for the end (Windows) return.
 pub fn finished() {
-    DONE.store(true, Ordering::SeqCst);
+    DONE.store(true, SeqCst);
 }
 
-/// Sleeps up to `d`, waking early when a stop is requested.
+/// Ends early when something is requested.
 pub fn sleep(d: Duration) {
-    let step = Duration::from_millis(100);
-    let mut left = d;
-    while !requested() && !left.is_zero() {
-        let s = left.min(step);
-        std::thread::sleep(s);
-        left -= s;
+    let end = Instant::now() + d;
+    while !requested() {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
     }
 }
 
-/// Signal numbers that differ between Linux and the BSDs (macOS).
 #[cfg(unix)]
 mod sig {
-    pub const SIGHUP: i32 = 1;
-    pub const SIGINT: i32 = 2;
-    pub const SIGTERM: i32 = 15;
+    pub const HUP: i32 = 1;
+    pub const INT: i32 = 2;
+    pub const TERM: i32 = 15;
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-    pub const SIGUSR1: i32 = 30;
-    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-    pub const SIGUSR2: i32 = 31;
+    pub const USR: [i32; 2] = [30, 31];
     #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
-    pub const SIGUSR1: i32 = 10;
-    #[cfg(not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd")))]
-    pub const SIGUSR2: i32 = 12;
+    pub const USR: [i32; 2] = [10, 12];
+    /// `cachedisk detach` and `cachedisk stop`.
+    pub const DETACH: i32 = USR[0];
+    pub const STOP: i32 = USR[1];
 }
 
-/// SIGINT and SIGUSR2 (`cachedisk stop`) stop; SIGUSR1 (`cachedisk detach`)
-/// detaches. SIGTERM stops a console serve, and shuts a service down. A
-/// service also takes SIGHUP (`cachedisk service restart`): restart in place.
 #[cfg(unix)]
 pub fn install(mode: Mode) {
-    extern "C" fn on_stop(_: i32) {
-        request(Reason::Stop);
-    }
-    extern "C" fn on_detach(_: i32) {
-        request(Reason::Detach);
-    }
-    extern "C" fn on_shutdown(_: i32) {
-        request(Reason::Shutdown);
-    }
-    extern "C" fn on_restart(_: i32) {
-        request(Reason::Restart);
+    static SERVICE: AtomicBool = AtomicBool::new(false);
+    extern "C" fn on_signal(signal: i32) {
+        request(match signal {
+            sig::DETACH => Reason::Detach,
+            sig::HUP => Reason::Restart,
+            sig::TERM if SERVICE.load(SeqCst) => Reason::Shutdown,
+            _ => Reason::Stop,
+        });
     }
     extern "C" {
         fn signal(signum: i32, handler: usize) -> usize;
     }
-    let h = |f: extern "C" fn(i32)| f as usize;
-    // SAFETY: the handlers only store to an atomic, which is
-    // async-signal-safe.
-    unsafe {
-        signal(sig::SIGINT, h(on_stop));
-        signal(sig::SIGUSR2, h(on_stop));
-        signal(sig::SIGUSR1, h(on_detach));
-        signal(sig::SIGTERM, if mode == Mode::Service { h(on_shutdown) } else { h(on_stop) });
-        if mode == Mode::Service {
-            signal(sig::SIGHUP, h(on_restart));
-        }
+    let service = mode == Mode::Service;
+    SERVICE.store(service, SeqCst);
+    let handler: extern "C" fn(i32) = on_signal;
+    for s in [sig::INT, sig::STOP, sig::DETACH, sig::TERM].into_iter().chain(service.then_some(sig::HUP)) {
+        // SAFETY: the handler only uses atomics, which are async-signal-safe.
+        unsafe { signal(s, handler as usize) };
     }
 }
 
-/// Signals the `cachedisk serve` of this configuration: SIGUSR2 to stop,
-/// SIGUSR1 to detach, SIGHUP to restart in place. Returns false if none is
-/// running. The process is the
-/// one the status file names, and it must hold the cache's lock (on Linux
-/// it must also be a cachedisk serve), so a stale status file never gets
-/// another process signalled.
+/// Passes a request on to the serve of this configuration; false if none runs. Only a process that the status
+/// file names while the cache is locked gets the signal, and on Linux and macOS only a cachedisk: a stale
+/// status file must not have another process signalled.
 #[cfg(unix)]
 pub fn signal_serve(cfg: &crate::config::Config, r: Reason) -> Result<bool, String> {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
+    const HOLDS: &str = "a cachedisk process holds the cache, but its status file";
     match crate::lock::lock_cache(cfg) {
         Ok(_) => return Ok(false),
         Err(e) if e.contains("in use") => {}
         Err(e) if e.contains("os error 13") => return Err(format!("{e}; run this as the user serve runs as")),
         Err(e) => return Err(e),
     }
-    let st = crate::status::read_status(&cfg.status_path)
-        .map_err(|e| format!("a cachedisk process holds the cache, but its status file is unreadable: {e}"))?;
-    let pid: i32 = st
-        .get("pid")
-        .and_then(|p| p.parse().ok())
-        .ok_or("a cachedisk process holds the cache, but its status file names no process")?;
+    let st = crate::status::read_status(&cfg.status_path).map_err(|e| format!("{HOLDS} is unreadable: {e}"))?;
+    let pid = st.get("pid").and_then(|p| p.parse::<i32>().ok()).ok_or_else(|| format!("{HOLDS} names no process"))?;
+    // nasdisk is the program's name before 0.3, which older drives run until `cachedisk migrate`.
     #[cfg(target_os = "linux")]
     {
         let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        let args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
-        // nasdisk: cachedisk's name before 0.3, which drives set up then
-        // run until `cachedisk migrate`.
-        let is_serve = args.first().is_some_and(|a| a.ends_with(b"cachedisk") || a.ends_with(b"nasdisk"))
-            && args.iter().any(|a| *a == b"serve" || *a == b"service-run");
-        if !is_serve {
+        let mut args = cmdline.split(|&b| b == 0);
+        let ours = args.next().is_some_and(|a| a.ends_with(b"cachedisk") || a.ends_with(b"nasdisk"));
+        if !ours || !args.any(|a| a == b"serve" || a == b"service-run") {
             return Err(format!(
                 "process {pid}, which the status file names, is not a cachedisk serve; the cache is held by another \
                  cachedisk command"
@@ -173,7 +138,7 @@ pub fn signal_serve(cfg: &crate::config::Config, r: Reason) -> Result<bool, Stri
             fn proc_pidpath(pid: i32, buf: *mut std::ffi::c_void, size: u32) -> i32;
         }
         let mut path = [0u8; 4096];
-        // SAFETY: a buffer of the size passed (PROC_PIDPATHINFO_MAXSIZE).
+        // SAFETY: a buffer of the size passed, which is PROC_PIDPATHINFO_MAXSIZE.
         let n = unsafe { proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
         let path = &path[..n.max(0) as usize];
         if n > 0 && !(path.ends_with(b"/cachedisk") || path.ends_with(b"/nasdisk")) {
@@ -182,19 +147,19 @@ pub fn signal_serve(cfg: &crate::config::Config, r: Reason) -> Result<bool, Stri
             ));
         }
     }
-    let sig = match r {
-        Reason::Detach => sig::SIGUSR1,
-        Reason::Restart => sig::SIGHUP,
-        Reason::Stop | Reason::Shutdown => sig::SIGUSR2,
+    let signal = match r {
+        Reason::Detach => sig::DETACH,
+        Reason::Restart => sig::HUP,
+        Reason::Stop | Reason::Shutdown => sig::STOP,
     };
-    // SAFETY: kill(2) with plain integers.
-    if unsafe { kill(pid, sig) } != 0 {
-        let e = std::io::Error::last_os_error();
-        let hint =
-            if e.kind() == std::io::ErrorKind::PermissionDenied { "; run this as the user serve runs as" } else { "" };
-        return Err(format!("cannot signal process {pid}: {e}{hint}"));
+    // SAFETY: takes plain integers.
+    if unsafe { kill(pid, signal) } == 0 {
+        return Ok(true);
     }
-    Ok(true)
+    let e = std::io::Error::last_os_error();
+    let denied = e.kind() == std::io::ErrorKind::PermissionDenied;
+    let hint = if denied { "; run this as the user serve runs as" } else { "" };
+    Err(format!("cannot signal process {pid}: {e}{hint}"))
 }
 
 #[cfg(windows)]
@@ -206,10 +171,9 @@ pub fn install(_mode: Mode) {
     extern "system" fn on_ctrl(kind: u32) -> i32 {
         request(Reason::Stop);
         if matches!(kind, CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT) {
-            // Windows ends the process when this returns: give the main
-            // thread time to save the cache map first.
+            // Windows ends the process on return: the main thread has to save the cache map before.
             for _ in 0..45 {
-                if DONE.load(Ordering::SeqCst) {
+                if DONE.load(SeqCst) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -222,10 +186,8 @@ pub fn install(_mode: Mode) {
     extern "system" {
         fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
     }
-    // SAFETY: registers a handler with the right signature.
-    unsafe {
-        SetConsoleCtrlHandler(Some(on_ctrl), 1);
-    }
+    // SAFETY: the handler has the signature Windows calls.
+    unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
 }
 
 #[cfg(windows)]
@@ -249,58 +211,54 @@ mod event {
         pub fn GetLastError() -> u32;
     }
 
+    /// Ends in a NUL.
     pub fn name(disk: &str) -> Vec<u16> {
-        use std::os::windows::ffi::OsStrExt;
-        std::ffi::OsStr::new(&format!("Global\\cachedisk-stop-{disk}")).encode_wide().chain([0]).collect()
+        format!("Global\\cachedisk-stop-{disk}\0").encode_utf16().collect()
+    }
+
+    pub fn failed(what: &str, err: u32) -> String {
+        format!("cannot {what} the stop event: {}", std::io::Error::from_raw_os_error(err as i32))
     }
 }
 
-/// Lets `cachedisk stop` end this process: a thread waits on an event named
-/// after the disk. Only administrators can open it.
+/// Makes the event by which `cachedisk stop` reaches this process. Only administrators can open it.
 #[cfg(windows)]
 pub fn listen_for_stop(disk: &str) -> Result<(), String> {
     let name = event::name(disk);
-    // SAFETY: a NUL-terminated name and default security.
+    // SAFETY: the name ends in a NUL; null means default security.
     let (h, err) = unsafe { (event::CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()), event::GetLastError()) };
     if h.is_null() {
-        return Err(format!("cannot create the stop event: {}", std::io::Error::from_raw_os_error(err as i32)));
+        return Err(event::failed("create", err));
     }
     if err == event::ERROR_ALREADY_EXISTS {
-        // SAFETY: closes the handle just opened.
+        // SAFETY: the handle was just opened, and nothing else has it.
         unsafe { event::CloseHandle(h) };
         return Err(format!("another cachedisk serve for the disk named {disk:?} is running"));
     }
     let h = h as usize;
-    std::thread::Builder::new()
-        .name("stop-event".into())
-        .spawn(move || loop {
-            // SAFETY: the handle stays open for the life of the process.
-            // Reset after each request, so that a stop that was refused
-            // (the drive was in use) can be asked for again.
-            unsafe {
-                event::WaitForSingleObject(h as event::Handle, event::INFINITE);
-                event::ResetEvent(h as event::Handle);
-            }
-            request(Reason::Stop);
-        })
-        .map_err(|e| e.to_string())?;
+    let wait = move || loop {
+        // SAFETY: the handle stays open for the life of the process. The event is reset each time, so that a
+        // stop that was refused can be asked for again.
+        unsafe {
+            event::WaitForSingleObject(h as event::Handle, event::INFINITE);
+            event::ResetEvent(h as event::Handle);
+        }
+        request(Reason::Stop);
+    };
+    std::thread::Builder::new().name("stop-event".into()).spawn(wait).map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// Asks the `cachedisk serve` of the disk named `disk` to stop. Returns false
-/// if none is running.
+/// Has the serve of the disk named `disk` stop; false if none runs.
 #[cfg(windows)]
 pub fn request_stop(disk: &str) -> Result<bool, String> {
     let name = event::name(disk);
-    // SAFETY: a NUL-terminated name.
+    // SAFETY: the name ends in a NUL.
     let (h, err) = unsafe { (event::OpenEventW(event::EVENT_MODIFY_STATE, 0, name.as_ptr()), event::GetLastError()) };
     if h.is_null() {
-        if err == event::ERROR_FILE_NOT_FOUND {
-            return Ok(false);
-        }
-        return Err(format!("cannot open the stop event: {}", std::io::Error::from_raw_os_error(err as i32)));
+        return if err == event::ERROR_FILE_NOT_FOUND { Ok(false) } else { Err(event::failed("open", err)) };
     }
-    // SAFETY: h is a valid event handle, closed right after.
+    // SAFETY: an open event handle, which nothing uses after this.
     unsafe {
         event::SetEvent(h);
         event::CloseHandle(h);

@@ -1,14 +1,12 @@
-//! Keeps two cachedisk processes from using the same cache or volume at
-//! once: each would overwrite the other's cache slots, or keep cached copies
-//! of blocks the other changed. The locks go away when the process ends,
-//! however it ends.
+//! Two processes on one cache or volume would overwrite each other's data. These locks end with the
+//! process, however it ends.
 
 use crate::config::Config;
 use std::fs::File;
 use std::io;
 use std::path::Path;
 
-/// A held lock; dropping it releases the lock.
+/// Released when dropped.
 pub struct Lock {
     _inner: Inner,
 }
@@ -28,34 +26,30 @@ fn busy(what: &str) -> String {
     format!("{what} is in use by another cachedisk process")
 }
 
-/// Locks the cache file.
 pub fn lock_cache(cfg: &Config) -> Result<Lock, String> {
-    let what = format!("the cache {}", cfg.cache_path.display());
-    lock_file(&cfg.cache_path).map_err(|e| lock_error(&what, e))
+    lock_path(&cfg.cache_path, &format!("the cache {}", cfg.cache_path.display()))
 }
 
-/// Locks the drive's volume, as its backend does.
 pub fn lock_volume(cfg: &Config) -> Result<Lock, String> {
     cfg.backend.lock()
 }
 
-/// Locks a volume that is a file (`what` names it in messages).
+/// `what` names the file in messages.
 pub(crate) fn lock_path(path: &Path, what: &str) -> Result<Lock, String> {
-    lock_file(path).map_err(|e| lock_error(what, e))
+    lock_file(path).map_err(|e| match e.kind() {
+        io::ErrorKind::WouldBlock => busy(what),
+        _ => format!("cannot lock {what}: {e}"),
+    })
 }
 
-/// Locks the NAS volume with this serial number (the iSCSI backend's lock,
-/// whose name stays what it was before the rename).
+/// The lock of the iSCSI volume with this serial number. Its name predates the program's rename, so that
+/// older versions respect it.
 pub(crate) fn lock_name(serial: &str) -> Result<Lock, String> {
     lock_named("nasdisk-nas", serial, &format!("the NAS volume {serial}"))
 }
 
-fn lock_error(what: &str, e: io::Error) -> String {
-    if e.kind() == io::ErrorKind::WouldBlock {
-        busy(what)
-    } else {
-        format!("cannot lock {what}: {e}")
-    }
+fn letters_and_digits(key: &str) -> String {
+    key.chars().filter(char::is_ascii_alphanumeric).collect()
 }
 
 #[cfg(unix)]
@@ -67,42 +61,38 @@ fn lock_file(path: &Path) -> io::Result<Lock> {
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
     let f = File::open(path)?;
-    // SAFETY: f is an open descriptor for the duration of the call.
+    // SAFETY: f is open during the call.
     if unsafe { flock(f.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-        // EWOULDBLOCK maps to ErrorKind::WouldBlock.
         return Err(io::Error::last_os_error());
     }
     Ok(Lock { _inner: f })
 }
 
-/// A lock for a volume that has no file of its own here, named `prefix-`
-/// and the letters and digits of `key`: a lock file in /run/lock where it
-/// exists (shared by every user and kept out of systemd's private /tmp),
-/// else in /tmp; on macOS in /var/tmp, since macOS deletes what /tmp has
-/// not read for three days, a held lock file too.
+/// Locks a volume that has no file here, by the letters and digits of `key`. /run/lock is shared by all
+/// users and not hidden by systemd's private /tmp; macOS deletes even held files from /tmp after three
+/// days, but not from /var/tmp.
 #[cfg(unix)]
 pub(crate) fn lock_named(prefix: &str, key: &str, what: &str) -> Result<Lock, String> {
     use std::os::unix::fs::OpenOptionsExt;
-    let clean: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_lowercase();
     let dir = if cfg!(target_os = "macos") {
-        Path::new("/private/var/tmp")
+        "/private/var/tmp"
     } else if Path::new("/run/lock").is_dir() {
-        Path::new("/run/lock")
+        "/run/lock"
     } else {
-        Path::new("/tmp")
+        "/tmp"
     };
-    let path = dir.join(format!("{prefix}-{clean}.lock"));
-    // Created readable by all, so that any user's cachedisk can lock it; a
-    // file someone else made is opened without O_CREAT, which a sticky
-    // directory refuses (fs.protected_regular).
+    let path = Path::new(dir).join(format!("{prefix}-{}.lock", letters_and_digits(key).to_lowercase()));
+    // Readable by all, so that any user can lock it. O_CREAT only when it is missing: a sticky directory
+    // refuses it for another user's file (fs.protected_regular).
     if !path.exists() {
         match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&path) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("cannot create the lock file {}: {e}", path.display())),
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+                return Err(format!("cannot create the lock file {}: {e}", path.display()));
+            }
+            _ => {}
         }
     }
-    lock_file(&path).map_err(|e| lock_error(what, e))
+    lock_path(&path, what)
 }
 
 #[cfg(windows)]
@@ -139,15 +129,9 @@ mod ffi {
     }
 }
 
-/// Locks one byte far beyond the end of the file. Windows byte-range locks
-/// are mandatory, but nothing reads or writes there, so only another
-/// process taking the same lock is stopped.
-///
-/// The handle is opened unbuffered, like the one that does the I/O. While
-/// any buffered handle on a file has been read through (by anyone, such as
-/// an antivirus scan at open), NTFS runs every unbuffered read of that file
-/// one at a time: on a cache file that capped reads at about 12,500 a second
-/// whatever the queue depth.
+/// Locks one byte far beyond the end of the file, which nothing reads or writes: Windows' locks are
+/// mandatory. The handle is unbuffered because NTFS runs the unbuffered reads of a file one at a time
+/// once any buffered handle on it has been read through.
 #[cfg(windows)]
 fn lock_file(path: &Path) -> io::Result<Lock> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -167,37 +151,24 @@ fn lock_file(path: &Path) -> io::Result<Lock> {
         offset_high: 0x7fff_ffff,
         event: std::ptr::null_mut(),
     };
-    // SAFETY: a valid synchronous handle and OVERLAPPED; with
-    // FAIL_IMMEDIATELY the call does not outlive `ov`.
-    let ok = unsafe {
-        ffi::LockFileEx(
-            f.as_raw_handle(),
-            ffi::LOCKFILE_EXCLUSIVE_LOCK | ffi::LOCKFILE_FAIL_IMMEDIATELY,
-            0,
-            1,
-            0,
-            &mut ov,
-        )
-    };
-    if ok == 0 {
+    let flags = ffi::LOCKFILE_EXCLUSIVE_LOCK | ffi::LOCKFILE_FAIL_IMMEDIATELY;
+    // SAFETY: a valid synchronous handle; failing immediately, the call does not outlive `ov`.
+    if unsafe { ffi::LockFileEx(f.as_raw_handle(), flags, 0, 1, 0, &mut ov) } == 0 {
         let e = io::Error::last_os_error();
-        return Err(if e.raw_os_error() == Some(ffi::ERROR_LOCK_VIOLATION) {
-            io::ErrorKind::WouldBlock.into()
-        } else {
-            e
+        return Err(match e.raw_os_error() {
+            Some(ffi::ERROR_LOCK_VIOLATION) => io::ErrorKind::WouldBlock.into(),
+            _ => e,
         });
     }
     Ok(Lock { _inner: Inner::File(f) })
 }
 
-/// A machine-wide named mutex for a volume that has no file to lock,
-/// named `prefix-` and the letters and digits of `key`.
+/// Locks a volume that has no file here with a machine-wide mutex named by the letters and digits of `key`.
 #[cfg(windows)]
 pub(crate) fn lock_named(prefix: &str, key: &str, what: &str) -> Result<Lock, String> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawHandle;
-    let clean: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let name: Vec<u16> = std::ffi::OsStr::new(&format!("Global\\{prefix}-{clean}")).encode_wide().chain([0]).collect();
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    let name = format!("Global\\{prefix}-{}\0", letters_and_digits(key));
+    let name: Vec<u16> = name.encode_utf16().collect();
     // SAFETY: a NUL-terminated name and default security.
     let h = unsafe { ffi::CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     // SAFETY: reads the calling thread's last error.
@@ -206,7 +177,7 @@ pub(crate) fn lock_named(prefix: &str, key: &str, what: &str) -> Result<Lock, St
         return Err(format!("cannot lock {what}: {}", io::Error::from_raw_os_error(err as i32)));
     }
     // SAFETY: h is a new handle that nothing else owns.
-    let owned = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(h) };
+    let owned = unsafe { OwnedHandle::from_raw_handle(h) };
     if err == ffi::ERROR_ALREADY_EXISTS {
         return Err(busy(what));
     }

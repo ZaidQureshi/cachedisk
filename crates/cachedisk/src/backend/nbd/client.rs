@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 /// How long calls wait on a silent server before a ping goes out.
 pub(super) const PING_AFTER: Duration = Duration::from_secs(5);
 
-/// The most one trim covers (its length is 32 bits).
+/// The most bytes one trim covers, as its length has 32 bits: a multiple of every sector size.
 const TRIM_MAX: u64 = 1 << 30;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -45,9 +45,9 @@ fn started() -> Instant {
     *START.get_or_init(Instant::now)
 }
 
-/// Holds writes and trims back while the server may still carry out ones
-/// sent on a connection that ended: for `nbd_settle` after such an end,
-/// and after the process started.
+/// Holds writes and trims back for `settle` after a connection ended with some in flight, which the server
+/// may still carry out on top of newer ones. The process before this one may have left some too, so the
+/// wait also applies after start.
 #[derive(Debug)]
 pub(crate) struct Gate {
     settle: Duration,
@@ -68,25 +68,22 @@ impl Gate {
 
     /// A connection ended while writes were in flight.
     fn cut(&self) {
-        if self.settle.is_zero() {
-            return;
+        if !self.settle.is_zero() {
+            let mut st = lock(&self.st);
+            st.until = st.until.max(Instant::now() + self.settle);
+            st.told = false;
         }
-        let mut st = lock(&self.st);
-        st.until = st.until.max(Instant::now() + self.settle);
-        st.told = false;
     }
 
     /// Waits until writes may go out.
     fn wait(&self) {
         loop {
             let mut st = lock(&self.st);
-            let now = Instant::now();
-            if now >= st.until {
+            let left = st.until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return;
             }
-            let left = st.until - now;
-            if !st.told {
-                st.told = true;
+            if !std::mem::replace(&mut st.told, true) {
                 info!(
                     "writes to the NBD export wait {:.1} s: the server may still carry out writes sent before the \
                      connection ended (nbd_settle)",
@@ -98,7 +95,6 @@ impl Gate {
         }
     }
 
-    /// When writes may go out again (for tests).
     #[cfg(test)]
     pub fn until(&self) -> Instant {
         lock(&self.st).until
@@ -108,23 +104,19 @@ impl Gate {
 /// One request that waits for its reply.
 struct Waiter {
     cmd: u16,
-    /// A read's length.
+    /// A read's length in bytes.
     len: usize,
-    /// Where a read's data goes: its caller's buffer. `None` for a ping,
-    /// whose data is dropped.
+    /// `None` for a ping, as is `slot`: its data is dropped.
     into: Option<Dest>,
-    /// Where the outcome goes; `None` for a ping.
     slot: Option<Arc<Slot>>,
 }
 
-/// A caller's buffer, which the reader thread fills.
+/// The buffer of a read's caller, which the reader thread fills.
 struct Dest(*mut u8);
 
-// SAFETY: a `Dest` points into the buffer of a call that waits for its
-// slot (`Conn::call` returns only once the slot is set). Only the reader
-// thread writes there, after it took the waiter out of the table and
-// before it sets the slot; whoever else ends the connection sets the slots
-// only of waiters still in the table.
+// SAFETY: it points into the buffer of a call that returns only once its slot is set. Only the reader
+// thread writes there, after it took the waiter out of the table and before it sets the slot; whoever else
+// ends the connection sets the slots only of waiters still in the table.
 unsafe impl Send for Dest {}
 
 /// A call's outcome, and its wake-up.
@@ -152,17 +144,16 @@ impl Slot {
 }
 
 struct State {
+    /// The next request's cookie.
     next: u64,
     waiting: HashMap<u64, Waiter>,
     /// Why the connection ended.
     ended: Option<String>,
-    /// Writes and trims that wait for their replies.
+    /// Writes and trims among `waiting`.
     changes: usize,
-    /// The connection is being closed.
     closing: bool,
     /// When the server last sent something.
     heard: Instant,
-    /// A ping waits for its reply.
     pinging: bool,
 }
 
@@ -170,7 +161,7 @@ struct Shared {
     st: Mutex<State>,
     /// Wakes the pinger.
     wake: Condvar,
-    /// The sending side: a request's header and data go out under it.
+    /// A request's header and data go out under this lock.
     tx: Mutex<Stream>,
     /// For shutting the connection down from any thread.
     sock: Stream,
@@ -179,133 +170,138 @@ struct Shared {
     addr: String,
 }
 
+/// Whether the export's data changes: such a request waits for the gate.
+fn is_change(cmd: u16) -> bool {
+    matches!(cmd, CMD_WRITE | CMD_TRIM)
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.st)
     }
 
     fn ended(&self, why: &str) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            format!("the connection to the NBD server at {} ended: {why}", self.addr),
-        )
+        let msg = format!("the connection to the NBD server at {} ended: {why}", self.addr);
+        io::Error::new(io::ErrorKind::ConnectionAborted, msg)
+    }
+
+    /// The state of a connection that can still take requests.
+    fn live(&self) -> io::Result<MutexGuard<'_, State>> {
+        let st = self.lock();
+        match &st.ended {
+            Some(why) => Err(self.ended(why)),
+            None if st.closing => Err(self.ended("it was closed")),
+            None => Ok(st),
+        }
+    }
+
+    /// Lets `w` wait for the reply to the request with the returned cookie.
+    fn enter(&self, w: Waiter) -> io::Result<u64> {
+        let mut st = self.live()?;
+        let cookie = st.next;
+        st.next = cookie.wrapping_add(1);
+        st.changes += usize::from(is_change(w.cmd));
+        st.pinging |= w.slot.is_none();
+        st.waiting.insert(cookie, w);
+        Ok(cookie)
+    }
+
+    fn send(&self, mut tx: MutexGuard<'_, Stream>, header: &[u8], data: &[u8]) {
+        let sent = proto::send(&mut *tx, header, data);
+        drop(tx);
+        if let Err(e) = sent {
+            self.end(format!("cannot send to the server: {e}"));
+        }
     }
 
     /// Ends the connection: every waiting call fails, and every later one.
     fn end(&self, why: String) {
-        let (waiting, why) = {
-            let mut st = self.lock();
-            if st.ended.is_some() {
-                return;
-            }
-            if st.changes > 0 {
-                self.gate.cut();
-            }
-            let why = if st.closing { "it was closed".to_string() } else { why };
-            if !st.closing {
-                info!("the connection to the NBD server at {} ended: {why}", self.addr);
-            }
-            st.ended = Some(why.clone());
-            st.changes = 0;
-            (std::mem::take(&mut st.waiting), why)
-        };
-        for w in waiting.into_values() {
-            if let Some(s) = w.slot {
-                s.set(Err(self.ended(&why)));
-            }
+        let mut st = self.lock();
+        if st.ended.is_some() {
+            return;
+        }
+        if st.changes > 0 {
+            self.gate.cut();
+        }
+        let why = if st.closing { "it was closed".into() } else { why };
+        if !st.closing {
+            info!("the connection to the NBD server at {} ended: {why}", self.addr);
+        }
+        st.ended = Some(why.clone());
+        st.changes = 0;
+        let waiting = std::mem::take(&mut st.waiting);
+        drop(st);
+        for slot in waiting.into_values().filter_map(|w| w.slot) {
+            slot.set(Err(self.ended(&why)));
         }
         self.wake.notify_all();
         self.sock.shutdown();
     }
 
-    /// The reader thread: replies, until the connection ends.
+    /// The reader thread.
     fn read_replies(&self, mut rx: Stream) {
         let why = loop {
-            let mut h = [0u8; REPLY_LEN];
-            if let Err(e) = rx.read_exact(&mut h) {
-                break gone(e);
-            }
-            let (error, cookie) = match proto::reply(&h) {
-                Ok(x) => x,
-                Err(e) => break e,
-            };
-            let w = {
-                let mut st = self.lock();
-                st.heard = Instant::now();
-                match st.waiting.remove(&cookie) {
-                    Some(w) => {
-                        if matches!(w.cmd, CMD_WRITE | CMD_TRIM) {
-                            st.changes -= 1;
-                        }
-                        if w.slot.is_none() {
-                            st.pinging = false;
-                        }
-                        w
-                    }
-                    None => break format!("the server answered a request it was not sent (cookie {cookie})"),
-                }
-            };
-            let outcome = if error != 0 {
-                Err(io::Error::other(format!("the NBD server answered {}", proto::errno(error))))
-            } else if w.cmd == CMD_READ {
-                let got = match &w.into {
-                    // SAFETY: see `Dest`.
-                    Some(d) => rx.read_exact(unsafe { std::slice::from_raw_parts_mut(d.0, w.len) }),
-                    None => rx.read_exact(&mut vec![0u8; w.len]),
-                };
-                if let Err(e) = got {
-                    let why = gone(e);
-                    if let Some(s) = &w.slot {
-                        s.set(Err(self.ended(&why)));
-                    }
-                    break why;
-                }
-                self.lock().heard = Instant::now();
-                Ok(())
-            } else {
-                Ok(())
-            };
-            if let Some(s) = &w.slot {
-                s.set(outcome);
+            if let Err(why) = self.read_reply(&mut rx) {
+                break why;
             }
         };
         self.end(why);
     }
 
-    /// The pinger thread: while calls wait and the server has said nothing
-    /// for `after`, a read of one sector (of `len` bytes) at 0 goes out.
+    /// Hands one reply to the call that waits for it. An error is why the connection has to end.
+    fn read_reply(&self, rx: &mut Stream) -> Result<(), String> {
+        let mut h = [0; REPLY_LEN];
+        rx.read_exact(&mut h).map_err(gone)?;
+        let (error, cookie) = proto::reply(&h)?;
+        let w = {
+            let mut st = self.lock();
+            st.heard = Instant::now();
+            let w = st.waiting.remove(&cookie);
+            let w = w.ok_or_else(|| format!("the server answered a request it was not sent (cookie {cookie})"))?;
+            st.changes -= usize::from(is_change(w.cmd));
+            st.pinging &= w.slot.is_some();
+            w
+        };
+        let set = |r| {
+            if let Some(s) = &w.slot {
+                s.set(r);
+            }
+        };
+        if error != 0 {
+            set(Err(io::Error::other(format!("the NBD server answered {}", proto::errno(error)))));
+            return Ok(());
+        }
+        if w.cmd == CMD_READ {
+            let got = match &w.into {
+                // SAFETY: see `Dest`; the buffer has `len` bytes.
+                Some(d) => rx.read_exact(unsafe { std::slice::from_raw_parts_mut(d.0, w.len) }),
+                None => rx.read_exact(&mut vec![0; w.len]),
+            };
+            if let Err(e) = got {
+                let why = gone(e);
+                set(Err(self.ended(&why)));
+                return Err(why);
+            }
+            self.lock().heard = Instant::now();
+        }
+        set(Ok(()));
+        Ok(())
+    }
+
+    /// The pinger thread: reads the first `len` bytes while calls wait and the server has said nothing for
+    /// `after`.
     fn ping(&self, len: u32, after: Duration) {
         let mut st = self.lock();
-        loop {
-            if st.ended.is_some() || st.closing {
-                return;
-            }
+        while st.ended.is_none() && !st.closing {
             st = self.wake.wait_timeout(st, after.min(Duration::from_secs(1))).unwrap_or_else(|e| e.into_inner()).0;
-            if st.ended.is_some() || st.closing {
-                return;
-            }
             if st.pinging || st.waiting.is_empty() || st.heard.elapsed() < after {
                 continue;
             }
             drop(st);
             // A call that holds the sending side has data in flight already.
-            if let Ok(mut tx) = self.tx.try_lock() {
-                let cookie = {
-                    let mut st = self.lock();
-                    if st.ended.is_some() || st.closing {
-                        return;
-                    }
-                    let c = st.next;
-                    st.next = st.next.wrapping_add(1);
-                    let w = Waiter { cmd: CMD_READ, len: len as usize, into: None, slot: None };
-                    st.waiting.insert(c, w);
-                    st.pinging = true;
-                    c
-                };
-                if let Err(e) = proto::write_parts(&mut *tx, &[&proto::request(CMD_READ, cookie, 0, len)]) {
-                    drop(tx);
-                    self.end(format!("cannot send to the server: {e}"));
-                    return;
+            if let Ok(tx) = self.tx.try_lock() {
+                if let Ok(cookie) = self.enter(Waiter { cmd: CMD_READ, len: len as usize, into: None, slot: None }) {
+                    self.send(tx, &proto::request(CMD_READ, cookie, 0, len), &[]);
                 }
             }
             st = self.lock();
@@ -325,14 +321,12 @@ fn gone(e: io::Error) -> String {
 pub(crate) struct Conn {
     sh: Arc<Shared>,
     export: Export,
-    size: u64,
-    sector: u32,
     max_io: usize,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Conn {
-    /// Connects and opens the export, refusing one cachedisk cannot use.
+    /// Refuses an export cachedisk cannot use.
     pub fn open(addr: &Address, name: &str, timeout: Duration, gate: Arc<Gate>) -> Result<Conn, String> {
         let (s, export) = proto::open(addr, name, timeout)?;
         if let Some(why) = export.unusable() {
@@ -341,20 +335,18 @@ impl Conn {
         Conn::start(s, export, gate, addr.to_string(), PING_AFTER)
     }
 
-    /// Connects and opens the export to look at it: also one cachedisk
-    /// cannot use.
+    /// Opens any export, only to look at it.
     pub fn look(addr: &Address, name: &str, timeout: Duration) -> Result<Conn, String> {
         let (s, export) = proto::open(addr, name, timeout)?;
         Conn::start(s, export, Arc::new(Gate::new(Duration::ZERO)), addr.to_string(), PING_AFTER)
     }
 
     fn start(s: Stream, export: Export, gate: Arc<Gate>, addr: String, ping_after: Duration) -> Result<Conn, String> {
-        let set_up = {
-            let addr = addr.clone();
-            move |e: io::Error| format!("cannot set up the connection to the NBD server at {addr}: {e}")
-        };
-        let (rx, sock) = (s.try_clone().map_err(&set_up)?, s.try_clone().map_err(&set_up)?);
-        let st = State {
+        let failed = format!("cannot set up the connection to the NBD server at {addr}");
+        let set_up = |e: io::Error| format!("{failed}: {e}");
+        let rx = s.try_clone().map_err(set_up)?;
+        let sock = s.try_clone().map_err(set_up)?;
+        let st = Mutex::new(State {
             next: 1,
             waiting: HashMap::new(),
             ended: None,
@@ -362,30 +354,18 @@ impl Conn {
             closing: false,
             heard: Instant::now(),
             pinging: false,
-        };
-        let sh = Arc::new(Shared { st: Mutex::new(st), wake: Condvar::new(), tx: Mutex::new(s), sock, gate, addr });
-        let mut c = Conn {
-            sh: sh.clone(),
-            export,
-            size: export.usable_size(),
-            sector: export.sector(),
-            max_io: export.max_io(),
-            threads: Vec::new(),
-        };
+        });
+        let sh = Arc::new(Shared { st, wake: Condvar::new(), tx: Mutex::new(s), sock, gate, addr });
+        // Dropping it ends the first thread if the second cannot start.
+        let mut c = Conn { sh: sh.clone(), export, max_io: export.max_io(), threads: Vec::new() };
         let reader = sh.clone();
-        c.threads.push(
-            thread::Builder::new()
-                .name("nbd-replies".into())
-                .spawn(move || reader.read_replies(rx))
-                .map_err(&set_up)?,
-        );
-        let sector = c.sector;
-        c.threads.push(
-            thread::Builder::new()
-                .name("nbd-ping".into())
-                .spawn(move || sh.ping(sector, ping_after))
-                .map_err(&set_up)?,
-        );
+        let mut spawn = |name: &str, body: Box<dyn FnOnce() + Send>| {
+            let thread = thread::Builder::new().name(name.into()).spawn(body).map_err(set_up)?;
+            c.threads.push(thread);
+            Ok::<_, String>(())
+        };
+        spawn("nbd-replies", Box::new(move || reader.read_replies(rx)))?;
+        spawn("nbd-ping", Box::new(move || sh.ping(export.sector(), ping_after)))?;
         Ok(c)
     }
 
@@ -393,78 +373,55 @@ impl Conn {
         &self.export
     }
 
-    /// Sends one request and waits for its reply. `data`: a write's;
-    /// `into`: where a read's goes.
+    /// Sends one request and waits for its reply. `data` is a write's; a read's goes `into` its buffer of
+    /// `len` bytes.
     fn call(&self, cmd: u16, off: u64, len: u32, data: &[u8], into: Option<&mut [u8]>) -> io::Result<()> {
-        let changes = matches!(cmd, CMD_WRITE | CMD_TRIM);
-        if changes {
-            if let Some(why) = self.sh.lock().ended.clone() {
-                return Err(self.sh.ended(&why));
-            }
+        if is_change(cmd) {
+            // A connection that ended fails the write at once, not after the wait.
+            drop(self.sh.live()?);
             self.sh.gate.wait();
         }
         let slot = Arc::new(Slot::default());
-        let cookie = {
-            let mut st = self.sh.lock();
-            if let Some(why) = st.ended.clone() {
-                return Err(self.sh.ended(&why));
-            }
-            let c = st.next;
-            st.next = st.next.wrapping_add(1);
-            let into = into.map(|b| Dest(b.as_mut_ptr()));
-            st.waiting.insert(c, Waiter { cmd, len: len as usize, into, slot: Some(slot.clone()) });
-            st.changes += changes as usize;
-            c
-        };
-        let header = proto::request(cmd, cookie, off, len);
-        let sent = proto::write_parts(&mut *lock(&self.sh.tx), &[&header, data]);
-        if let Err(e) = sent {
-            self.sh.end(format!("cannot send to the server: {e}"));
-        }
+        let into = into.map(|b| Dest(b.as_mut_ptr()));
+        let cookie = self.sh.enter(Waiter { cmd, len: len as usize, into, slot: Some(slot.clone()) })?;
+        self.sh.send(lock(&self.sh.tx), &proto::request(cmd, cookie, off, len), data);
         slot.wait()
     }
 
     fn check(&self, off: u64, len: u64) -> io::Result<()> {
-        let s = u64::from(self.sector);
-        if off % s != 0 || len % s != 0 || off.checked_add(len).map_or(true, |end| end > self.size) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "I/O at {off} of {len} bytes does not fit the export ({} bytes of {s}-byte sectors)",
-                    self.size
-                ),
-            ));
+        let (size, s) = (self.size(), u64::from(self.sector_size()));
+        if off % s == 0 && len % s == 0 && off.checked_add(len).is_some_and(|end| end <= size) {
+            return Ok(());
         }
-        Ok(())
+        let msg = format!("I/O at {off} of {len} bytes does not fit the export ({size} bytes of {s}-byte sectors)");
+        Err(io::Error::new(io::ErrorKind::InvalidInput, msg))
     }
 }
 
 impl Storage for Conn {
     fn size(&self) -> u64 {
-        self.size
+        self.export.usable_size()
     }
 
     fn sector_size(&self) -> u32 {
-        self.sector
+        self.export.sector()
     }
 
-    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+    fn read_at(&self, mut off: u64, buf: &mut [u8]) -> io::Result<()> {
         self.check(off, buf.len() as u64)?;
-        let mut at = off;
         for chunk in buf.chunks_mut(self.max_io) {
-            let n = chunk.len();
-            self.call(CMD_READ, at, n as u32, &[], Some(chunk))?;
-            at += n as u64;
+            let len = chunk.len() as u32;
+            self.call(CMD_READ, off, len, &[], Some(chunk))?;
+            off += u64::from(len);
         }
         Ok(())
     }
 
-    fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<()> {
+    fn write_at(&self, mut off: u64, buf: &[u8]) -> io::Result<()> {
         self.check(off, buf.len() as u64)?;
-        let mut at = off;
         for chunk in buf.chunks(self.max_io) {
-            self.call(CMD_WRITE, at, chunk.len() as u32, chunk, None)?;
-            at += chunk.len() as u64;
+            self.call(CMD_WRITE, off, chunk.len() as u32, chunk, None)?;
+            off += chunk.len() as u64;
         }
         Ok(())
     }
@@ -473,27 +430,24 @@ impl Storage for Conn {
         self.call(CMD_FLUSH, 0, 0, &[], None)
     }
 
-    /// Trims only if the server takes them; otherwise nothing changes,
-    /// which a trim allows.
-    fn trim(&self, off: u64, len: u64) -> io::Result<()> {
+    /// Does nothing if the server takes no trims.
+    fn trim(&self, mut off: u64, len: u64) -> io::Result<()> {
         self.check(off, len)?;
         if !self.export.trims() {
             return Ok(());
         }
-        let step = TRIM_MAX / u64::from(self.sector) * u64::from(self.sector);
-        let (mut at, end) = (off, off + len);
-        while at < end {
-            let n = (end - at).min(step);
-            self.call(CMD_TRIM, at, n as u32, &[], None)?;
-            at += n;
+        let end = off + len;
+        while off < end {
+            let n = (end - off).min(TRIM_MAX);
+            self.call(CMD_TRIM, off, n as u32, &[], None)?;
+            off += n;
         }
         Ok(())
     }
 }
 
 impl Drop for Conn {
-    /// Says goodbye (`NBD_CMD_DISC`) when nothing is in flight, then closes
-    /// the connection.
+    /// Says goodbye to the server if nothing is in flight.
     fn drop(&mut self) {
         let idle = {
             let mut st = self.sh.lock();
@@ -502,7 +456,7 @@ impl Drop for Conn {
         };
         if idle {
             if let Ok(mut tx) = self.sh.tx.try_lock() {
-                let _ = proto::write_parts(&mut *tx, &[&proto::request(CMD_DISC, 0, 0, 0)]);
+                let _ = proto::send(&mut *tx, &proto::request(CMD_DISC, 0, 0, 0), &[]);
             }
         }
         self.sh.end(String::new());

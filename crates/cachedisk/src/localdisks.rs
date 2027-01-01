@@ -9,7 +9,7 @@
 use crate::admin::fmt_size;
 use crate::json::{obj, Json};
 
-/// A file system where a cache file could go.
+/// A file system where a cache could go.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalDisk {
     /// Where it is mounted: `C:\`, `/`, `/Volumes/Fast`.
@@ -18,35 +18,22 @@ pub struct LocalDisk {
     pub file_system: String,
     pub size: u64,
     pub free: u64,
-    /// The device: `PhysicalDrive0`, `/dev/nvme0n1p2`, `/dev/disk3s5`.
+    /// `PhysicalDrive0`, `/dev/nvme0n1p2`, `/dev/disk3s5`.
     pub device: String,
-    /// The disk's model, if known.
+    /// Empty if unknown, as is `bus`.
     pub model: String,
-    /// How the disk is connected (NVMe, SATA, USB, ...), if known.
     pub bus: String,
-    /// `Some(true)` on an SSD, `Some(false)` on a hard disk.
     pub ssd: Option<bool>,
 }
 
 impl LocalDisk {
-    /// Why a cache should not go here, if it should not.
+    /// Why no cache should go here.
     pub fn unsuitable(&self) -> Option<String> {
         if self.ssd == Some(false) {
             return Some("a hard disk: too slow for a cache".into());
         }
-        let fs = self.file_system.to_ascii_lowercase();
-        if matches!(fs.as_str(), "fat" | "fat32" | "vfat" | "msdos") {
-            return Some(format!("{} holds files of at most 4 GiB", self.file_system));
-        }
-        None
-    }
-
-    fn kind(&self) -> &'static str {
-        match self.ssd {
-            Some(true) => "ssd",
-            Some(false) => "hdd",
-            None => "unknown",
-        }
+        let fat = ["fat", "fat32", "vfat", "msdos"].iter().any(|f| self.file_system.eq_ignore_ascii_case(f));
+        fat.then(|| format!("{} holds files of at most 4 GiB", self.file_system))
     }
 
     fn json(&self) -> Json {
@@ -59,7 +46,7 @@ impl LocalDisk {
             .add("device", self.device.as_str())
             .add("model", self.model.as_str())
             .add("bus", self.bus.as_str())
-            .add("kind", self.kind())
+            .add("kind", self.ssd.map_or("unknown", |ssd| if ssd { "ssd" } else { "hdd" }))
             .add("unsuitable", self.unsuitable())
     }
 
@@ -68,15 +55,11 @@ impl LocalDisk {
         if !self.label.is_empty() {
             s += &format!(" \"{}\"", self.label);
         }
-        s += &format!(", {}, {} free of {}", self.file_system, fmt_size(self.free), fmt_size(self.size));
-        let kind = match self.ssd {
-            Some(true) => "SSD",
-            Some(false) => "hard disk",
-            None => "disk",
-        };
-        let on: Vec<&str> =
-            [self.bus.as_str(), kind, self.model.as_str()].into_iter().filter(|x| !x.is_empty()).collect();
-        s += &format!(", on {}", on.join(" "));
+        s += &format!(", {}, {} free of {}, on", self.file_system, fmt_size(self.free), fmt_size(self.size));
+        let kind = self.ssd.map_or("disk", |ssd| if ssd { "SSD" } else { "hard disk" });
+        for word in [self.bus.as_str(), kind, &self.model].into_iter().filter(|w| !w.is_empty()) {
+            s += &format!(" {word}");
+        }
         if !self.device.is_empty() {
             s += &format!(" ({})", self.device);
         }
@@ -87,15 +70,8 @@ impl LocalDisk {
     }
 }
 
-/// `cachedisk local-disks [--json]`.
 pub fn local_disks(args: &[String]) -> Result<(), String> {
-    let mut as_json = false;
-    for a in args {
-        match a.as_str() {
-            "--json" => as_json = true,
-            _ => return Err(format!("unknown option {a:?}")),
-        }
-    }
+    let as_json = crate::drives::json_flag(args)?;
     let list = list();
     if as_json {
         print!("{}", obj().add("disks", list.iter().map(LocalDisk::json).collect::<Vec<_>>()).pretty());
@@ -130,19 +106,17 @@ pub(crate) fn bus_name(bus: u32) -> &'static str {
     }
 }
 
-/// The fixed drives' file systems, but those on iSCSI disks: the NAS
-/// volume and cachedisk's own drives.
+/// The fixed drives, except iSCSI disks: those are NAS volumes and cachedisk's own drives.
 #[cfg(windows)]
 pub fn list() -> Vec<LocalDisk> {
     use cachedisk_engine::win;
-    let mut out = Vec::new();
-    for root in win::fixed_drive_roots() {
-        let Ok(st) = win::drive_storage(&root) else { continue };
+    let disk = |root: String| {
+        let st = win::drive_storage(&root).ok()?;
         if st.bus_type == win::BUS_TYPE_ISCSI || win::is_loopback_vendor(&st.vendor) {
-            continue;
+            return None;
         }
-        let Ok(space) = win::volume_space(&root) else { continue };
-        out.push(LocalDisk {
+        let space = win::volume_space(&root).ok()?;
+        Some(LocalDisk {
             root,
             label: space.label,
             file_system: space.file_system,
@@ -152,19 +126,18 @@ pub fn list() -> Vec<LocalDisk> {
             model: format!("{} {}", st.vendor, st.product).trim().to_string(),
             bus: bus_name(st.bus_type).to_string(),
             ssd: st.seek_penalty.map(|p| !p),
-        });
-    }
-    out
+        })
+    };
+    win::fixed_drive_roots().into_iter().filter_map(disk).collect()
 }
 
-/// One line of /proc/self/mountinfo.
+/// A line of /proc/self/mountinfo.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 struct MountInfo {
-    /// The device's `major:minor`.
+    /// `major:minor`.
     dev: String,
-    /// The folder of the file system that is mounted (`/` unless a bind
-    /// mount of a folder).
+    /// The folder of the file system that is mounted: `/` except for bind mounts.
     root: String,
     at: String,
     read_only: bool,
@@ -172,75 +145,72 @@ struct MountInfo {
     source: String,
 }
 
-/// Reads /proc/self/mountinfo: `36 35 98:0 /mnt1 /mnt2 rw,noatime master:1 -
-/// ext3 /dev/root rw,errors=continue`.
+/// Lines such as `36 35 98:0 / /mnt rw,noatime master:1 - ext4 /dev/sda1 rw`, with any number of fields
+/// before the dash.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
-    text.lines()
-        .filter_map(|l| {
-            let (left, right) = l.split_once(" - ")?;
-            let f: Vec<&str> = left.split(' ').collect();
-            let r: Vec<&str> = right.split(' ').collect();
-            Some(MountInfo {
-                dev: f.get(2)?.to_string(),
-                root: unescape(f.get(3)?),
-                at: unescape(f.get(4)?),
-                read_only: f.get(5)?.split(',').any(|o| o == "ro"),
-                fs_type: r.first()?.to_string(),
-                source: unescape(r.get(1)?),
-            })
+    let mount = |line: &str| {
+        let (mount, fs) = line.split_once(" - ")?;
+        let mut mount = mount.split(' ').skip(2);
+        let mut fs = fs.split(' ');
+        Some(MountInfo {
+            dev: mount.next()?.to_string(),
+            root: unescape(mount.next()?),
+            at: unescape(mount.next()?),
+            read_only: mount.next()?.split(',').any(|o| o == "ro"),
+            fs_type: fs.next()?.to_string(),
+            source: unescape(fs.next()?),
         })
-        .collect()
+    };
+    text.lines().filter_map(mount).collect()
 }
 
-/// What is mounted where (Linux): each mount point, its file system's type
-/// and its source, from /proc/self/mountinfo.
+#[cfg(target_os = "linux")]
+fn mount_info() -> Option<Vec<MountInfo>> {
+    std::fs::read_to_string("/proc/self/mountinfo").ok().map(|text| parse_mountinfo(&text))
+}
+
+/// Each mount point, with its file system's type and its source.
 #[cfg(target_os = "linux")]
 pub(crate) fn mounts() -> Vec<(String, String, String)> {
-    let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    parse_mountinfo(&text).into_iter().map(|m| (m.at, m.fs_type, m.source)).collect()
+    mount_info().unwrap_or_default().into_iter().map(|m| (m.at, m.fs_type, m.source)).collect()
 }
 
-/// mountinfo escapes space, tab, newline and backslash as `\ooo`.
+/// Undoes mountinfo's `\ooo` for space, tab, newline and backslash.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
-            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
-            i += 4;
+    let mut rest = s.as_bytes();
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some((&first, tail)) = rest.split_first() {
+        if let [b'\\', a @ b'0'..=b'7', b @ b'0'..=b'7', c @ b'0'..=b'7', tail @ ..] = rest {
+            out.push((a - b'0') << 6 | (b - b'0') << 3 | (c - b'0'));
+            rest = tail;
         } else {
-            out.push(b[i]);
-            i += 1;
+            out.push(first);
+            rest = tail;
         }
     }
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The file systems Linux keeps on a disk of its own that a cache can go
-/// on.
+/// The file systems that Linux keeps on a disk of its own and that can hold a cache.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const LINUX_DISK_FS: [&str; 9] = ["ext4", "ext3", "ext2", "xfs", "btrfs", "f2fs", "bcachefs", "jfs", "nilfs2"];
 
-/// The local disks' writable file systems from mountinfo: each device once
-/// (at its shortest mount point), without loop devices (7) and cachedisk's
-/// own drives (NBD, 43).
+/// The writable file systems on local disks, each device once, at its shortest mount point. Major 7 is loop
+/// devices, 43 is NBD: cachedisk's own drives.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn linux_candidates(all: Vec<MountInfo>) -> Vec<MountInfo> {
     let mut out: Vec<MountInfo> = Vec::new();
     for m in all {
-        let major = m.dev.split(':').next().unwrap_or("");
-        if m.read_only
-            || m.root != "/"
-            || !m.source.starts_with("/dev/")
-            || !LINUX_DISK_FS.contains(&m.fs_type.as_str())
-            || major == "7"
-            || major == "43"
-            || m.at.starts_with("/boot")
-            || m.at.starts_with("/snap/")
-        {
+        let fits = !m.read_only
+            && m.root == "/"
+            && m.source.starts_with("/dev/")
+            && LINUX_DISK_FS.contains(&m.fs_type.as_str())
+            && !matches!(m.dev.split(':').next(), Some("7" | "43"))
+            && !m.at.starts_with("/boot")
+            && !m.at.starts_with("/snap/");
+        if !fits {
             continue;
         }
         match out.iter_mut().find(|o| o.dev == m.dev) {
@@ -254,50 +224,33 @@ fn linux_candidates(all: Vec<MountInfo>) -> Vec<MountInfo> {
 
 #[cfg(target_os = "linux")]
 pub fn list() -> Vec<LocalDisk> {
-    let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else { return Vec::new() };
-    linux_candidates(parse_mountinfo(&text))
-        .into_iter()
-        .filter_map(|m| {
-            let (size, free) = statvfs(&m.at)?;
-            let sys = std::fs::canonicalize(format!("/sys/dev/block/{}", m.dev)).ok();
-            // A partition's queue and model are its disk's, one folder up.
-            let read = |name: &str| -> Option<String> {
-                let dir = sys.as_ref()?;
-                [Some(dir.as_path()), dir.parent()]
-                    .into_iter()
-                    .flatten()
-                    .find_map(|d| std::fs::read_to_string(d.join(name)).ok())
-                    .map(|t| t.trim().to_string())
-            };
-            let path = sys.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            let bus = if path.contains("/nvme") {
-                "NVMe"
-            } else if path.contains("/usb") {
-                "USB"
-            } else if path.contains("/ata") {
-                "SATA"
-            } else if path.contains("/virtio") {
-                "virtual"
-            } else {
-                ""
-            };
-            Some(LocalDisk {
-                label: String::new(),
-                file_system: m.fs_type.clone(),
-                size,
-                free,
-                device: m.source.clone(),
-                model: read("device/model").or_else(|| read("dm/name")).unwrap_or_default(),
-                bus: bus.to_string(),
-                ssd: read("queue/rotational").map(|r| r == "0"),
-                root: m.at,
-            })
+    let disk = |m: MountInfo| {
+        let (size, free) = statvfs(&m.at)?;
+        let sys = std::fs::canonicalize(format!("/sys/dev/block/{}", m.dev)).ok();
+        // For a partition, its disk's folder, one up, has these.
+        let read = |name: &str| {
+            let mut dirs = sys.as_ref()?.ancestors().take(2);
+            let text = dirs.find_map(|d| std::fs::read_to_string(d.join(name)).ok())?;
+            Some(text.trim().to_string())
+        };
+        let path = sys.as_ref().map(|p| p.to_string_lossy()).unwrap_or_default();
+        let buses = [("/nvme", "NVMe"), ("/usb", "USB"), ("/ata", "SATA"), ("/virtio", "virtual")];
+        Some(LocalDisk {
+            root: m.at,
+            label: String::new(),
+            file_system: m.fs_type,
+            size,
+            free,
+            device: m.source,
+            model: read("device/model").or_else(|| read("dm/name")).unwrap_or_default(),
+            bus: buses.iter().find(|(part, _)| path.contains(part)).map_or("", |b| b.1).into(),
+            ssd: read("queue/rotational").map(|r| r == "0"),
         })
-        .collect()
+    };
+    linux_candidates(mount_info().unwrap_or_default()).into_iter().filter_map(disk).collect()
 }
 
-/// The size of the file system mounted at `path` and the space free for
-/// anyone, in bytes.
+/// The size of the file system mounted at `path`, and what is free for anyone, in bytes.
 #[cfg(target_os = "linux")]
 fn statvfs(path: &str) -> Option<(u64, u64)> {
     use std::ffi::{c_char, CString};
@@ -307,43 +260,40 @@ fn statvfs(path: &str) -> Option<(u64, u64)> {
     if cfg!(not(target_pointer_width = "64")) {
         return None;
     }
-    let c = CString::new(path).ok()?;
-    // struct statvfs on 64-bit Linux (glibc and musl): f_bsize, f_frsize,
-    // f_blocks, f_bfree, f_bavail, ..., all 64 bits; 112 bytes in all.
+    let path = CString::new(path).ok()?;
+    // struct statvfs on 64-bit glibc and musl, 112 bytes: f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, ...
     let mut b = [0u64; 32];
-    // SAFETY: a NUL-terminated path, and a buffer larger than the struct.
-    if unsafe { statvfs(c.as_ptr(), b.as_mut_ptr()) } != 0 {
+    // SAFETY: the path ends in a NUL, and the buffer is larger than the struct.
+    if unsafe { statvfs(path.as_ptr(), b.as_mut_ptr()) } != 0 {
         return None;
     }
     Some((b[2].saturating_mul(b[1]), b[4].saturating_mul(b[1])))
 }
 
-/// The data volume (`/`, where a cache under /Library goes) and the
-/// volumes under /Volumes, of the disks of this Mac.
+/// This Mac's data volume, as `/` (a cache under /Library goes there), and the volumes under /Volumes.
 #[cfg(target_os = "macos")]
 pub fn list() -> Vec<LocalDisk> {
-    crate::nfs::mounts()
-        .into_iter()
-        .filter(|m| m.local && !m.read_only && matches!(m.fs_type.as_str(), "apfs" | "hfs" | "exfat" | "msdos"))
-        .filter_map(|m| {
-            let root = if m.on == "/System/Volumes/Data" {
-                "/".to_string()
-            } else if m.on.starts_with("/Volumes/") {
-                m.on.clone()
-            } else {
-                return None;
-            };
-            Some(LocalDisk {
-                label: root.strip_prefix("/Volumes/").unwrap_or("").to_string(),
-                root,
-                file_system: m.fs_type,
-                size: m.size,
-                free: m.free,
-                device: m.from,
-                ..LocalDisk::default()
-            })
+    let local = crate::nfs::mounts().into_iter();
+    let disks = local.filter_map(|m| {
+        if !m.local || m.read_only || !matches!(m.fs_type.as_str(), "apfs" | "hfs" | "exfat" | "msdos") {
+            return None;
+        }
+        let (root, label) = match m.on.strip_prefix("/Volumes/") {
+            Some(label) => (m.on.clone(), label.to_string()),
+            None if m.on == "/System/Volumes/Data" => ("/".into(), String::new()),
+            None => return None,
+        };
+        Some(LocalDisk {
+            root,
+            label,
+            file_system: m.fs_type,
+            size: m.size,
+            free: m.free,
+            device: m.from,
+            ..LocalDisk::default()
         })
-        .collect()
+    });
+    disks.collect()
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -351,14 +301,12 @@ pub fn list() -> Vec<LocalDisk> {
     Vec::new()
 }
 
-/// The size, free space and type of the file system mounted at `path`
-/// (Linux and macOS).
+/// The size, free space and type of the file system mounted at `path`.
 #[cfg(target_os = "linux")]
 pub fn fs_space(path: &str) -> Option<(u64, u64, String)> {
     let (size, free) = statvfs(path)?;
-    let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let fs = parse_mountinfo(&text).into_iter().rev().find(|m| m.at == path).map(|m| m.fs_type).unwrap_or_default();
-    Some((size, free, fs))
+    let fs = mount_info()?.into_iter().rev().find(|m| m.at == path).map(|m| m.fs_type);
+    Some((size, free, fs.unwrap_or_default()))
 }
 
 #[cfg(target_os = "macos")]

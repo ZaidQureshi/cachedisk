@@ -13,22 +13,23 @@ use std::sync::Arc;
 
 const LOGICAL: u64 = 512;
 
-/// The engine, and the volume's unmap granule in bytes (the backend's
-/// [`crate::backend::Defaults::trim_granule`]): a NAS volume's block size
-/// (the zvol's volblocksize), where a TRIM of whole blocks frees them on the
-/// NAS and a TRIM of part of one only zeroes it.
+/// The engine's disk as the iSCSI target serves it: 512e, 4 KiB physical sectors. The number is the backend's
+/// [`crate::backend::Defaults::trim_granule`], in bytes: a TRIM of less only zeroes the NAS's blocks and
+/// frees none.
 pub struct EngineDevice(pub Arc<Engine>, pub u32);
 
-/// Gives an engine fault the sense data the initiator should see: NOT
-/// READY while the NAS is away (Windows retries), NOT READY that it does
-/// not retry once the NAS has been away long or is fenced, HARDWARE ERROR
+/// Gives an engine fault the sense data the initiator should see: NOT READY while the NAS is away (Windows
+/// retries), NOT READY that it does not retry once the NAS has been away long or is fenced, HARDWARE ERROR
 /// when the cache device failed.
 fn sense(r: io::Result<()>) -> io::Result<()> {
-    r.map_err(|e| match fault_of(&e) {
-        Some(Fault::NasWaiting) => DeviceFailure::NotReadyRetry.error(e.to_string()),
-        Some(Fault::NasDown) => DeviceFailure::NotReady.error(e.to_string()),
-        Some(Fault::CacheDevice) => DeviceFailure::Hardware.error(e.to_string()),
-        None => e,
+    r.map_err(|e| {
+        let failure = match fault_of(&e) {
+            Some(Fault::NasWaiting) => DeviceFailure::NotReadyRetry,
+            Some(Fault::NasDown) => DeviceFailure::NotReady,
+            Some(Fault::CacheDevice) => DeviceFailure::Hardware,
+            None => return e,
+        };
+        failure.error(e.to_string())
     })
 }
 
@@ -62,7 +63,7 @@ impl BlockDevice for EngineDevice {
     }
 
     fn optimal_unmap_blocks(&self) -> u32 {
-        (u64::from(self.1) / LOGICAL).max(1) as u32
+        (self.1 / LOGICAL as u32).max(1)
     }
 
     fn direct(&self) -> Option<&dyn DirectRead> {
@@ -72,9 +73,8 @@ impl BlockDevice for EngineDevice {
 
 impl DirectRead for EngineDevice {
     fn open(&self) -> io::Result<File> {
-        self.0.cache_reader().unwrap_or_else(|| {
-            Err(io::Error::new(io::ErrorKind::Unsupported, "the cache device cannot be read directly"))
-        })
+        let none = || io::Error::new(io::ErrorKind::Unsupported, "the cache device cannot be read directly");
+        self.0.cache_reader().unwrap_or_else(|| Err(none()))
     }
 
     fn plan(&self, lba: u64, blocks: u32, pieces: &mut Vec<Piece>) -> Option<Ticket> {
@@ -82,8 +82,7 @@ impl DirectRead for EngineDevice {
             static HITS: RefCell<Vec<HitPiece>> = const { RefCell::new(Vec::new()) };
         }
         pieces.clear();
-        HITS.with(|hits| {
-            let hits = &mut *hits.borrow_mut();
+        HITS.with_borrow_mut(|hits| {
             let plan = self.0.plan_hits(lba * LOGICAL, u64::from(blocks) * LOGICAL, hits)?;
             pieces.extend(hits.iter().map(|h| Piece { file_off: h.dev_off, at: h.at, len: h.len }));
             Some(Ticket(Box::new(plan)))
@@ -91,9 +90,7 @@ impl DirectRead for EngineDevice {
     }
 
     fn finish(&self, ticket: Ticket, end: ReadEnd) {
-        let Ok(plan) = ticket.0.downcast::<HitPlan>() else {
-            unreachable!("a ticket that plan did not hand out");
-        };
+        let plan = ticket.0.downcast::<HitPlan>().expect("a ticket that plan did not hand out");
         let end = match end {
             ReadEnd::Read => HitEnd::Read,
             ReadEnd::Failed(e) => HitEnd::Failed(e),

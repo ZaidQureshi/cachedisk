@@ -1,25 +1,28 @@
-//! A sparse in-memory block device, used by `cachedisk ram-target` and in tests.
-
 use iscsi_target::BlockDevice;
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
-const CHUNK_SHIFT: u32 = 20;
-const CHUNK: usize = 1 << CHUNK_SHIFT;
+const CHUNK: usize = 1 << 20;
 
-/// Memory is allocated in 1 MiB chunks on first write; unwritten and
-/// unmapped ranges read as zeros. It can grow, as a zvol made bigger on the
-/// NAS does, up to the room it was made with.
+/// `None` reads as zeros.
+type Chunk = Option<Box<[u8]>>;
+
+/// A disk in memory, which a chunk takes when it is first written. It can grow, as a volume on a NAS does,
+/// up to the room it was made with.
 pub struct RamDisk {
     block_size: u32,
     physical_exponent: u8,
     num_blocks: AtomicU64,
-    chunks: Vec<RwLock<Option<Box<[u8]>>>>,
+    chunks: Vec<RwLock<Chunk>>,
+}
+
+fn allocated(chunk: &mut Chunk) -> &mut [u8] {
+    chunk.get_or_insert_with(|| vec![0; CHUNK].into())
 }
 
 impl RamDisk {
-    /// A disk of `bytes` that does not grow (for tests).
     #[cfg(test)]
     pub fn new(bytes: u64, block_size: u32, physical_exponent: u8) -> Self {
         RamDisk::with_room(bytes, bytes, block_size, physical_exponent)
@@ -27,64 +30,62 @@ impl RamDisk {
 
     /// A disk of `bytes` that can grow to `room` bytes.
     pub fn with_room(bytes: u64, room: u64, block_size: u32, physical_exponent: u8) -> Self {
-        let num_blocks = bytes / block_size as u64;
-        let n = (room.max(bytes) / block_size as u64 * block_size as u64).div_ceil(CHUNK as u64) as usize;
+        let block = u64::from(block_size);
+        let chunks = (room.max(bytes) / block * block).div_ceil(CHUNK as u64);
         RamDisk {
             block_size,
             physical_exponent,
-            num_blocks: AtomicU64::new(num_blocks),
-            chunks: (0..n).map(|_| RwLock::new(None)).collect(),
+            num_blocks: AtomicU64::new(bytes / block),
+            chunks: (0..chunks).map(|_| RwLock::default()).collect(),
         }
     }
 
-    /// Makes the disk `bytes` big: never smaller, and at most its room.
+    fn bytes(&self) -> u64 {
+        self.num_blocks() * u64::from(self.block_size)
+    }
+
     pub fn grow(&self, bytes: u64) -> Result<(), String> {
-        let blocks = bytes / self.block_size as u64;
-        let now = self.num_blocks.load(Ordering::Acquire);
-        if blocks < now {
-            return Err(format!("the disk is {} bytes; it does not shrink", now * self.block_size as u64));
+        let block = u64::from(self.block_size);
+        let (blocks, now) = (bytes / block, self.bytes());
+        if blocks * block < now {
+            return Err(format!("the disk is {now} bytes; it does not shrink"));
         }
-        if blocks * self.block_size as u64 > (self.chunks.len() * CHUNK) as u64 {
-            return Err(format!("it has room for {} bytes at most", self.chunks.len() * CHUNK));
+        let room = self.chunks.len() * CHUNK;
+        if blocks * block > room as u64 {
+            return Err(format!("it has room for {room} bytes at most"));
         }
         self.num_blocks.store(blocks, Ordering::Release);
         Ok(())
     }
 
-    /// Calls `f(chunk, offset in chunk, range in buffer)` for each piece of a
-    /// byte range.
-    fn split(&self, lba: u64, len: usize, mut f: impl FnMut(usize, usize, std::ops::Range<usize>)) {
-        let mut off = lba * self.block_size as u64;
-        let mut pos = 0usize;
-        while pos < len {
-            let ci = (off >> CHUNK_SHIFT) as usize;
-            let co = (off as usize) & (CHUNK - 1);
-            let n = (CHUNK - co).min(len - pos);
-            f(ci, co, pos..pos + n);
-            pos += n;
-            off += n as u64;
-        }
-    }
-
-    /// Allocates every chunk now and touches each page, so that writes
-    /// during a benchmark don't pay for first-touch page faults.
+    /// Takes the memory of the whole disk now, so that a benchmark's writes don't pay for page faults.
     pub fn prefault(&self) {
-        let bytes = self.num_blocks() * self.block_size as u64;
-        for c in &self.chunks[..bytes.div_ceil(CHUNK as u64) as usize] {
-            let mut g = c.write().unwrap();
-            let chunk = g.get_or_insert_with(|| vec![0u8; CHUNK].into_boxed_slice());
-            for page in chunk.chunks_mut(4096) {
+        for chunk in &self.chunks[..self.bytes().div_ceil(CHUNK as u64) as usize] {
+            for page in allocated(&mut chunk.write().unwrap()).chunks_mut(4096) {
                 page[0] = std::hint::black_box(0);
             }
         }
     }
 
-    fn check(&self, lba: u64, bytes: usize) -> io::Result<()> {
-        let blocks = (bytes / self.block_size as usize) as u64;
-        if bytes % self.block_size as usize != 0 || lba.checked_add(blocks).map_or(true, |e| e > self.num_blocks()) {
+    /// The chunks that hold a request's bytes, each with the place in the chunk and the range in the request.
+    fn pieces(
+        &self,
+        lba: u64,
+        bytes: usize,
+    ) -> io::Result<impl Iterator<Item = (&RwLock<Chunk>, usize, Range<usize>)> + '_> {
+        let block = self.block_size as usize;
+        let end = lba.checked_add((bytes / block) as u64);
+        if bytes % block != 0 || !end.is_some_and(|e| e <= self.num_blocks()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "request outside the disk"));
         }
-        Ok(())
+        let mut done = 0;
+        Ok(std::iter::from_fn(move || {
+            let off = lba * block as u64 + done as u64;
+            let at = off as usize % CHUNK;
+            let piece = done..bytes.min(done + CHUNK - at);
+            done = piece.end;
+            (!piece.is_empty()).then(|| (&self.chunks[(off / CHUNK as u64) as usize], at, piece))
+        }))
     }
 }
 
@@ -102,24 +103,20 @@ impl BlockDevice for RamDisk {
     }
 
     fn read(&self, lba: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.check(lba, buf.len())?;
-        self.split(lba, buf.len(), |ci, co, r| {
-            let g = self.chunks[ci].read().unwrap();
-            match g.as_deref() {
-                Some(c) => buf[r.clone()].copy_from_slice(&c[co..co + r.len()]),
-                None => buf[r].fill(0),
+        for (chunk, at, piece) in self.pieces(lba, buf.len())? {
+            let to = &mut buf[piece];
+            match &*chunk.read().unwrap() {
+                Some(c) => to.copy_from_slice(&c[at..at + to.len()]),
+                None => to.fill(0),
             }
-        });
+        }
         Ok(())
     }
 
     fn write(&self, lba: u64, buf: &[u8], _fua: bool) -> io::Result<()> {
-        self.check(lba, buf.len())?;
-        self.split(lba, buf.len(), |ci, co, r| {
-            let mut g = self.chunks[ci].write().unwrap();
-            let c = g.get_or_insert_with(|| vec![0u8; CHUNK].into_boxed_slice());
-            c[co..co + r.len()].copy_from_slice(&buf[r]);
-        });
+        for (chunk, at, piece) in self.pieces(lba, buf.len())? {
+            allocated(&mut chunk.write().unwrap())[at..at + piece.len()].copy_from_slice(&buf[piece]);
+        }
         Ok(())
     }
 
@@ -128,16 +125,14 @@ impl BlockDevice for RamDisk {
     }
 
     fn unmap(&self, lba: u64, blocks: u64) -> io::Result<()> {
-        let bytes = blocks as usize * self.block_size as usize;
-        self.check(lba, bytes)?;
-        self.split(lba, bytes, |ci, co, r| {
-            let mut g = self.chunks[ci].write().unwrap();
-            if co == 0 && r.len() == CHUNK {
-                *g = None;
-            } else if let Some(c) = g.as_deref_mut() {
-                c[co..co + r.len()].fill(0);
+        for (chunk, at, piece) in self.pieces(lba, blocks as usize * self.block_size as usize)? {
+            let mut chunk = chunk.write().unwrap();
+            if piece.len() == CHUNK {
+                *chunk = None;
+            } else if let Some(c) = &mut *chunk {
+                c[at..at + piece.len()].fill(0);
             }
-        });
+        }
         Ok(())
     }
 

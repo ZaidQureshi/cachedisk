@@ -17,113 +17,108 @@
 use cachedisk_engine::align::AlignedBuf;
 use iscsi_target::pdu::write_all_vectored;
 use std::io::{self, IoSlice};
+use std::mem::take;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-/// Replies, in bytes, that may wait for the sending thread; a thread with
-/// another reply waits for room.
+/// Bytes of replies in the queue, past which a thread with another one waits.
 pub(crate) const MAX_QUEUED: usize = 8 << 20;
 
-/// The most data a reply may carry and still be handed to the sending
-/// thread; a larger one is sent by its own thread.
+/// The most data of a small reply.
 pub(crate) const MAX_HANDED_OVER: usize = 64 << 10;
 
 const ZEROS: [u8; 4] = [0; 4];
 
-/// What a reply starts with.
 enum Head {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Short([u8; 16]),
     Long(Vec<u8>),
 }
 
-/// One reply: a head, and optionally data followed by up to 3 zero bytes.
 pub(crate) struct Reply {
     head: Head,
     data: Option<AlignedBuf>,
+    /// Zero bytes after the data.
     pad: usize,
-    /// Counted by [`Done::replied`] once sent (or dropped).
     counted: bool,
 }
 
 impl Reply {
-    /// A reply whose head is 16 bytes (NBD's simple reply).
+    fn new(head: Head) -> Reply {
+        Reply { head, data: None, pad: 0, counted: true }
+    }
+
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn short(head: [u8; 16]) -> Reply {
-        Reply { head: Head::Short(head), data: None, pad: 0, counted: true }
+        Reply::new(Head::Short(head))
     }
 
     pub(crate) fn long(head: Vec<u8>) -> Reply {
-        Reply { head: Head::Long(head), data: None, pad: 0, counted: true }
+        Reply::new(Head::Long(head))
     }
 
-    /// The data after the head, and `pad` (0 to 3) zero bytes after it.
-    pub(crate) fn with_data(mut self, data: AlignedBuf, pad: usize) -> Reply {
+    /// `pad`: how many zero bytes follow the data, at most 3.
+    pub(crate) fn with_data(self, data: AlignedBuf, pad: usize) -> Reply {
         assert!(pad < ZEROS.len(), "pad of {pad} bytes");
-        self.data = Some(data);
-        self.pad = pad;
-        self
+        Reply { data: Some(data), pad, ..self }
     }
 
-    /// Not counted by [`Done::replied`].
-    pub(crate) fn uncounted(mut self) -> Reply {
-        self.counted = false;
-        self
+    /// Leaves the reply out of [`Done::replied`].
+    pub(crate) fn uncounted(self) -> Reply {
+        Reply { counted: false, ..self }
     }
 
-    fn head(&self) -> &[u8] {
-        match &self.head {
-            Head::Short(h) => h,
+    fn parts(&self) -> [&[u8]; 3] {
+        let head = match &self.head {
+            Head::Short(h) => &h[..],
             Head::Long(h) => h,
-        }
-    }
-
-    fn data_len(&self) -> usize {
-        self.data.as_ref().map_or(0, |d| d.len())
-    }
-
-    fn len(&self) -> usize {
-        self.head().len() + self.data_len() + self.pad
+        };
+        [head, self.data.as_deref().unwrap_or_default(), &ZEROS[..self.pad]]
     }
 }
 
-/// What the server learns of replies that are done with.
+/// Learns of replies that were sent, or dropped because the connection failed.
 pub(crate) trait Done: Send + Sync {
-    /// `n` counted replies were sent, or dropped because the connection
-    /// failed.
     fn replied(&self, n: usize);
-    /// A reply's data buffer, no longer needed.
+    /// Takes back the buffer of a reply's data.
     fn recycle(&self, buf: AlignedBuf);
 }
 
+#[derive(Default)]
 struct State {
     queue: Vec<Reply>,
     queued_bytes: usize,
     sending: bool,
-    /// Threads with a large reply waiting for their turn to send.
+    /// Threads with a large reply that wait for their turn.
     waiting: usize,
-    /// The sending thread has handed its turn to one of those (`sending`
-    /// stays set, so that small replies keep queueing meanwhile).
+    /// The turn is free for one of them. `sending` stays set, so that small replies still queue.
     handed: bool,
-    /// The error that ended the connection, once one has.
+    /// Set for good by the first error.
     failed: Option<(io::ErrorKind, String)>,
 }
 
-/// The sending side of one connection.
+impl State {
+    fn take_queue(&mut self) -> Vec<Reply> {
+        self.queued_bytes = 0;
+        take(&mut self.queue)
+    }
+
+    fn fail(&mut self, e: &io::Error) {
+        self.failed = Some((e.kind(), e.to_string()));
+    }
+}
+
 pub(crate) struct Outbox {
     sock: UnixStream,
     batching: bool,
     max_queued: usize,
     st: Mutex<State>,
-    /// Signalled when the sending thread takes the queue.
+    /// The queue was taken.
     room: Condvar,
-    /// Signalled, for one of them, when the sending thread hands its turn
-    /// to the threads with a large reply.
+    /// `handed` was set.
     turn: Condvar,
     done: Arc<dyn Done>,
-    /// Replies sent, and the send rounds they took (one vectored call each,
-    /// unless the socket took a round in pieces).
     replies: AtomicU64,
     rounds: AtomicU64,
 }
@@ -134,14 +129,7 @@ impl Outbox {
             sock,
             batching,
             max_queued: MAX_QUEUED,
-            st: Mutex::new(State {
-                queue: Vec::new(),
-                queued_bytes: 0,
-                sending: false,
-                waiting: 0,
-                handed: false,
-                failed: None,
-            }),
+            st: Mutex::default(),
             room: Condvar::new(),
             turn: Condvar::new(),
             done,
@@ -154,188 +142,129 @@ impl Outbox {
         self.st.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Replies sent so far, and the send rounds they took.
+    /// Replies so far, and the rounds they were sent in: one call each, unless the socket took less.
     pub(crate) fn counts(&self) -> (u64, u64) {
         (self.replies.load(Relaxed), self.rounds.load(Relaxed))
     }
 
-    /// Sends a reply, or queues it for the thread sending now. An error
-    /// means the connection failed (now, or for an earlier reply): the
-    /// caller ends it. A queued reply that fails later is dropped.
+    /// Sends or queues a reply. An error means that the connection has failed, maybe earlier, and the caller
+    /// has to end it. A queued reply is dropped when the connection fails.
     pub(crate) fn send(&self, r: Reply) -> io::Result<()> {
         let mut st = self.lock();
-        if let Some(e) = &st.failed {
-            let e = io::Error::new(e.0, e.1.clone());
-            drop(st);
-            self.finish(vec![r]);
-            return Err(e);
-        }
-        if !self.batching {
-            // Each in turn, holding the lock while sending.
-            let batch = vec![r];
-            let res = self.write(&batch);
-            if let Err(e) = &res {
-                st.failed = Some((e.kind(), e.to_string()));
-            }
-            drop(st);
-            self.finish(batch);
-            return res;
-        }
-        if st.sending && r.data_len() > MAX_HANDED_OVER {
-            // A large reply: this thread sends it once the sending thread
-            // hands over, with whatever is queued by then.
-            st.waiting += 1;
-            while !st.handed && st.failed.is_none() {
-                st = self.turn.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
-            st.waiting -= 1;
-            if let Some(e) = &st.failed {
-                let e = io::Error::new(e.0, e.1.clone());
-                drop(st);
-                self.finish(vec![r]);
-                return Err(e);
-            }
-            st.handed = false;
-            let mut batch = std::mem::take(&mut st.queue);
-            st.queued_bytes = 0;
-            drop(st);
-            self.room.notify_all();
-            batch.push(r);
-            return self.send_rounds(batch);
-        }
-        if st.sending {
-            let len = r.len();
-            // Room for it, unless the queue is empty: a reply larger than
-            // the limit still goes.
-            while st.sending && st.failed.is_none() && !st.queue.is_empty() && st.queued_bytes + len > self.max_queued {
-                st = self.room.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
-            if let Some(e) = &st.failed {
-                let e = io::Error::new(e.0, e.1.clone());
-                drop(st);
-                self.finish(vec![r]);
-                return Err(e);
-            }
-            if st.sending {
-                st.queued_bytes += len;
-                st.queue.push(r);
-                return Ok(());
+        if self.batching && st.sending {
+            let [head, data, pad] = r.parts().map(<[u8]>::len);
+            if data > MAX_HANDED_OVER {
+                st.waiting += 1;
+                let not_yet = |st: &mut State| !st.handed && st.failed.is_none();
+                st = self.turn.wait_while(st, not_yet).unwrap_or_else(|e| e.into_inner());
+                st.waiting -= 1;
+                if st.failed.is_none() {
+                    st.handed = false;
+                    let mut batch = st.take_queue();
+                    drop(st);
+                    self.room.notify_all();
+                    batch.push(r);
+                    return self.send_rounds(batch);
+                }
+            } else {
+                let len = head + data + pad;
+                // An empty queue takes a reply of any size.
+                let full =
+                    |st: &mut State| st.sending && !st.queue.is_empty() && st.queued_bytes + len > self.max_queued;
+                st = self.room.wait_while(st, full).unwrap_or_else(|e| e.into_inner());
+                if st.sending {
+                    st.queued_bytes += len;
+                    st.queue.push(r);
+                    return Ok(());
+                }
             }
         }
-        st.sending = true;
-        drop(st);
-        self.send_rounds(vec![r])
+        self.send_now(st, vec![r])
     }
 
-    /// Sends several replies that one thread has at once (the direct reads
-    /// that one look at the io_uring found ended): in one call when nobody
-    /// is sending, as the sending thread; otherwise each as [`Outbox::send`]
-    /// would. An error is the first one met; every reply is dealt with
-    /// either way, as `send` deals with one.
+    /// [`Outbox::send`] for the replies that one thread has at once: together if nobody is sending. Every reply
+    /// is dealt with, and the first error returned.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub(crate) fn send_all(&self, mut rs: Vec<Reply>) -> io::Result<()> {
-        if rs.len() <= 1 {
-            return rs.pop().map_or(Ok(()), |r| self.send(r));
-        }
-        let mut st = self.lock();
-        if st.failed.is_none() && !st.sending {
-            if !self.batching {
-                // Together, holding the lock while sending, as each in turn.
-                let res = self.write(&rs);
-                if let Err(e) = &res {
-                    st.failed = Some((e.kind(), e.to_string()));
-                }
-                drop(st);
-                self.finish(rs);
-                return res;
-            }
-            st.sending = true;
-            drop(st);
-            return self.send_rounds(rs);
+    pub(crate) fn send_all(&self, rs: Vec<Reply>) -> io::Result<()> {
+        let st = self.lock();
+        if !st.sending && !rs.is_empty() {
+            return self.send_now(st, rs);
         }
         drop(st);
         let mut res = Ok(());
         for r in rs {
-            if let Err(e) = self.send(r) {
-                if res.is_ok() {
-                    res = Err(e);
-                }
-            }
+            let sent = self.send(r);
+            res = res.and(sent);
         }
         res
     }
 
-    /// As the sending thread: sends `batch`, then whatever was queued
-    /// meanwhile, until the queue is empty or a thread with a large reply
-    /// waits for its turn.
+    /// While no other thread is sending.
+    fn send_now(&self, mut st: MutexGuard<'_, State>, batch: Vec<Reply>) -> io::Result<()> {
+        let failed = st.failed.as_ref().map(|(kind, e)| io::Error::new(*kind, e.clone()));
+        if self.batching && failed.is_none() {
+            st.sending = true;
+            drop(st);
+            return self.send_rounds(batch);
+        }
+        // Without batching the lock keeps the others out meanwhile.
+        let res = failed.map_or_else(|| self.write(&batch).inspect_err(|e| st.fail(e)), Err);
+        drop(st);
+        self.finish(batch);
+        res
+    }
+
+    /// As the sending thread: sends `batch`, then what was queued meanwhile, until nothing is or a thread with a
+    /// large reply waits.
     fn send_rounds(&self, mut batch: Vec<Reply>) -> io::Result<()> {
         loop {
             let res = self.write(&batch);
-            // The next thread's turn starts before this one hands its
-            // buffers back.
-            let sent = std::mem::take(&mut batch);
+            // Below, the next turn starts before this thread hands its buffers back.
             let mut st = self.lock();
             if let Err(e) = res {
-                st.failed = Some((e.kind(), e.to_string()));
-                st.sending = false;
-                st.handed = false;
-                st.queued_bytes = 0;
-                let dropped = std::mem::take(&mut st.queue);
+                st.fail(&e);
+                (st.sending, st.handed) = (false, false);
+                batch.append(&mut st.take_queue());
                 drop(st);
                 self.room.notify_all();
                 self.turn.notify_all();
-                self.finish(sent);
-                self.finish(dropped);
+                self.finish(batch);
                 return Err(e);
             }
             if st.waiting > 0 {
-                // Only one can take the turn: waking them all made each
-                // large reply cost a wake-up of every thread waiting.
                 st.handed = true;
                 drop(st);
+                // Only one can take the turn: waking them all made large replies slow.
                 self.turn.notify_one();
-                self.finish(sent);
+                self.finish(batch);
                 return Ok(());
             }
-            if st.queue.is_empty() {
-                st.sending = false;
-                drop(st);
-                self.finish(sent);
-                return Ok(());
-            }
-            batch = std::mem::take(&mut st.queue);
-            st.queued_bytes = 0;
+            let next = st.take_queue();
+            st.sending = !next.is_empty();
             drop(st);
+            if next.is_empty() {
+                self.finish(batch);
+                return Ok(());
+            }
             self.room.notify_all();
-            self.finish(sent);
+            self.finish(std::mem::replace(&mut batch, next));
         }
     }
 
     fn write(&self, batch: &[Reply]) -> io::Result<()> {
         let mut parts = Vec::with_capacity(batch.len() * 3);
         for r in batch {
-            parts.push(IoSlice::new(r.head()));
-            if let Some(d) = r.data.as_ref().filter(|d| !d.is_empty()) {
-                parts.push(IoSlice::new(d));
-            }
-            if r.pad > 0 {
-                parts.push(IoSlice::new(&ZEROS[..r.pad]));
-            }
+            parts.extend(r.parts().into_iter().filter(|p| !p.is_empty()).map(IoSlice::new));
         }
         self.rounds.fetch_add(1, Relaxed);
-        let mut w = &self.sock;
-        write_all_vectored(&mut w, &mut parts)
+        write_all_vectored(&mut &self.sock, &mut parts)
     }
 
-    /// Hands the replies' buffers back and counts them.
     fn finish(&self, batch: Vec<Reply>) {
-        let mut counted = 0;
         self.replies.fetch_add(batch.len() as u64, Relaxed);
-        for r in batch {
-            counted += r.counted as usize;
-            if let Some(d) = r.data {
-                self.done.recycle(d);
-            }
+        let counted = batch.iter().filter(|r| r.counted).count();
+        for data in batch.into_iter().filter_map(|r| r.data) {
+            self.done.recycle(data);
         }
         if counted > 0 {
             self.done.replied(counted);
@@ -343,35 +272,32 @@ impl Outbox {
     }
 }
 
-/// Sets a socket's send buffer to `bytes`, above the system's limit when
-/// the process may (SO_SNDBUFFORCE, CAP_NET_ADMIN), else as far as the
-/// limit allows; returns the size the kernel set (it doubles what it is
-/// given, for its own bookkeeping).
+/// Goes above the system's limit if the process may (CAP_NET_ADMIN). Returns the size the kernel set, which is
+/// twice what it was given, for its own bookkeeping.
 #[cfg(target_os = "linux")]
 pub(crate) fn set_send_buffer(sock: &UnixStream, bytes: usize) -> io::Result<usize> {
+    use std::ffi::c_void;
     use std::os::fd::AsRawFd;
     extern "C" {
-        fn setsockopt(fd: i32, level: i32, name: i32, value: *const std::ffi::c_void, len: u32) -> i32;
-        fn getsockopt(fd: i32, level: i32, name: i32, value: *mut std::ffi::c_void, len: *mut u32) -> i32;
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const c_void, len: u32) -> i32;
+        fn getsockopt(fd: i32, level: i32, name: i32, value: *mut c_void, len: *mut u32) -> i32;
     }
     const SOL_SOCKET: i32 = 1;
     const SO_SNDBUF: i32 = 7;
     const SO_SNDBUFFORCE: i32 = 32;
     let fd = sock.as_raw_fd();
-    let v = bytes.min(i32::MAX as usize / 2) as i32;
-    // SAFETY: an open descriptor and a pointer to an int of the length
-    // given.
-    let set = |name| unsafe { setsockopt(fd, SOL_SOCKET, name, (&v as *const i32).cast(), 4) };
-    if set(SO_SNDBUFFORCE) != 0 && set(SO_SNDBUF) != 0 {
+    let wanted = bytes.min(i32::MAX as usize / 2) as i32;
+    let (mut size, mut len) = (0i32, 4);
+    // SAFETY: an open socket, and pointers to an integer of the length given.
+    let ok = unsafe {
+        let set = |name| setsockopt(fd, SOL_SOCKET, name, std::ptr::from_ref(&wanted).cast(), 4) == 0;
+        (set(SO_SNDBUFFORCE) || set(SO_SNDBUF))
+            && getsockopt(fd, SOL_SOCKET, SO_SNDBUF, std::ptr::from_mut(&mut size).cast(), &mut len) == 0
+    };
+    if !ok {
         return Err(io::Error::last_os_error());
     }
-    let mut got = 0i32;
-    let mut len = 4u32;
-    // SAFETY: as above, with room for the int and its length.
-    if unsafe { getsockopt(fd, SOL_SOCKET, SO_SNDBUF, (&mut got as *mut i32).cast(), &mut len) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(got.max(0) as usize)
+    Ok(size.max(0) as usize)
 }
 
 #[cfg(test)]

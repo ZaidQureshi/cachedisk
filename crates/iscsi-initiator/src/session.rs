@@ -14,56 +14,51 @@
 //! `ping_timeout`, or a command for `command_timeout`.
 
 use iscsi_target::pdu::{self, op, Bhs, PduReader, RESERVED_TAG};
+use iscsi_target::scsi::{be16, be32};
 use iscsi_target::{chap, text};
 use std::collections::HashMap;
 use std::fmt;
-use std::io;
+use std::io::{self, Read};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// What to log in to, as whom, and how long to wait for things.
 #[derive(Clone)]
 pub struct LoginOptions {
-    /// `host`, `host:port`, `[v6]:port` or a bare IPv6 address; the port
-    /// defaults to 3260.
+    /// `host`, `host:port`, `[v6]:port` or a bare IPv6 address; the port defaults to 3260.
     pub portal: String,
     pub target: String,
-    /// Our iSCSI name. A target that admits only known initiators answers
-    /// "target not found" or "authorization failure" to any other.
+    /// Our iSCSI name. Targets that admit only known initiators refuse any other.
     pub initiator: String,
-    /// The initiator session ID. A login with the ISID of a live session of
-    /// the same initiator name reinstates it: the target ends the old one.
+    /// A login with the ISID of a live session of the same initiator makes the target end that one.
     pub isid: [u8; 6],
-    /// One-way CHAP: our CHAP name and the target's secret for it.
     pub chap: Option<(String, Vec<u8>)>,
     pub lun: u16,
-    /// Our MaxRecvDataSegmentLength: the largest Data-In segment we take.
     pub max_recv: u32,
     pub max_burst: u32,
     pub first_burst: u32,
-    /// Limit for the TCP connect and for each login exchange.
+    /// For the TCP connect, and for each login exchange.
     pub login_timeout: Duration,
     /// A command with no answer for this long ends the connection.
     pub command_timeout: Duration,
-    /// Commands that have waited this long on a connection that brought
-    /// nothing in make the watchdog ping the target...
+    /// The watchdog pings when commands have waited this long and nothing came in...
     pub ping_after: Duration,
-    /// ...and a ping with no answer for this long ends the connection.
+    /// ...and ends the connection when the ping has no answer for this long.
     pub ping_timeout: Duration,
 }
 
+/// Leaves the CHAP secret out.
 impl fmt::Debug for LoginOptions {
-    // By hand, so that the CHAP secret never reaches a log.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let isid: String = self.isid.iter().map(|b| format!("{b:02x}")).collect();
         f.debug_struct("LoginOptions")
             .field("portal", &self.portal)
             .field("target", &self.target)
             .field("initiator", &self.initiator)
-            .field("isid", &format_isid(&self.isid))
+            .field("isid", &isid)
             .field("chap_user", &self.chap.as_ref().map(|c| &c.0))
             .field("lun", &self.lun)
             .finish_non_exhaustive()
@@ -71,9 +66,8 @@ impl fmt::Debug for LoginOptions {
 }
 
 impl LoginOptions {
-    /// Options with a random ISID and the usual limits: 256 KiB Data-In
-    /// segments, 1 MiB bursts, 10 s to log in, 90 s per command, a ping
-    /// after 5 quiet seconds that must be answered within 10.
+    /// Options with a random ISID and the usual limits: 256 KiB Data-In segments, 1 MiB bursts, 10 s to log
+    /// in, 90 s per command, a ping after 5 quiet seconds that must be answered within 10.
     pub fn new(portal: impl Into<String>, target: impl Into<String>, initiator: impl Into<String>) -> LoginOptions {
         LoginOptions {
             portal: portal.into(),
@@ -93,36 +87,28 @@ impl LoginOptions {
     }
 }
 
-/// A random-format ISID (RFC 7143, 10.12.5, type 10b): 24 random bits and a
-/// 16-bit qualifier, here random too.
 pub fn random_isid() -> [u8; 6] {
-    let mut r = [0u8; 5];
-    let _ = iscsi_target::random::fill(&mut r);
-    isid_from_seed(&r)
+    let mut seed = [0; 5];
+    let _ = iscsi_target::random::fill(&mut seed);
+    isid_from_seed(&seed)
 }
 
-/// The random-format ISID made from the first five bytes of `seed`, such as
-/// a random ID the caller keeps for the life of its volume, so that every
-/// login of that caller reinstates its previous session.
+/// The random-format ISID (RFC 7143, 10.12.5, type 10b) of the first five bytes of `seed`, such as an ID
+/// the caller keeps for the life of its volume, so that every login replaces its previous session.
 pub fn isid_from_seed(seed: &[u8]) -> [u8; 6] {
-    let mut isid = [0x80u8, 0, 0, 0, 0, 0];
-    for (i, b) in seed.iter().take(5).enumerate() {
-        isid[i + 1] = *b;
+    let mut isid = [0x80, 0, 0, 0, 0, 0];
+    for (to, from) in isid[1..].iter_mut().zip(seed) {
+        *to = *from;
     }
     isid
 }
 
-fn format_isid(isid: &[u8; 6]) -> String {
-    isid.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The operational values the login settled on.
 #[derive(Clone, Debug, Default)]
 pub struct Negotiated {
     pub tsih: u16,
     /// "CHAP" or "None".
     pub auth: String,
-    /// The target's MaxRecvDataSegmentLength: our largest data segment.
+    /// The target's MaxRecvDataSegmentLength.
     pub target_max_recv: u32,
     pub first_burst: u32,
     pub max_burst: u32,
@@ -130,20 +116,17 @@ pub struct Negotiated {
     pub initial_r2t: bool,
     pub max_outstanding_r2t: u32,
     pub target_alias: Option<String>,
-    /// Every key the target sent, in order (no secrets: CHAP_C and CHAP_I
-    /// are a challenge).
+    /// Every key the target sent, in order. None is a secret.
     pub target_keys: Vec<(String, String)>,
     pub login_time: Duration,
-    /// MaxCmdSN - ExpCmdSN + 1 after login: commands we may have in flight.
-    /// The target widens it as commands complete.
+    /// How many commands could be in flight after login; the target widens this later.
     pub cmd_window: u32,
 }
 
 #[derive(Debug)]
 pub enum LoginError {
-    /// Connecting, or a login exchange, failed or timed out.
     Io(io::Error),
-    /// The target answered with a non-zero status class (RFC 7143, 11.13.5).
+    /// The target answered with this status (RFC 7143, 11.13.5).
     Refused {
         class: u8,
         detail: u8,
@@ -152,14 +135,8 @@ pub enum LoginError {
 }
 
 impl LoginError {
-    /// Whether trying again later may work: the network or the target was
-    /// not ready, as opposed to a setting that is wrong.
     pub fn is_transient(&self) -> bool {
-        match self {
-            LoginError::Io(_) => true,
-            LoginError::Refused { class, .. } => *class == 3 || *class == 1,
-            LoginError::Protocol(_) => false,
-        }
+        matches!(self, LoginError::Io(_) | LoginError::Refused { class: 1 | 3, .. })
     }
 }
 
@@ -167,11 +144,10 @@ impl fmt::Display for LoginError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LoginError::Io(e) => write!(f, "{e}"),
-            LoginError::Refused { class, detail } => write!(
-                f,
-                "the target refused the login: {} (status {class:#04x}{detail:02x})",
-                login_status(*class, *detail)
-            ),
+            LoginError::Refused { class, detail } => {
+                let meaning = login_status(*class, *detail);
+                write!(f, "the target refused the login: {meaning} (status {class:#04x}{detail:02x})")
+            }
             LoginError::Protocol(m) => write!(f, "login protocol error: {m}"),
         }
     }
@@ -185,7 +161,10 @@ impl From<io::Error> for LoginError {
     }
 }
 
-/// The meaning of a login status (RFC 7143, 11.13.5).
+fn protocol<T>(what: impl Into<String>) -> Result<T, LoginError> {
+    Err(LoginError::Protocol(what.into()))
+}
+
 pub fn login_status(class: u8, detail: u8) -> &'static str {
     match (class, detail) {
         (1, 1) => "target moved temporarily",
@@ -209,40 +188,32 @@ pub fn login_status(class: u8, detail: u8) -> &'static str {
     }
 }
 
-/// How a command ended at the target.
 #[derive(Clone, Debug, Default)]
 pub struct Completion {
-    /// iSCSI response code: 0 means the target completed the command.
+    /// iSCSI response: 0 if the target completed the command.
     pub response: u8,
-    /// SCSI status: 0 GOOD, 2 CHECK CONDITION, 8 BUSY, 0x18 RESERVATION
-    /// CONFLICT, 0x28 TASK SET FULL.
     pub status: u8,
-    /// Sense data, for CHECK CONDITION.
     pub sense: Vec<u8>,
-    /// Data-In, for reads.
     pub data: Vec<u8>,
-    /// Bytes the target did not transfer (underflow, positive) or could not
-    /// (overflow, negative).
+    /// Bytes the target did not transfer (underflow), or, negative, could not (overflow).
     pub residual: i64,
 }
 
-/// Direction and data of a command.
 pub enum Dir {
     None,
-    /// Expected Data-In length.
+    /// The expected length in bytes.
     Read(usize),
     Write(Arc<Vec<u8>>),
 }
 
-/// Why a command has no completion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandError {
-    /// The connection ended before the answer came: the command may or may
-    /// not have run. Log in again with the same ISID to be sure it is over.
+    /// The connection ended, and the command may or may not have run. After a login with the same ISID it
+    /// is over.
     Closed(String),
-    /// No answer within the command timeout; the connection was ended.
+    /// No answer in time; the connection was ended.
     TimedOut(Duration),
-    /// The target rejected the PDU (RFC 7143, 11.17.1 reason code).
+    /// With the reason of RFC 7143, 11.17.1.
     Rejected(u8),
 }
 
@@ -279,63 +250,33 @@ impl AsyncEvent {
     }
 }
 
-/// Counters a caller or a test can read.
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub commands: u64,
     pub r2ts: u64,
     pub data_out_pdus: u64,
-    /// NOP-Ins the target sent unasked (its keep-alive pings).
+    /// NOP-Ins the target sent unasked.
     pub target_pings: u64,
-    /// Pings the watchdog sent.
     pub pings: u64,
     pub async_events: Vec<AsyncEvent>,
     pub rejects: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Command,
-    /// A NOP-Out ping, or a logout: does not count as a waiting command.
-    Control,
-}
+type Answer = Result<Completion, CommandError>;
 
 struct Task {
-    kind: Kind,
-    /// Read buffer, filled by Data-In.
+    /// A SCSI command, not a ping or a logout.
+    command: bool,
+    /// Filled by Data-In.
     buf: Mutex<Vec<u8>>,
     write: Option<Arc<Vec<u8>>>,
-    done: Mutex<Option<Result<Completion, CommandError>>>,
-    cv: Condvar,
+    done: SyncSender<Answer>,
 }
 
 impl Task {
-    fn new(kind: Kind, read_len: usize, write: Option<Arc<Vec<u8>>>) -> Arc<Task> {
-        Arc::new(Task { kind, buf: Mutex::new(vec![0u8; read_len]), write, done: Mutex::new(None), cv: Condvar::new() })
-    }
-
-    fn finish(&self, r: Result<Completion, CommandError>) {
-        let mut d = lock(&self.done);
-        if d.is_none() {
-            *d = Some(r);
-            self.cv.notify_all();
-        }
-    }
-
-    /// The result, or `None` after `timeout`.
-    fn wait(&self, timeout: Duration) -> Option<Result<Completion, CommandError>> {
-        let deadline = Instant::now() + timeout;
-        let mut d = lock(&self.done);
-        loop {
-            if let Some(r) = d.take() {
-                return Some(r);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            d = self.cv.wait_timeout(d, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
-        }
+    fn new(command: bool, read_len: usize, write: Option<Arc<Vec<u8>>>) -> (Arc<Task>, Receiver<Answer>) {
+        let (done, answer) = mpsc::sync_channel(1);
+        (Arc::new(Task { command, buf: Mutex::new(vec![0; read_len]), write, done }), answer)
     }
 }
 
@@ -345,114 +286,96 @@ struct State {
     max_cmd_sn: u32,
     next_itt: u32,
     tasks: HashMap<u32, Arc<Task>>,
-    /// Tasks of kind `Command` in `tasks`.
     commands: usize,
-    /// When `commands` last went from 0 to 1.
+    /// When `commands` last rose from 0.
     busy_since: Instant,
-    /// The watchdog's ping that has not been answered yet.
+    /// The watchdog's unanswered ping, and when it was sent.
     ping: Option<(u32, Instant)>,
     closed: Option<String>,
 }
 
 impl State {
-    fn new_itt(&mut self) -> u32 {
-        let mut itt = self.next_itt;
-        while itt == RESERVED_TAG || self.tasks.contains_key(&itt) {
-            itt = itt.wrapping_add(1);
+    fn check_open(&self) -> Result<(), CommandError> {
+        match &self.closed {
+            Some(why) => Err(CommandError::Closed(why.clone())),
+            None => Ok(()),
         }
-        self.next_itt = itt.wrapping_add(1);
-        itt
     }
 
-    fn insert(&mut self, itt: u32, t: Arc<Task>) {
-        if t.kind == Kind::Command {
+    fn insert(&mut self, t: Arc<Task>) -> u32 {
+        while self.next_itt == RESERVED_TAG || self.tasks.contains_key(&self.next_itt) {
+            self.next_itt = self.next_itt.wrapping_add(1);
+        }
+        let itt = self.next_itt;
+        self.next_itt = itt.wrapping_add(1);
+        if t.command {
             if self.commands == 0 {
                 self.busy_since = Instant::now();
             }
             self.commands += 1;
         }
         self.tasks.insert(itt, t);
+        itt
     }
 
     fn remove(&mut self, itt: u32) -> Option<Arc<Task>> {
         let t = self.tasks.remove(&itt)?;
-        if t.kind == Kind::Command {
-            self.commands -= 1;
-        }
+        self.commands -= t.command as usize;
         Some(t)
     }
 }
 
-#[allow(clippy::enum_variant_names)]
+/// What the sender writes; it fills in the ExpStatSN.
 enum Out {
-    Cmd { bhs: Bhs, data: Option<Arc<Vec<u8>>>, imm: usize },
-    DataOut { itt: u32, ttt: u32, lun: u64, off: usize, len: usize, data: Arc<Vec<u8>> },
-    Pdu { bhs: Bhs, data: Vec<u8> },
-}
-
-struct Timing {
-    command: Duration,
-    ping_after: Duration,
-    ping_timeout: Duration,
+    /// The header's data length says how much of the data goes with it.
+    Pdu(Bhs, Option<Arc<Vec<u8>>>),
+    /// The Data-Out that this R2T asks for, from the command's data.
+    Solicited(Bhs, Arc<Vec<u8>>),
 }
 
 struct Inner {
     stream: TcpStream,
-    lun: u64,
+    /// Without the CHAP secret, and with a port in the portal.
+    options: LoginOptions,
     neg: Negotiated,
-    timing: Timing,
     started: Instant,
     state: Mutex<State>,
-    /// Signalled when the command window opens and when the connection
-    /// ends (which the watchdog waits for).
+    /// Signalled when the command window opens and when the connection ends.
     window: Condvar,
     exp_stat_sn: AtomicU32,
-    out: Mutex<Option<mpsc::Sender<Out>>>,
+    /// `None` once the connection ended, which ends the sender.
+    out: Mutex<Option<Sender<Out>>>,
     /// When the last PDU came in, in ms since `started`.
     last_rx_ms: AtomicU64,
-    commands: AtomicU64,
-    r2ts: AtomicU64,
-    data_out_pdus: AtomicU64,
-    target_pings: AtomicU64,
-    pings: AtomicU64,
-    rejects: AtomicU64,
-    events: Mutex<Vec<AsyncEvent>>,
+    stats: Mutex<Stats>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Serial number arithmetic (RFC 1982, 32 bits): a < b.
+/// a < b in serial number arithmetic (RFC 1982).
 fn sn_lt(a: u32, b: u32) -> bool {
-    a != b && (b.wrapping_sub(a) as i32) > 0
+    b.wrapping_sub(a) as i32 > 0
 }
 
 fn sn_le(a: u32, b: u32) -> bool {
     a == b || sn_lt(a, b)
 }
 
-/// How a PDU's StatSN field counts (RFC 7143, 11.7.4 and 11.19).
-#[derive(Clone, Copy, PartialEq)]
-enum Stat {
-    /// The PDU carries status: ExpStatSN becomes StatSN + 1.
-    Advance,
-    /// The field holds the next StatSN without using it.
-    Peek,
-    /// The field is reserved.
-    Ignore,
-}
-
 impl Inner {
-    fn update_sn(&self, b: &Bhs, stat: Stat) {
-        match stat {
-            Stat::Advance => self.raise_exp_stat(b.u32_at(24).wrapping_add(1)),
-            Stat::Peek => self.raise_exp_stat(b.u32_at(24)),
-            Stat::Ignore => {}
+    /// Takes in a PDU's sequence numbers. `used`: whether it uses up its StatSN; `None` if the field is
+    /// reserved (RFC 7143, 11.7.4 and 11.19).
+    fn update_sn(&self, b: &Bhs, used: Option<bool>) {
+        if let Some(used) = used {
+            // Only the reader thread raises it.
+            let next = b.u32_at(24).wrapping_add(used as u32);
+            if sn_lt(self.exp_stat_sn.load(Relaxed), next) {
+                self.exp_stat_sn.store(next, Relaxed);
+            }
         }
-        let exp = b.u32_at(28);
-        let max = b.u32_at(32);
-        // MaxCmdSN < ExpCmdSN - 1 means both fields are to be ignored.
+        let (exp, max) = (b.u32_at(28), b.u32_at(32));
+        // Then both are to be ignored.
         if sn_lt(max, exp.wrapping_sub(1)) {
             return;
         }
@@ -466,218 +389,123 @@ impl Inner {
         }
     }
 
-    fn raise_exp_stat(&self, v: u32) {
-        // Only the reader thread raises it.
-        let cur = self.exp_stat_sn.load(Relaxed);
-        if sn_lt(cur, v) {
-            self.exp_stat_sn.store(v, Relaxed);
-        }
-    }
-
     fn task(&self, itt: u32) -> Option<Arc<Task>> {
         lock(&self.state).tasks.get(&itt).cloned()
     }
 
-    fn complete(&self, itt: u32, r: Result<Completion, CommandError>) {
-        let t = lock(&self.state).remove(itt);
-        if let Some(t) = t {
-            t.finish(r);
+    fn complete(&self, itt: u32, answer: Answer) {
+        let task = lock(&self.state).remove(itt);
+        if let Some(t) = task {
+            let _ = t.done.try_send(answer);
         }
     }
 
-    fn send(&self, o: Out) -> Result<(), CommandError> {
-        match lock(&self.out).as_ref() {
-            Some(tx) => tx.send(o).map_err(|_| self.closed_error()),
-            None => Err(self.closed_error()),
+    /// Nothing is lost silently: if the connection has ended, [`Inner::close`] fails the tasks.
+    fn send(&self, o: Out) {
+        if let Some(tx) = &*lock(&self.out) {
+            let _ = tx.send(o);
         }
     }
 
-    fn closed_error(&self) -> CommandError {
-        CommandError::Closed(lock(&self.state).closed.clone().unwrap_or_else(|| "the connection is closed".into()))
-    }
-
-    /// Ends the connection: every waiting command fails with `why`. Only the
-    /// first reason is kept.
-    fn close(&self, why: String) {
-        let tasks: Vec<Arc<Task>> = {
-            let mut st = lock(&self.state);
-            if st.closed.is_none() {
-                st.closed = Some(why);
-            }
-            self.window.notify_all();
-            st.commands = 0;
-            st.ping = None;
-            st.tasks.drain().map(|(_, t)| t).collect()
-        };
-        let why = self.closed_error();
-        for t in tasks {
-            t.finish(Err(why.clone()));
+    /// Ends the connection and fails every task. Only the first reason is kept.
+    fn close(&self, why: impl Into<String>) {
+        let mut st = lock(&self.state);
+        let why = CommandError::Closed(st.closed.get_or_insert_with(|| why.into()).clone());
+        self.window.notify_all();
+        st.commands = 0;
+        st.ping = None;
+        let tasks = std::mem::take(&mut st.tasks);
+        drop(st);
+        for t in tasks.into_values() {
+            let _ = t.done.try_send(Err(why.clone()));
         }
         lock(&self.out).take();
         let _ = self.stream.shutdown(Shutdown::Both);
-    }
-
-    fn header(&self, opcode: u8, itt: u32) -> Bhs {
-        let mut b = Bhs::new(opcode);
-        b.set_lun(self.lun);
-        b.set_itt(itt);
-        b
     }
 
     fn ms_since_start(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
 
-    /// A NOP-Out ping (immediate, so it uses no CmdSN), for task `itt`.
-    fn ping_pdu(&self, itt: u32, cmd_sn: u32) -> Out {
-        let mut b = self.header(op::NOP_OUT, itt);
-        b.0[0] |= 0x40;
-        b.set_flags(0x80);
+    /// Queues a NOP-Out ping. `st` is locked, so that no close comes in between.
+    fn send_ping(&self, st: &mut State, task: Arc<Task>) -> u32 {
+        let itt = st.insert(task);
+        let mut b = immediate(op::NOP_OUT, itt, st.cmd_sn);
+        b.set_lun(lun_field(self.options.lun));
         b.set_u32(20, RESERVED_TAG);
-        b.set_u32(24, cmd_sn);
-        Out::Pdu { bhs: b, data: Vec::new() }
+        self.send(Out::Pdu(b, None));
+        itt
     }
 }
 
-/// A logged-in session. Dropping it ends the connection, with a logout if
-/// [`Session::logout_on_drop`] asked for one.
+/// The header of a request that uses no CmdSN, with the F bit set.
+fn immediate(opcode: u8, itt: u32, cmd_sn: u32) -> Bhs {
+    let mut b = Bhs::new(opcode);
+    b.0[0] |= 0x40;
+    b.set_flags(0x80);
+    b.set_itt(itt);
+    b.set_u32(24, cmd_sn);
+    b
+}
+
+/// A logged-in session. Dropping it ends the connection; see [`Session::logout_on_drop`].
 pub struct Session {
     inner: Arc<Inner>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
-    neg: Negotiated,
-    isid: [u8; 6],
-    portal: String,
-    /// How long a logout at drop may take, in ms; 0: no logout.
+    threads: Vec<JoinHandle<()>>,
+    /// 0: no logout at drop.
     logout_ms: AtomicU64,
 }
 
-/// The 8-byte LUN field for a LUN below 16384 (SAM peripheral or flat
-/// addressing).
+/// The LUN field, in peripheral or, from 256 on, flat addressing (14 bits).
 pub(crate) fn lun_field(lun: u16) -> u64 {
-    if lun < 256 {
-        (lun as u64) << 48
-    } else {
-        ((0x4000 | lun as u64) & 0x7fff) << 48
+    let field = if lun < 256 { lun } else { 0x4000 | lun & 0x3fff };
+    (field as u64) << 48
+}
+
+/// Adds port 3260 where none is given, and brackets to a bare IPv6 address.
+pub fn with_port(p: &str) -> String {
+    let bracketed = p.starts_with('[');
+    match p.matches(':').count() {
+        _ if bracketed && p.contains("]:") => p.to_string(),
+        1 if !bracketed => p.to_string(),
+        2.. if !bracketed => format!("[{p}]:3260"),
+        _ => format!("{p}:3260"),
     }
 }
 
-/// `host:port`, with port 3260 when none is given.
-pub(crate) fn with_port(p: &str) -> String {
-    if p.starts_with('[') {
-        if p.contains("]:") {
-            p.to_string()
-        } else {
-            format!("{p}:3260")
-        }
-    } else if p.matches(':').count() == 1 {
-        p.to_string()
-    } else if p.contains(':') {
-        format!("[{p}]:3260")
-    } else {
-        format!("{p}:3260")
-    }
-}
-
-fn get<'a>(keys: &'a [(String, String)], k: &str) -> Option<&'a str> {
-    keys.iter().rev().find(|(kk, _)| kk == k).map(|(_, v)| v.as_str())
-}
-
-/// The answer to a key the target offers on its own during the operational
-/// stage: accept it (the first choice of a list, or None if it is one),
-/// unless it answers one of `ours`, or is a refusal.
-fn answer_offer(ours: &[(String, String)], k: &str, v: &str) -> Option<(String, String)> {
-    let offered_by_us = ours.iter().any(|(ok, _)| ok == k);
-    let special = matches!(v, "Reject" | "Irrelevant" | "NotUnderstood");
-    if offered_by_us || special {
-        return None;
-    }
-    let answer = if v.contains(',') {
-        if v.split(',').any(|x| x == "None") {
-            "None".to_string()
-        } else {
-            v.split(',').next().unwrap_or("").to_string()
-        }
-    } else {
-        v.to_string()
-    };
-    Some((k.to_string(), answer))
-}
-
-/// A target that a portal offers, as a discovery session's SendTargets
-/// answer names it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveredTarget {
     pub name: String,
-    /// Where the target says it can be reached: `address:port`, an IPv6
-    /// address in brackets, without the portal group tag. Often addresses
-    /// of the NAS that this computer cannot reach; the portal that was
-    /// asked works.
+    /// `address:port`, with IPv6 in brackets. They may be unreachable from here; the portal that was asked
+    /// works.
     pub addresses: Vec<String>,
 }
 
-/// Asks the portal in `o` which targets it offers (RFC 7143, 4.3): a
-/// discovery session with `o`'s initiator name and CHAP (`o.target` is not
-/// used), one `SendTargets=All`, then a logout.
+/// Asks the portal in `o` for its targets, in a discovery session (RFC 7143, 4.3). `o.target` is not used.
 pub fn discover(o: &LoginOptions) -> Result<Vec<DiscoveredTarget>, LoginError> {
-    let mut s = connect(&o.portal, o.login_timeout)?;
-    s.set_nodelay(true)?;
-    s.set_read_timeout(Some(o.login_timeout))?;
-    s.set_write_timeout(Some(o.login_timeout))?;
-    let mut l = Login { s: &mut s, isid: o.isid, cmd_sn: 1, exp_stat_sn: 0, exp_cmd_sn: 1, max_cmd_sn: 1, tsih: 0 };
-    let mut neg = Negotiated::default();
-    l.security(o, None, &mut neg)?;
-
-    // Operational stage: only the keys a discovery session uses.
-    let ours: Vec<(String, String)> = vec![
-        ("HeaderDigest".into(), "None".into()),
-        ("DataDigest".into(), "None".into()),
-        ("MaxRecvDataSegmentLength".into(), o.max_recv.to_string()),
-    ];
-    let mut send = ours.clone();
-    let mut rounds = 0;
-    loop {
-        rounds += 1;
-        if rounds > 6 {
-            return Err(LoginError::Protocol("operational negotiation did not finish".into()));
-        }
-        let (f, got) = l.exchange(1, 3, true, &send)?;
-        send = Vec::new();
-        for (k, v) in &got {
-            match k.as_str() {
-                "HeaderDigest" | "DataDigest" if v != "None" => {
-                    return Err(LoginError::Protocol(format!("the target insists on {k} {v}")))
-                }
-                "HeaderDigest" | "DataDigest" | "MaxRecvDataSegmentLength" => {}
-                _ => send.extend(answer_offer(&ours, k, v)),
-            }
-        }
-        if f & 0x80 != 0 && f & 3 == 3 {
-            break;
-        }
-    }
+    let mut l = Login::connect(o)?;
+    l.security(o, None)?;
+    l.operational(&[("MaxRecvDataSegmentLength", &o.max_recv.to_string())], |_, _, _| Ok(true))?;
     l.cmd_sn = l.exp_cmd_sn;
-    let keys = l.text(&[("SendTargets".to_string(), "All".to_string())])?;
+    let keys = l.text(&[("SendTargets", "All")])?;
     l.logout();
     Ok(parse_send_targets(&keys))
 }
 
-/// The targets in a SendTargets answer: each `TargetName` with the
-/// `TargetAddress` keys that follow it.
+/// Each `TargetName` comes with the `TargetAddress` keys that follow it.
 fn parse_send_targets(keys: &[(String, String)]) -> Vec<DiscoveredTarget> {
     let mut out: Vec<DiscoveredTarget> = Vec::new();
     for (k, v) in keys {
-        match k.as_str() {
-            "TargetName" => out.push(DiscoveredTarget { name: v.clone(), addresses: Vec::new() }),
-            "TargetAddress" => {
-                if let Some(t) = out.last_mut() {
-                    // `address[:port][,tag]`; an IPv6 address is in brackets.
-                    let address = match v.rfind(',') {
-                        Some(i) if !v[i..].contains(']') => &v[..i],
-                        _ => v.as_str(),
-                    };
-                    if !address.is_empty() {
-                        t.addresses.push(with_port(address));
-                    }
+        match (k.as_str(), out.last_mut()) {
+            ("TargetName", _) => out.push(DiscoveredTarget { name: v.clone(), addresses: Vec::new() }),
+            ("TargetAddress", Some(t)) => {
+                // `address[:port][,portal group tag]`
+                let address = match v.rsplit_once(',') {
+                    Some((address, tag)) if !tag.contains(']') => address,
+                    _ => v,
+                };
+                if !address.is_empty() {
+                    t.addresses.push(with_port(address));
                 }
             }
             _ => {}
@@ -686,119 +514,68 @@ fn parse_send_targets(keys: &[(String, String)]) -> Vec<DiscoveredTarget> {
     out
 }
 
-/// Connects to the first address of `portal` that answers.
-fn connect(portal: &str, timeout: Duration) -> Result<TcpStream, LoginError> {
-    let addr_text = with_port(portal);
-    let addrs: Vec<_> = addr_text.to_socket_addrs()?.collect();
-    if addrs.is_empty() {
-        return Err(LoginError::Protocol(format!("{addr_text} has no address")));
-    }
-    let mut last = None;
-    for a in addrs {
-        match TcpStream::connect_timeout(&a, timeout) {
-            Ok(s) => return Ok(s),
-            Err(e) => last = Some(io::Error::new(e.kind(), format!("cannot connect to {a}: {e}"))),
-        }
-    }
-    Err(LoginError::Io(last.expect("at least one address was tried")))
-}
-
 impl Session {
-    /// Connects and logs in: security stage (CHAP or none), then the
-    /// operational stage, then full feature phase.
     pub fn login(o: &LoginOptions) -> Result<Session, LoginError> {
         let started = Instant::now();
-        let mut s = connect(&o.portal, o.login_timeout)?;
-        s.set_nodelay(true)?;
-        s.set_read_timeout(Some(o.login_timeout))?;
-        s.set_write_timeout(Some(o.login_timeout))?;
-
-        let mut l = Login { s: &mut s, isid: o.isid, cmd_sn: 1, exp_stat_sn: 0, exp_cmd_sn: 1, max_cmd_sn: 1, tsih: 0 };
-        let mut neg = Negotiated::default();
-
-        l.security(o, Some(&o.target), &mut neg)?;
-
-        // Operational parameter stage.
-        let ours: Vec<(String, String)> = vec![
-            ("HeaderDigest".into(), "None".into()),
-            ("DataDigest".into(), "None".into()),
-            ("MaxConnections".into(), "1".into()),
-            ("InitialR2T".into(), "Yes".into()),
-            ("ImmediateData".into(), "Yes".into()),
-            ("MaxRecvDataSegmentLength".into(), o.max_recv.to_string()),
-            ("MaxBurstLength".into(), o.max_burst.to_string()),
-            ("FirstBurstLength".into(), o.first_burst.to_string()),
-            ("DefaultTime2Wait".into(), "0".into()),
-            ("DefaultTime2Retain".into(), "0".into()),
-            ("MaxOutstandingR2T".into(), "1".into()),
-            ("DataPDUInOrder".into(), "Yes".into()),
-            ("DataSequenceInOrder".into(), "Yes".into()),
-            ("ErrorRecoveryLevel".into(), "0".into()),
+        let mut l = Login::connect(o)?;
+        l.security(o, Some(&o.target))?;
+        // The defaults of RFC 7143, for keys the target leaves out.
+        l.neg.target_max_recv = 8192;
+        l.neg.first_burst = o.first_burst.min(65536);
+        l.neg.max_burst = o.max_burst.min(262_144);
+        l.neg.immediate_data = true;
+        l.neg.initial_r2t = true;
+        l.neg.max_outstanding_r2t = 1;
+        let ours = [
+            ("MaxConnections", "1"),
+            ("InitialR2T", "Yes"),
+            ("ImmediateData", "Yes"),
+            ("MaxRecvDataSegmentLength", &o.max_recv.to_string()),
+            ("MaxBurstLength", &o.max_burst.to_string()),
+            ("FirstBurstLength", &o.first_burst.to_string()),
+            ("DefaultTime2Wait", "0"),
+            ("DefaultTime2Retain", "0"),
+            ("MaxOutstandingR2T", "1"),
+            ("DataPDUInOrder", "Yes"),
+            ("DataSequenceInOrder", "Yes"),
+            ("ErrorRecoveryLevel", "0"),
         ];
-        // RFC 7143 defaults, for keys the target leaves out. Declarative
-        // keys (MaxRecvDataSegmentLength) keep the default if not sent.
-        neg.target_max_recv = 8192;
-        neg.first_burst = o.first_burst.min(65536);
-        neg.max_burst = o.max_burst.min(262_144);
-        neg.immediate_data = true;
-        neg.initial_r2t = true;
-        neg.max_outstanding_r2t = 1;
-        let mut send = ours.clone();
-        let mut rounds = 0;
-        loop {
-            rounds += 1;
-            if rounds > 6 {
-                return Err(LoginError::Protocol("operational negotiation did not finish".into()));
-            }
-            let (f, got) = l.exchange(1, 3, true, &send)?;
-            neg.target_keys.extend(got.iter().cloned());
-            send = Vec::new();
-            for (k, v) in &got {
-                let num = || v.trim().parse::<u32>().ok();
-                match k.as_str() {
-                    "MaxRecvDataSegmentLength" => neg.target_max_recv = num().unwrap_or(8192).clamp(512, 16_777_215),
-                    // Negotiated as the smaller of both offers.
-                    "FirstBurstLength" => neg.first_burst = num().map_or(neg.first_burst, |n| n.min(o.first_burst)),
-                    "MaxBurstLength" => neg.max_burst = num().map_or(neg.max_burst, |n| n.min(o.max_burst)),
-                    "MaxOutstandingR2T" => neg.max_outstanding_r2t = num().unwrap_or(1).max(1),
-                    "ImmediateData" => neg.immediate_data = v == "Yes",
-                    "InitialR2T" => neg.initial_r2t = v != "No",
-                    "HeaderDigest" | "DataDigest" if v != "None" => {
-                        return Err(LoginError::Protocol(format!("the target insists on {k} {v}")))
-                    }
-                    "ErrorRecoveryLevel" if v != "0" => {
-                        return Err(LoginError::Protocol(format!("the target insists on ErrorRecoveryLevel {v}")))
-                    }
-                    "TargetAlias" => neg.target_alias = Some(v.clone()),
-                    "TargetAddress" | "TargetPortalGroupTag" | "TargetName" => {}
-                    _ => send.extend(answer_offer(&ours, k, v)),
+        l.operational(&ours, |neg, k, v| {
+            let num = v.trim().parse::<u32>().ok();
+            match k {
+                "MaxRecvDataSegmentLength" => neg.target_max_recv = num.unwrap_or(8192).clamp(512, 0xff_ffff),
+                "FirstBurstLength" => neg.first_burst = num.map_or(neg.first_burst, |n| n.min(o.first_burst)),
+                "MaxBurstLength" => neg.max_burst = num.map_or(neg.max_burst, |n| n.min(o.max_burst)),
+                "MaxOutstandingR2T" => neg.max_outstanding_r2t = num.unwrap_or(1).max(1),
+                "ImmediateData" => neg.immediate_data = v == "Yes",
+                "InitialR2T" => neg.initial_r2t = v != "No",
+                "ErrorRecoveryLevel" if v != "0" => {
+                    return protocol(format!("the target insists on ErrorRecoveryLevel {v}"))
                 }
+                "TargetAlias" => neg.target_alias = Some(v.to_string()),
+                "TargetAddress" | "TargetPortalGroupTag" | "TargetName" => {}
+                _ => return Ok(true),
             }
-            if f & 0x80 != 0 && f & 3 == 3 {
-                break;
-            }
+            Ok(false)
+        })?;
+        let Login { s, exp_stat_sn, exp_cmd_sn, max_cmd_sn, mut neg, .. } = l;
+        if neg.tsih == 0 {
+            return protocol("the final login response has no TSIH");
         }
-        if l.tsih == 0 {
-            return Err(LoginError::Protocol("the final login response has no TSIH".into()));
-        }
-        neg.tsih = l.tsih;
         neg.login_time = started.elapsed();
-        neg.cmd_window = l.max_cmd_sn.wrapping_sub(l.exp_cmd_sn).wrapping_add(1);
-        let (cmd_sn, exp_cmd_sn, max_cmd_sn, exp_stat_sn) = (l.exp_cmd_sn, l.exp_cmd_sn, l.max_cmd_sn, l.exp_stat_sn);
+        neg.cmd_window = max_cmd_sn.wrapping_sub(exp_cmd_sn).wrapping_add(1);
 
-        // Full feature phase: the reader blocks for as long as it takes; a
-        // write that cannot go out for a minute means the target is gone.
+        // The reader waits for as long as it takes; a write that cannot go out means the target is gone.
         s.set_read_timeout(None)?;
         s.set_write_timeout(Some(o.command_timeout.max(Duration::from_secs(10))))?;
         let (tx, rx) = mpsc::channel();
         let inner = Arc::new(Inner {
             stream: s.try_clone()?,
-            lun: lun_field(o.lun),
-            neg: neg.clone(),
-            timing: Timing { command: o.command_timeout, ping_after: o.ping_after, ping_timeout: o.ping_timeout },
+            options: LoginOptions { chap: None, portal: with_port(&o.portal), ..o.clone() },
+            neg,
             started: Instant::now(),
             state: Mutex::new(State {
-                cmd_sn,
+                cmd_sn: exp_cmd_sn,
                 exp_cmd_sn,
                 max_cmd_sn,
                 next_itt: 1,
@@ -812,221 +589,135 @@ impl Session {
             exp_stat_sn: AtomicU32::new(exp_stat_sn),
             out: Mutex::new(Some(tx)),
             last_rx_ms: AtomicU64::new(0),
-            commands: AtomicU64::new(0),
-            r2ts: AtomicU64::new(0),
-            data_out_pdus: AtomicU64::new(0),
-            target_pings: AtomicU64::new(0),
-            pings: AtomicU64::new(0),
-            rejects: AtomicU64::new(0),
-            events: Mutex::new(Vec::new()),
+            stats: Mutex::default(),
         });
+        let r = PduReader::new(s.try_clone()?, 256 * 1024);
         let mut threads = Vec::new();
-        let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| thread::Builder::new().name(name.into()).spawn(f);
-        {
+        let mut spawn = |name: &str, run: Box<dyn FnOnce(&Inner) + Send>| {
             let inner = inner.clone();
-            let r = PduReader::new(s.try_clone()?, 256 * 1024);
-            threads.push(spawn("iscsi-rx", Box::new(move || reader(inner, r)))?);
-        }
-        {
-            let inner = inner.clone();
-            threads.push(spawn("iscsi-tx", Box::new(move || sender(inner, s, rx)))?);
-        }
-        {
-            let inner = inner.clone();
-            threads.push(spawn("iscsi-watchdog", Box::new(move || watchdog(inner)))?);
-        }
-        Ok(Session {
-            inner,
-            threads: Mutex::new(threads),
-            neg,
-            isid: o.isid,
-            portal: with_port(&o.portal),
-            logout_ms: AtomicU64::new(0),
-        })
+            threads.push(thread::Builder::new().name(name.into()).spawn(move || run(&inner))?);
+            io::Result::Ok(())
+        };
+        spawn("iscsi-rx", Box::new(move |inner| reader(inner, r)))?;
+        spawn("iscsi-tx", Box::new(move |inner| sender(inner, s, rx)))?;
+        spawn("iscsi-watchdog", Box::new(watchdog))?;
+        Ok(Session { inner, threads, logout_ms: AtomicU64::new(0) })
     }
 
     pub fn negotiated(&self) -> &Negotiated {
-        &self.neg
+        &self.inner.neg
     }
 
     pub fn isid(&self) -> [u8; 6] {
-        self.isid
+        self.inner.options.isid
     }
 
-    /// The portal as `host:port`.
     pub fn portal(&self) -> &str {
-        &self.portal
+        &self.inner.options.portal
     }
 
-    /// Runs one SCSI command and waits for its end, at most the command
-    /// timeout; past it the connection is ended.
+    /// Runs one SCSI command. If it has no answer within the command timeout, ends the connection.
     pub fn command(&self, cdb: &[u8], dir: Dir) -> Result<Completion, CommandError> {
         assert!(cdb.len() <= 16, "CDBs longer than 16 bytes need an AHS");
-        let (read_len, write, edtl, flags) = match dir {
-            Dir::None => (0, None, 0, 0x80u8),
-            Dir::Read(n) => (n, None, n, 0x80 | 0x40),
-            Dir::Write(d) => {
-                let n = d.len();
-                (0, Some(d), n, 0x80 | 0x20)
-            }
+        let Inner { options, neg, window, .. } = &*self.inner;
+        // F, R or W, and the simple task attribute.
+        let (flags, read_len, write) = match dir {
+            Dir::None => (0x81, 0, None),
+            Dir::Read(n) => (0xc1, n, None),
+            Dir::Write(d) => (0xa1, 0, Some(d)),
         };
-        let timeout = self.inner.timing.command;
+        let write_len = write.as_ref().map_or(0, |d| d.len());
+        let timeout = options.command_timeout;
         let deadline = Instant::now() + timeout;
-        let task = Task::new(Kind::Command, read_len, write.clone());
-        {
-            let mut st = lock(&self.inner.state);
-            loop {
-                if st.closed.is_some() {
-                    drop(st);
-                    return Err(self.inner.closed_error());
-                }
-                if sn_le(st.cmd_sn, st.max_cmd_sn) {
-                    break;
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    drop(st);
-                    self.inner.close(format!("the target's command window stayed closed for {} s", timeout.as_secs()));
-                    return Err(CommandError::TimedOut(timeout));
-                }
-                st = self.inner.window.wait_timeout(st, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
-            }
-            let itt = st.new_itt();
-            let cmd_sn = st.cmd_sn;
-            st.cmd_sn = cmd_sn.wrapping_add(1);
-            st.insert(itt, task.clone());
-
-            let mut b = self.inner.header(op::SCSI_CMD, itt);
-            b.set_flags(flags | 0x01); // simple task attribute
-            b.set_u32(20, edtl as u32);
-            b.set_u32(24, cmd_sn);
-            b.0[32..32 + cdb.len()].copy_from_slice(cdb);
-            let imm = match &write {
-                Some(d) if self.neg.immediate_data => {
-                    d.len().min(self.neg.first_burst as usize).min(self.neg.target_max_recv as usize)
-                }
-                _ => 0,
-            };
-            b.set_data_len(imm);
-            // Sent while the state is locked, so wire order is CmdSN order.
-            if let Err(e) = self.inner.send(Out::Cmd { bhs: b, data: write, imm }) {
-                st.remove(itt);
-                return Err(e);
-            }
+        let (task, answer) = Task::new(true, read_len, write.clone());
+        let full = |st: &mut State| st.closed.is_none() && !sn_le(st.cmd_sn, st.max_cmd_sn);
+        let (mut st, wait) =
+            window.wait_timeout_while(lock(&self.inner.state), timeout, full).unwrap_or_else(|e| e.into_inner());
+        st.check_open()?;
+        if wait.timed_out() {
+            drop(st);
+            self.inner.close(format!("the target's command window stayed closed for {} s", timeout.as_secs()));
+            return Err(CommandError::TimedOut(timeout));
         }
-        self.inner.commands.fetch_add(1, Relaxed);
-        let left = deadline.saturating_duration_since(Instant::now());
-        let mut c = match task.wait(left) {
-            Some(r) => r?,
-            None => {
-                self.inner.close(format!("a command had no answer for {} s", timeout.as_secs()));
-                return Err(CommandError::TimedOut(timeout));
-            }
+        let mut b = Bhs::new(op::SCSI_CMD);
+        b.set_flags(flags);
+        b.set_lun(lun_field(options.lun));
+        b.set_itt(st.insert(task.clone()));
+        b.set_u32(20, (read_len + write_len) as u32);
+        b.set_u32(24, st.cmd_sn);
+        b.0[32..32 + cdb.len()].copy_from_slice(cdb);
+        if neg.immediate_data {
+            b.set_data_len(write_len.min(neg.first_burst as usize).min(neg.target_max_recv as usize));
+        }
+        st.cmd_sn = st.cmd_sn.wrapping_add(1);
+        // Sent while the state is locked, so that wire order is CmdSN order.
+        self.inner.send(Out::Pdu(b, write));
+        drop(st);
+        lock(&self.inner.stats).commands += 1;
+        let Ok(answer) = answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
+            self.inner.close(format!("a command had no answer for {} s", timeout.as_secs()));
+            return Err(CommandError::TimedOut(timeout));
         };
-        if read_len > 0 {
-            c.data = std::mem::take(&mut *lock(&task.buf));
-        }
-        Ok(c)
+        let data = std::mem::take(&mut *lock(&task.buf));
+        Ok(Completion { data, ..answer? })
     }
 
-    /// Sends a NOP-Out ping and waits up to `timeout` for the target's
-    /// NOP-In; returns the round trip time. A ping that goes unanswered
-    /// does not end the connection.
+    /// Returns the round trip time of a NOP-Out ping. One without an answer does not end the connection.
     pub fn ping(&self, timeout: Duration) -> Result<Duration, CommandError> {
-        let task = Task::new(Kind::Control, 0, None);
+        let (task, answer) = Task::new(false, 0, None);
         let started = Instant::now();
-        let itt = {
-            let mut st = lock(&self.inner.state);
-            if st.closed.is_some() {
-                drop(st);
-                return Err(self.inner.closed_error());
-            }
-            let itt = st.new_itt();
-            st.insert(itt, task.clone());
-            let cmd_sn = st.cmd_sn;
-            if let Err(e) = self.inner.send(self.inner.ping_pdu(itt, cmd_sn)) {
-                st.remove(itt);
-                return Err(e);
-            }
-            itt
+        let mut st = lock(&self.inner.state);
+        st.check_open()?;
+        let itt = self.inner.send_ping(&mut st, task);
+        drop(st);
+        let Ok(answer) = answer.recv_timeout(timeout) else {
+            lock(&self.inner.state).remove(itt);
+            return Err(CommandError::TimedOut(timeout));
         };
-        match task.wait(timeout) {
-            Some(r) => r.map(|_| started.elapsed()),
-            None => {
-                lock(&self.inner.state).remove(itt);
-                Err(CommandError::TimedOut(timeout))
-            }
-        }
+        answer.map(|_| started.elapsed())
     }
 
-    /// Logs out (closes the session at the target) and ends the connection.
-    /// Returns the logout response code (0: closed successfully).
+    /// Closes the session at the target, and ends the connection. Returns the logout response (0:
+    /// closed successfully).
     pub fn logout(&self, timeout: Duration) -> Result<u8, CommandError> {
-        let task = Task::new(Kind::Control, 0, None);
-        {
-            let mut st = lock(&self.inner.state);
-            if st.closed.is_some() {
-                drop(st);
-                return Err(self.inner.closed_error());
-            }
-            let itt = st.new_itt();
-            st.insert(itt, task.clone());
-            let mut b = Bhs::new(op::LOGOUT_REQ);
-            b.0[0] |= 0x40;
-            b.set_flags(0x80); // reason 0: close the session
-            b.set_itt(itt);
-            b.set_u32(24, st.cmd_sn);
-            if let Err(e) = self.inner.send(Out::Pdu { bhs: b, data: Vec::new() }) {
-                st.remove(itt);
-                return Err(e);
-            }
-        }
-        let r = task.wait(timeout);
-        self.inner.close("logged out".into());
-        match r {
-            Some(r) => r.map(|c| c.response),
-            None => Err(CommandError::TimedOut(timeout)),
-        }
+        let (task, answer) = Task::new(false, 0, None);
+        let mut st = lock(&self.inner.state);
+        st.check_open()?;
+        let itt = st.insert(task);
+        self.inner.send(Out::Pdu(immediate(op::LOGOUT_REQ, itt, st.cmd_sn), None));
+        drop(st);
+        let answer = answer.recv_timeout(timeout);
+        self.inner.close("logged out");
+        answer.unwrap_or(Err(CommandError::TimedOut(timeout))).map(|c| c.response)
     }
 
-    /// Makes dropping the session log out first, waiting up to `timeout`
-    /// for the target's answer, so the target ends the session at once.
+    /// Makes dropping the session log out first, for up to `timeout`, so that the target ends it at once.
     pub fn logout_on_drop(&self, timeout: Duration) {
         self.logout_ms.store(timeout.as_millis().max(1) as u64, Relaxed);
     }
 
-    /// Ends the connection with no logout, as a crash would; waiting
-    /// commands fail with `why`.
+    /// Ends the connection with no logout, as a crash would; waiting commands fail with `why`.
     pub fn close(&self, why: &str) {
-        self.inner.close(why.to_string());
+        self.inner.close(why);
     }
 
-    /// Why the connection ended, if it has.
     pub fn closed(&self) -> Option<String> {
         lock(&self.inner.state).closed.clone()
     }
 
     pub fn stats(&self) -> Stats {
-        Stats {
-            commands: self.inner.commands.load(Relaxed),
-            r2ts: self.inner.r2ts.load(Relaxed),
-            data_out_pdus: self.inner.data_out_pdus.load(Relaxed),
-            target_pings: self.inner.target_pings.load(Relaxed),
-            pings: self.inner.pings.load(Relaxed),
-            async_events: lock(&self.inner.events).clone(),
-            rejects: self.inner.rejects.load(Relaxed),
-        }
+        lock(&self.inner.stats).clone()
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         let ms = self.logout_ms.load(Relaxed);
-        if ms > 0 && self.closed().is_none() {
+        if ms > 0 {
             let _ = self.logout(Duration::from_millis(ms));
         }
-        self.inner.close("the session was dropped".into());
-        for t in lock(&self.threads).drain(..) {
+        self.inner.close("the session was dropped");
+        for t in self.threads.drain(..) {
             if t.thread().id() != thread::current().id() {
                 let _ = t.join();
             }
@@ -1034,79 +725,144 @@ impl Drop for Session {
     }
 }
 
-struct Login<'a> {
-    s: &'a mut TcpStream,
+type Keys = Vec<(String, String)>;
+
+fn get<'a>(keys: &'a Keys, k: &str) -> Option<&'a str> {
+    keys.iter().rev().find(|(key, _)| key == k).map(|(_, v)| v.as_str())
+}
+
+fn segment(r: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
+    let mut d = vec![0; len];
+    pdu::read_data(r, &mut d)?;
+    Ok(d)
+}
+
+struct Login {
+    s: TcpStream,
     isid: [u8; 6],
     cmd_sn: u32,
     exp_stat_sn: u32,
     exp_cmd_sn: u32,
     max_cmd_sn: u32,
-    tsih: u16,
+    neg: Negotiated,
 }
 
-impl Login<'_> {
-    /// The security stage: CHAP or none, until the target lets the login
-    /// move on to the operational stage. A normal session names its
-    /// target; a discovery session (`target` None) names none.
-    fn security(&mut self, o: &LoginOptions, target: Option<&str>, neg: &mut Negotiated) -> Result<(), LoginError> {
-        let mut keys: Vec<(String, String)> = vec![
-            ("InitiatorName".into(), o.initiator.clone()),
-            ("SessionType".into(), if target.is_some() { "Normal".into() } else { "Discovery".into() }),
-        ];
-        if let Some(t) = target {
-            keys.push(("TargetName".into(), t.to_string()));
+impl Login {
+    /// To the first address of the portal that answers.
+    fn connect(o: &LoginOptions) -> Result<Login, LoginError> {
+        let portal = with_port(&o.portal);
+        let mut result = protocol(format!("{portal} has no address"));
+        for a in portal.to_socket_addrs()? {
+            match TcpStream::connect_timeout(&a, o.login_timeout) {
+                Ok(s) => {
+                    result = Ok(s);
+                    break;
+                }
+                Err(e) => result = Err(io::Error::new(e.kind(), format!("cannot connect to {a}: {e}")).into()),
+            }
         }
-        keys.push(("AuthMethod".into(), if o.chap.is_some() { "CHAP,None".into() } else { "None".into() }));
-        let (mut flags, got) = self.exchange(0, 1, o.chap.is_none(), &keys)?;
-        neg.target_keys.extend(got.iter().cloned());
-        let method = get(&got, "AuthMethod").unwrap_or("None").to_string();
-        neg.auth = method.clone();
-        match method.as_str() {
+        let s = result?;
+        s.set_nodelay(true)?;
+        s.set_read_timeout(Some(o.login_timeout))?;
+        s.set_write_timeout(Some(o.login_timeout))?;
+        let neg = Negotiated::default();
+        Ok(Login { s, isid: o.isid, cmd_sn: 1, exp_stat_sn: 0, exp_cmd_sn: 1, max_cmd_sn: 1, neg })
+    }
+
+    /// The security stage, until the target agrees to leave it. No `target`: a discovery session.
+    fn security(&mut self, o: &LoginOptions, target: Option<&str>) -> Result<(), LoginError> {
+        let mut keys = vec![
+            ("InitiatorName", o.initiator.as_str()),
+            ("SessionType", if target.is_some() { "Normal" } else { "Discovery" }),
+        ];
+        keys.extend(target.map(|t| ("TargetName", t)));
+        keys.push(("AuthMethod", if o.chap.is_some() { "CHAP,None" } else { "None" }));
+        let (mut flags, got) = self.exchange(0, 1, o.chap.is_none(), text::encode(&keys))?;
+        self.neg.auth = get(&got, "AuthMethod").unwrap_or("None").to_string();
+        match self.neg.auth.as_str() {
             "CHAP" => {
                 let Some((user, secret)) = &o.chap else {
-                    return Err(LoginError::Protocol("the target wants CHAP and no CHAP secret was given".into()));
+                    return protocol("the target wants CHAP and no CHAP secret was given");
                 };
-                let (_, got) = self.exchange(0, 1, false, &[("CHAP_A".to_string(), "5".to_string())])?;
-                neg.target_keys.extend(got.iter().cloned());
-                if get(&got, "CHAP_A") != Some("5") {
-                    return Err(LoginError::Protocol(format!(
-                        "the target chose CHAP algorithm {:?}, not MD5",
-                        get(&got, "CHAP_A")
-                    )));
+                let (_, got) = self.exchange(0, 1, false, text::encode(&[("CHAP_A", "5")]))?;
+                let algorithm = get(&got, "CHAP_A");
+                if algorithm != Some("5") {
+                    return protocol(format!("the target chose CHAP algorithm {algorithm:?}, not MD5"));
                 }
-                let id: u8 = get(&got, "CHAP_I")
-                    .and_then(|v| v.trim().parse().ok())
-                    .ok_or_else(|| LoginError::Protocol("no usable CHAP_I".into()))?;
-                let challenge = get(&got, "CHAP_C")
-                    .and_then(chap::decode_binary)
-                    .ok_or_else(|| LoginError::Protocol("no usable CHAP_C".into()))?;
-                let answer = chap::response(id, secret, &challenge);
-                keys = vec![("CHAP_N".into(), user.clone()), ("CHAP_R".into(), chap::encode_hex(&answer))];
-                let (f, got) = self.exchange(0, 1, true, &keys)?;
-                neg.target_keys.extend(got.iter().cloned());
-                flags = f;
+                let Some(id) = get(&got, "CHAP_I").and_then(|v| v.trim().parse().ok()) else {
+                    return protocol("no usable CHAP_I");
+                };
+                let Some(challenge) = get(&got, "CHAP_C").and_then(chap::decode_binary) else {
+                    return protocol("no usable CHAP_C");
+                };
+                let answer = chap::encode_hex(&chap::response(id, secret, &challenge));
+                (flags, _) = self.exchange(0, 1, true, text::encode(&[("CHAP_N", user), ("CHAP_R", &answer)]))?;
             }
             "None" => {}
-            m => return Err(LoginError::Protocol(format!("the target chose authentication method {m:?}"))),
+            m => return protocol(format!("the target chose authentication method {m:?}")),
         }
-        // Until the target agrees to move on to the operational stage.
         let mut rounds = 0;
-        while !(flags & 0x80 != 0 && flags & 3 == 1) {
-            rounds += 1;
-            if rounds > 4 {
-                return Err(LoginError::Protocol("the target never left the security stage".into()));
+        while flags & 0x83 != 0x81 {
+            if rounds == 4 {
+                return protocol("the target never left the security stage");
             }
-            let (f, got) = self.exchange(0, 1, true, &[])?;
-            neg.target_keys.extend(got.iter().cloned());
-            flags = f;
+            rounds += 1;
+            (flags, _) = self.exchange(0, 1, true, Vec::new())?;
         }
         Ok(())
     }
 
-    /// One text exchange in full feature phase, before any reader thread:
-    /// a Text Request, and more empty ones for as long as the target has
-    /// more to say (RFC 7143, 11.10 and 11.11).
-    fn text(&mut self, keys: &[(String, String)]) -> Result<Vec<(String, String)>, LoginError> {
+    /// The operational stage: offers `ours` and no digests, until the target enters the full feature
+    /// phase. `note` sees each key of the target, and returns whether one we did not offer takes an answer.
+    fn operational(
+        &mut self,
+        ours: &[(&str, &str)],
+        mut note: impl FnMut(&mut Negotiated, &str, &str) -> Result<bool, LoginError>,
+    ) -> Result<(), LoginError> {
+        let ours = [&[("HeaderDigest", "None"), ("DataDigest", "None")], ours].concat();
+        let mut data = text::encode(&ours);
+        for _ in 0..6 {
+            let (flags, got) = self.exchange(1, 3, true, data)?;
+            let mut answers = Vec::new();
+            for (k, v) in &got {
+                if matches!(k.as_str(), "HeaderDigest" | "DataDigest") && v != "None" {
+                    return protocol(format!("the target insists on {k} {v}"));
+                }
+                let answerable = note(&mut self.neg, k, v)?;
+                let refusal = matches!(v.as_str(), "Reject" | "Irrelevant" | "NotUnderstood");
+                if !answerable || refusal || ours.iter().any(|(key, _)| key == k) {
+                    continue;
+                }
+                // Accept None, or else the first choice.
+                let choice = v.split(',').find(|c| *c == "None").or_else(|| v.split(',').next());
+                answers.push((k, choice.unwrap_or_default()));
+            }
+            if flags & 0x83 == 0x83 {
+                return Ok(());
+            }
+            data = text::encode(&answers);
+        }
+        protocol("operational negotiation did not finish")
+    }
+
+    fn request(&mut self, mut b: Bhs, data: &[u8]) -> io::Result<()> {
+        b.set_data_len(data.len());
+        b.set_u32(24, self.cmd_sn);
+        b.set_u32(28, self.exp_stat_sn);
+        pdu::write_pdu(&mut self.s, &b, data)
+    }
+
+    /// Reads what follows the header `r`, and returns the data.
+    fn body(&mut self, r: &Bhs, what: &str) -> Result<Vec<u8>, LoginError> {
+        pdu::skip(&mut self.s, r.ahs_len())?;
+        if r.data_len() > 1 << 20 {
+            return protocol(format!("a {what} response of {} bytes", r.data_len()));
+        }
+        Ok(segment(&mut self.s, r.data_len())?)
+    }
+
+    /// One text exchange in the full feature phase, for as many rounds as the answer takes.
+    fn text(&mut self, keys: &[(&str, &str)]) -> Result<Keys, LoginError> {
         const ITT: u32 = 1;
         let mut data = text::encode(keys);
         let mut ttt = RESERVED_TAG;
@@ -1114,101 +870,63 @@ impl Login<'_> {
         for _ in 0..256 {
             let mut b = Bhs::new(op::TEXT_REQ);
             b.set_flags(0x80);
-            b.set_data_len(data.len());
             b.set_itt(ITT);
             b.set_u32(20, ttt);
-            b.set_u32(24, self.cmd_sn);
-            b.set_u32(28, self.exp_stat_sn);
-            pdu::write_pdu(self.s, &b, &data)?;
+            self.request(b, &data)?;
             self.cmd_sn = self.cmd_sn.wrapping_add(1);
             let r = loop {
-                let r = pdu::read_bhs(self.s)?;
-                pdu::skip(self.s, r.ahs_len())?;
-                if r.data_len() > 1 << 20 {
-                    return Err(LoginError::Protocol(format!("a text response of {} bytes", r.data_len())));
-                }
-                let mut d = vec![0u8; r.data_len()];
-                pdu::read_data(self.s, &mut d)?;
+                let r = pdu::read_bhs(&mut self.s)?;
+                let d = self.body(&r, "text")?;
                 match r.opcode() {
                     op::TEXT_RSP if r.itt() == ITT => {
-                        collected.extend_from_slice(&d);
+                        collected.extend(d);
                         break r;
                     }
-                    // A ping that wants no answer, or an event: nothing to do
-                    // in the moment a discovery session lasts.
-                    op::NOP_IN | op::ASYNC_MSG => continue,
+                    // Nothing to do about them in the moment a discovery session lasts.
+                    op::NOP_IN | op::ASYNC_MSG => {}
                     op::REJECT => {
-                        return Err(LoginError::Protocol(format!(
-                            "the target rejected the text request ({:#04x})",
-                            r.flags()
-                        )))
+                        return protocol(format!("the target rejected the text request ({:#04x})", r.flags()))
                     }
-                    other => {
-                        return Err(LoginError::Protocol(format!("expected a text response, got opcode {other:#04x}")))
-                    }
+                    other => return protocol(format!("expected a text response, got opcode {other:#04x}")),
                 }
             };
             self.exp_stat_sn = r.u32_at(24).wrapping_add(1);
             if r.flags() & 0x80 != 0 {
                 return Ok(text::parse(&collected));
             }
-            // More to come: ask for it with an empty request.
+            // An empty request asks for the rest.
             ttt = r.u32_at(20);
-            data = Vec::new();
+            data.clear();
         }
-        Err(LoginError::Protocol("the target's text response never ended".into()))
+        protocol("the target's text response never ended")
     }
 
-    /// Closes the session (best effort: the connection closes anyway).
+    /// Best effort: the connection closes anyway.
     fn logout(&mut self) {
-        let mut b = Bhs::new(op::LOGOUT_REQ);
-        b.0[0] |= 0x40;
-        b.set_flags(0x80);
-        b.set_itt(2);
-        b.set_u32(24, self.cmd_sn);
-        b.set_u32(28, self.exp_stat_sn);
-        if pdu::write_pdu(self.s, &b, &[]).is_ok() {
-            if let Ok(r) = pdu::read_bhs(self.s) {
-                let _ = pdu::skip(self.s, r.ahs_len() + r.data_len());
+        if self.request(immediate(op::LOGOUT_REQ, 2, self.cmd_sn), &[]).is_ok() {
+            if let Ok(r) = pdu::read_bhs(&mut self.s) {
+                let _ = pdu::skip(&mut self.s, r.ahs_len() + r.data_len());
             }
         }
         let _ = self.s.shutdown(Shutdown::Both);
     }
 
-    /// Sends one login request and returns the response's flags and keys,
-    /// following continued (C bit) responses to their end.
-    fn exchange(
-        &mut self,
-        csg: u8,
-        nsg: u8,
-        transit: bool,
-        keys: &[(String, String)],
-    ) -> Result<(u8, Vec<(String, String)>), LoginError> {
-        let mut data = text::encode(keys);
-        let mut transit = transit;
+    /// Sends encoded keys in stage `csg`, with `transit` asking to move on to `nsg`. Returns the flags and
+    /// keys of the whole answer.
+    fn exchange(&mut self, csg: u8, nsg: u8, mut transit: bool, mut data: Vec<u8>) -> Result<(u8, Keys), LoginError> {
         let mut collected = Vec::new();
         loop {
-            let mut b = Bhs::new(op::LOGIN_REQ);
-            b.0[0] |= 0x40;
-            b.set_flags(if transit { 0x80 | (csg << 2) | nsg } else { csg << 2 });
-            b.set_data_len(data.len());
+            let mut b = immediate(op::LOGIN_REQ, 0, self.cmd_sn);
+            b.set_flags(if transit { 0x80 | csg << 2 | nsg } else { csg << 2 });
             b.0[8..14].copy_from_slice(&self.isid);
-            b.set_u16(14, self.tsih);
-            b.set_itt(0);
-            b.set_u32(24, self.cmd_sn);
-            b.set_u32(28, self.exp_stat_sn);
-            pdu::write_pdu(self.s, &b, &data)?;
+            b.set_u16(14, self.neg.tsih);
+            self.request(b, &data)?;
 
-            let r = pdu::read_bhs(self.s)?;
+            let r = pdu::read_bhs(&mut self.s)?;
             if r.opcode() != op::LOGIN_RSP {
-                return Err(LoginError::Protocol(format!("expected a login response, got opcode {:#04x}", r.opcode())));
+                return protocol(format!("expected a login response, got opcode {:#04x}", r.opcode()));
             }
-            pdu::skip(self.s, r.ahs_len())?;
-            if r.data_len() > 1 << 20 {
-                return Err(LoginError::Protocol(format!("a login response of {} bytes", r.data_len())));
-            }
-            let mut d = vec![0u8; r.data_len()];
-            pdu::read_data(self.s, &mut d)?;
+            let d = self.body(&r, "login")?;
             let (class, detail) = (r.u8_at(36), r.u8_at(37));
             if class != 0 {
                 return Err(LoginError::Refused { class, detail });
@@ -1217,46 +935,36 @@ impl Login<'_> {
             self.exp_cmd_sn = r.u32_at(28);
             self.max_cmd_sn = r.u32_at(32);
             if r.u16_at(14) != 0 {
-                self.tsih = r.u16_at(14);
+                self.neg.tsih = r.u16_at(14);
             }
-            collected.extend_from_slice(&d);
-            if r.flags() & 0x40 != 0 {
-                // The target has more text: ask for it with an empty request.
-                data = Vec::new();
-                transit = false;
-                continue;
+            collected.extend(d);
+            // The C bit: an empty request asks for the rest.
+            if r.flags() & 0x40 == 0 {
+                let keys = text::parse(&collected);
+                self.neg.target_keys.extend(keys.iter().cloned());
+                return Ok((r.flags(), keys));
             }
-            return Ok((r.flags(), text::parse(&collected)));
+            data.clear();
+            transit = false;
         }
     }
 }
 
-fn residual(b: &Bhs) -> i64 {
-    let n = b.u32_at(44) as i64;
-    match b.flags() {
-        f if f & 0x02 != 0 => n,  // underflow
-        f if f & 0x04 != 0 => -n, // overflow
-        _ => 0,
-    }
-}
-
-fn reader(inner: Arc<Inner>, mut r: PduReader<TcpStream>) {
-    let why = loop {
-        if let Err(e) = read_one(&inner, &mut r) {
+fn reader(inner: &Inner, mut r: PduReader<TcpStream>) {
+    let e = loop {
+        if let Err(e) = read_one(inner, &mut r) {
             break e;
         }
         inner.last_rx_ms.store(inner.ms_since_start(), Relaxed);
     };
-    let why = if why.kind() == io::ErrorKind::UnexpectedEof {
-        "the target closed the connection".to_string()
-    } else {
-        format!("connection lost: {why}")
-    };
-    inner.close(why);
+    inner.close(match e.kind() {
+        io::ErrorKind::UnexpectedEof => "the target closed the connection".to_string(),
+        _ => format!("connection lost: {e}"),
+    });
 }
 
-fn bad(what: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, what.into())
+fn bad<T>(what: impl Into<String>) -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::InvalidData, what.into()))
 }
 
 fn read_one(inner: &Inner, r: &mut PduReader<TcpStream>) -> io::Result<()> {
@@ -1264,218 +972,156 @@ fn read_one(inner: &Inner, r: &mut PduReader<TcpStream>) -> io::Result<()> {
     if b.ahs_len() > 0 {
         pdu::skip(r, b.ahs_len())?;
     }
-    let dlen = b.data_len();
-    if dlen > 16 << 20 {
-        return Err(bad(format!("a PDU with {dlen} bytes of data")));
+    let len = b.data_len();
+    if len > 16 << 20 {
+        return bad(format!("a PDU with {len} bytes of data"));
     }
-    let itt = b.itt();
-    match b.opcode() {
-        op::DATA_IN => {
-            let has_status = b.flags() & 0x01 != 0;
-            inner.update_sn(&b, if has_status { Stat::Advance } else { Stat::Ignore });
-            let off = b.u32_at(40) as usize;
-            match inner.task(itt) {
-                Some(t) => {
-                    let mut buf = lock(&t.buf);
-                    if off + dlen > buf.len() {
-                        return Err(bad("Data-In past the end of the read buffer"));
-                    }
-                    pdu::read_data(r, &mut buf[off..off + dlen])?;
-                }
-                None => pdu::skip_data(r, dlen)?,
-            }
-            if has_status {
-                let c = Completion { status: b.u8_at(3), residual: residual(&b), ..Default::default() };
-                inner.complete(itt, Ok(c));
-            }
+    let (opcode, itt) = (b.opcode(), b.itt());
+    // Data-In may carry the status of its command. R2T and the target's own pings only tell the next StatSN.
+    let has_status = opcode == op::DATA_IN && b.flags() & 0x01 != 0;
+    let used = match opcode {
+        op::DATA_IN => has_status.then_some(true),
+        op::R2T => Some(false),
+        op::NOP_IN => Some(itt != RESERVED_TAG),
+        op::SCSI_RSP | op::ASYNC_MSG | op::REJECT | op::LOGOUT_RSP | op::TMF_RSP | op::TEXT_RSP => Some(true),
+        other => return bad(format!("unexpected PDU opcode {other:#04x}")),
+    };
+    inner.update_sn(&b, used);
+    let residual = match b.flags() {
+        f if f & 0x02 != 0 => b.u32_at(44) as i64,
+        f if f & 0x04 != 0 => -(b.u32_at(44) as i64),
+        _ => 0,
+    };
+    if opcode == op::DATA_IN {
+        let off = b.u32_at(40) as usize;
+        match inner.task(itt) {
+            Some(t) => match lock(&t.buf).get_mut(off..off + len) {
+                Some(part) => pdu::read_data(r, part)?,
+                None => return bad("Data-In past the end of the read buffer"),
+            },
+            None => pdu::skip_data(r, len)?,
         }
+        if has_status {
+            inner.complete(itt, Ok(Completion { status: b.u8_at(3), residual, ..Default::default() }));
+        }
+        return Ok(());
+    }
+    let d = segment(r, len)?;
+    match opcode {
         op::SCSI_RSP => {
-            inner.update_sn(&b, Stat::Advance);
-            let mut d = vec![0u8; dlen];
-            pdu::read_data(r, &mut d)?;
-            let sense = if d.len() >= 2 {
-                let n = u16::from_be_bytes([d[0], d[1]]) as usize;
-                d.get(2..2 + n).map(<[u8]>::to_vec).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let c = Completion {
-                response: b.u8_at(2),
-                status: b.u8_at(3),
-                sense,
-                residual: residual(&b),
-                data: Vec::new(),
-            };
-            inner.complete(itt, Ok(c));
+            let sense = if len >= 2 { d.get(2..2 + be16(&d) as usize) } else { None };
+            let sense = sense.unwrap_or_default().to_vec();
+            let (response, status) = (b.u8_at(2), b.u8_at(3));
+            inner.complete(itt, Ok(Completion { response, status, sense, residual, data: Vec::new() }));
         }
         op::R2T => {
-            inner.update_sn(&b, Stat::Peek);
-            pdu::skip_data(r, dlen)?;
-            inner.r2ts.fetch_add(1, Relaxed);
-            let (ttt, off, len) = (b.u32_at(20), b.u32_at(40) as usize, b.u32_at(44) as usize);
+            lock(&inner.stats).r2ts += 1;
             if let Some(t) = inner.task(itt) {
-                let Some(data) = &t.write else { return Err(bad("an R2T for a command that writes nothing")) };
-                if off.checked_add(len).map_or(true, |end| end > data.len()) {
-                    return Err(bad("an R2T past the end of the write"));
+                let Some(data) = &t.write else { return bad("an R2T for a command that writes nothing") };
+                if b.u32_at(40) as usize + b.u32_at(44) as usize > data.len() {
+                    return bad("an R2T past the end of the write");
                 }
-                let _ = inner.send(Out::DataOut { itt, ttt, lun: b.lun(), off, len, data: data.clone() });
+                inner.send(Out::Solicited(b, data.clone()));
             }
         }
-        op::NOP_IN => {
-            let mut d = vec![0u8; dlen];
-            pdu::read_data(r, &mut d)?;
-            if itt == RESERVED_TAG {
-                // The target's own ping. Its StatSN is not used up.
-                inner.update_sn(&b, Stat::Peek);
-                inner.target_pings.fetch_add(1, Relaxed);
-                let ttt = b.u32_at(20);
-                if ttt != RESERVED_TAG {
-                    let mut o = Bhs::new(op::NOP_OUT);
-                    o.0[0] |= 0x40;
-                    o.set_flags(0x80);
-                    o.set_lun(b.lun());
-                    o.set_itt(RESERVED_TAG);
-                    o.set_u32(20, ttt);
-                    o.set_u32(24, lock(&inner.state).cmd_sn);
-                    o.set_data_len(d.len());
-                    let _ = inner.send(Out::Pdu { bhs: o, data: d });
-                }
-            } else {
-                inner.update_sn(&b, Stat::Advance);
-                inner.complete(itt, Ok(Completion::default()));
+        op::NOP_IN if itt == RESERVED_TAG => {
+            lock(&inner.stats).target_pings += 1;
+            // A Target Transfer Tag asks for an answer with the same data.
+            if b.u32_at(20) != RESERVED_TAG {
+                let mut answer = immediate(op::NOP_OUT, itt, lock(&inner.state).cmd_sn);
+                answer.set_lun(b.lun());
+                answer.set_u32(20, b.u32_at(20));
+                answer.set_data_len(len);
+                inner.send(Out::Pdu(answer, Some(Arc::new(d))));
             }
         }
+        op::NOP_IN => inner.complete(itt, Ok(Completion::default())),
         op::ASYNC_MSG => {
-            inner.update_sn(&b, Stat::Advance);
-            pdu::skip_data(r, dlen)?;
-            let ev = AsyncEvent { event: b.u8_at(36), params: [b.u16_at(38), b.u16_at(40), b.u16_at(42)] };
-            let ends = matches!(ev.event, 1..=3);
-            let what = ev.describe();
-            lock(&inner.events).push(ev);
-            if ends {
-                // ERL 0: the session cannot outlive its only connection, so
-                // end it now; the owner logs in again.
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, what));
+            let event = AsyncEvent { event: b.u8_at(36), params: [b.u16_at(38), b.u16_at(40), b.u16_at(42)] };
+            lock(&inner.stats).async_events.push(event.clone());
+            // The session cannot outlive its only connection; the owner logs in again.
+            if matches!(event.event, 1..=3) {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, event.describe()));
             }
         }
         op::REJECT => {
-            inner.update_sn(&b, Stat::Advance);
-            let mut d = vec![0u8; dlen];
-            pdu::read_data(r, &mut d)?;
-            inner.rejects.fetch_add(1, Relaxed);
+            lock(&inner.stats).rejects += 1;
             let reason = b.u8_at(2);
-            // The data segment holds the rejected PDU's header.
-            let rejected_itt =
-                if d.len() >= 20 { u32::from_be_bytes([d[16], d[17], d[18], d[19]]) } else { RESERVED_TAG };
-            if rejected_itt == RESERVED_TAG || inner.task(rejected_itt).is_none() {
-                return Err(bad(format!("the target rejected a PDU (reason {reason:#04x})")));
+            // The data is the header of the rejected PDU.
+            let itt = if len >= 20 { be32(&d[16..]) } else { RESERVED_TAG };
+            if inner.task(itt).is_none() {
+                return bad(format!("the target rejected a PDU (reason {reason:#04x})"));
             }
-            inner.complete(rejected_itt, Err(CommandError::Rejected(reason)));
+            inner.complete(itt, Err(CommandError::Rejected(reason)));
         }
-        op::LOGOUT_RSP | op::TMF_RSP | op::TEXT_RSP => {
-            inner.update_sn(&b, Stat::Advance);
-            pdu::skip_data(r, dlen)?;
-            inner.complete(itt, Ok(Completion { response: b.u8_at(2), ..Default::default() }));
-        }
-        other => return Err(bad(format!("unexpected PDU opcode {other:#04x}"))),
+        // The answers to a logout, a task management function or a text request.
+        _ => inner.complete(itt, Ok(Completion { response: b.u8_at(2), ..Default::default() })),
     }
     Ok(())
 }
 
-fn sender(inner: Arc<Inner>, mut w: TcpStream, rx: mpsc::Receiver<Out>) {
-    for o in rx {
-        let exp_stat = inner.exp_stat_sn.load(Relaxed);
-        let r = match o {
-            Out::Cmd { mut bhs, data, imm } => {
-                bhs.set_u32(28, exp_stat);
-                let d: &[u8] = match &data {
-                    Some(d) => &d[..imm],
-                    None => &[],
-                };
-                pdu::write_pdu(&mut w, &bhs, d)
-            }
-            Out::DataOut { itt, ttt, lun, off, len, data } => {
-                let chunk = inner.neg.target_max_recv as usize;
-                let mut res = Ok(());
-                let mut sent = 0usize;
-                let mut data_sn = 0u32;
-                while sent < len {
-                    let n = chunk.min(len - sent);
-                    let mut b = Bhs::new(op::DATA_OUT);
-                    if sent + n == len {
-                        b.set_flags(0x80);
-                    }
-                    b.set_lun(lun);
-                    b.set_itt(itt);
-                    b.set_u32(20, ttt);
-                    b.set_u32(28, inner.exp_stat_sn.load(Relaxed));
-                    b.set_u32(36, data_sn);
-                    b.set_u32(40, (off + sent) as u32);
-                    b.set_data_len(n);
-                    res = pdu::write_pdu(&mut w, &b, &data[off + sent..off + sent + n]);
-                    if res.is_err() {
-                        break;
-                    }
-                    inner.data_out_pdus.fetch_add(1, Relaxed);
-                    sent += n;
-                    data_sn += 1;
-                }
-                res
-            }
-            Out::Pdu { mut bhs, data } => {
-                bhs.set_u32(28, exp_stat);
-                pdu::write_pdu(&mut w, &bhs, &data)
-            }
-        };
-        if let Err(e) = r {
-            inner.close(format!("sending to the target failed: {e}"));
-            break;
+fn sender(inner: &Inner, mut w: TcpStream, queue: Receiver<Out>) {
+    for o in queue {
+        if let Err(e) = write_out(inner, &mut w, o) {
+            return inner.close(format!("sending to the target failed: {e}"));
         }
     }
 }
 
-/// Pings the target when commands wait on a connection that has brought
-/// nothing in for `ping_after`, and ends the connection when a ping goes
-/// unanswered for `ping_timeout`.
-fn watchdog(inner: Arc<Inner>) {
-    let tick = Duration::from_millis(200).min(inner.timing.ping_after / 2).max(Duration::from_millis(10));
+fn write_out(inner: &Inner, w: &mut TcpStream, o: Out) -> io::Result<()> {
+    let (r2t, data) = match o {
+        Out::Pdu(mut b, data) => {
+            b.set_u32(28, inner.exp_stat_sn.load(Relaxed));
+            return pdu::write_pdu(w, &b, data.as_ref().map_or(&[], |d| &d[..b.data_len()]));
+        }
+        Out::Solicited(r2t, data) => (r2t, data),
+    };
+    let mut off = r2t.u32_at(40) as usize;
+    let end = off + r2t.u32_at(44) as usize;
+    let mut data_sn = 0;
+    while off < end {
+        let next = end.min(off + inner.neg.target_max_recv as usize);
+        let mut b = Bhs::new(op::DATA_OUT);
+        b.set_flags(if next == end { 0x80 } else { 0 });
+        // The LUN, and the tags of the initiator and the target.
+        b.0[8..24].copy_from_slice(&r2t.0[8..24]);
+        b.set_u32(28, inner.exp_stat_sn.load(Relaxed));
+        b.set_u32(36, data_sn);
+        b.set_u32(40, off as u32);
+        b.set_data_len(next - off);
+        pdu::write_pdu(w, &b, &data[off..next])?;
+        lock(&inner.stats).data_out_pdus += 1;
+        data_sn += 1;
+        off = next;
+    }
+    Ok(())
+}
+
+fn watchdog(inner: &Inner) {
+    let LoginOptions { ping_after, ping_timeout, .. } = inner.options;
+    let tick = Duration::from_millis(200).min(ping_after / 2).max(Duration::from_millis(10));
     let mut st = lock(&inner.state);
-    loop {
-        if st.closed.is_some() {
-            return;
+    while st.closed.is_none() {
+        let now = Instant::now();
+        match st.ping {
+            Some((itt, _)) if !st.tasks.contains_key(&itt) => st.ping = None,
+            Some((_, sent)) if now - sent >= ping_timeout => {
+                drop(st);
+                let limit = ping_timeout.as_secs_f64();
+                return inner.close(format!("the target did not answer a ping within {limit} s"));
+            }
+            Some(_) => {}
+            None => {
+                let silent = inner.ms_since_start().saturating_sub(inner.last_rx_ms.load(Relaxed));
+                let quiet = Duration::from_millis(silent).min(now - st.busy_since);
+                if st.commands > 0 && quiet >= ping_after {
+                    let itt = inner.send_ping(&mut st, Task::new(false, 0, None).0);
+                    st.ping = Some((itt, now));
+                    lock(&inner.stats).pings += 1;
+                }
+            }
         }
         st = inner.window.wait_timeout(st, tick).unwrap_or_else(|e| e.into_inner()).0;
-        if st.closed.is_some() {
-            return;
-        }
-        let now = Instant::now();
-        if let Some((itt, sent)) = st.ping {
-            if !st.tasks.contains_key(&itt) {
-                st.ping = None;
-            } else if now - sent >= inner.timing.ping_timeout {
-                drop(st);
-                inner.close(format!(
-                    "the target did not answer a ping within {} s",
-                    inner.timing.ping_timeout.as_secs_f64()
-                ));
-                return;
-            }
-            continue;
-        }
-        // Quiet: nothing came in since the commands started waiting.
-        let rx_quiet = Duration::from_millis(inner.ms_since_start().saturating_sub(inner.last_rx_ms.load(Relaxed)));
-        let quiet = rx_quiet.min(now - st.busy_since);
-        if st.commands > 0 && quiet >= inner.timing.ping_after {
-            let itt = st.new_itt();
-            st.insert(itt, Task::new(Kind::Control, 0, None));
-            let cmd_sn = st.cmd_sn;
-            if inner.send(inner.ping_pdu(itt, cmd_sn)).is_err() {
-                st.remove(itt);
-                continue;
-            }
-            inner.pings.fetch_add(1, Relaxed);
-            st.ping = Some((itt, now));
-        }
     }
 }
 

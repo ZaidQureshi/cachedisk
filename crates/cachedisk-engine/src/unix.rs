@@ -1,48 +1,42 @@
-//! Linux and macOS: the cache file or partition, opened so that its I/O
-//! bypasses the page cache (O_DIRECT on Linux, F_NOCACHE on macOS). The
-//! cache is far larger than memory, and the page cache would only hold a
-//! second copy of what the engine reads, pushing out everything else.
+//! Opens cache files and partitions so that their I/O bypasses the page cache, which would only hold a
+//! second copy of what the engine reads.
 
 use crate::align::AlignedBuf;
 #[cfg(target_os = "macos")]
 use crate::storage::FlushMode;
 use crate::storage::{FileStorage, TrimMode};
+use std::ffi::c_ulong;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 
-/// The cache's sector size: offsets, lengths and buffers are multiples of
-/// it, which suits direct I/O on any device with sectors up to 4 KiB.
+/// Suits direct I/O on any device with sectors up to 4 KiB.
 const SECTOR: u32 = 4096;
 
-const EINVAL: i32 = 22;
-const EBUSY: i32 = 16;
-#[cfg(target_os = "linux")]
-const EWOULDBLOCK: i32 = 11;
-#[cfg(not(target_os = "linux"))]
-const EWOULDBLOCK: i32 = 35;
-const O_EXCL: i32 = 0o200;
+const LINUX: bool = cfg!(target_os = "linux");
+const MACOS: bool = cfg!(target_os = "macos");
 
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const O_DIRECT: Option<i32> = Some(0o200_000);
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")))]
-const O_DIRECT: Option<i32> = Some(0o40_000);
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "riscv64"
-    ))
-))]
-const O_DIRECT: Option<i32> = None;
+const EBUSY: i32 = 16;
+const EINVAL: i32 = 22;
+const EWOULDBLOCK: i32 = if LINUX { 11 } else { 35 };
+
+const O_EXCL: i32 = 0o200;
+/// The flag is Linux's and differs by architecture.
+const O_DIRECT: Option<i32> = if !LINUX {
+    None
+} else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    Some(0o200_000)
+} else if cfg!(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")) {
+    Some(0o40_000)
+} else {
+    None
+};
+const CAN_DIRECT: bool = MACOS || O_DIRECT.is_some();
 
 extern "C" {
-    fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+    fn ioctl(fd: i32, request: c_ulong, ...) -> i32;
     #[cfg(target_os = "linux")]
     fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32;
     #[cfg(target_os = "linux")]
@@ -51,357 +45,274 @@ extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
 
-/// How a new cache file got its space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Allocation {
-    /// Reserved up front without being written (fallocate, F_PREALLOCATE).
     Preallocated,
-    /// The file system cannot reserve space: the file is sparse and fills
-    /// up as the cache does.
     Sparse,
 }
 
-/// How a cache was opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CacheIo {
-    /// Bypassing the page cache.
     Direct,
-    /// Through the page cache, because the file system refused direct I/O.
+    /// Through the page cache, and why.
     Buffered(String),
 }
 
-/// Whether `path` is a block device (a partition or a whole disk).
 pub fn is_block_device(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.file_type().is_block_device())
 }
 
-/// Whether `path` is a disk or a partition: a block device, or on macOS
-/// also its raw node (`/dev/rdisk4s2`, a character device).
+/// A block device or, on macOS, also its raw node, a character device.
 pub fn is_disk_device(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|m| m.file_type().is_block_device() || (cfg!(target_os = "macos") && m.file_type().is_char_device()))
+    is_block_device(path) || (MACOS && std::fs::metadata(path).is_ok_and(|m| m.file_type().is_char_device()))
+}
+
+fn unsupported(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, msg)
+}
+
+fn in_use(path: &Path, how: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{} is in use (mounted, or {how}): {e}", path.display()))
+}
+
+/// 0 is success for every call made here.
+fn check(result: i32) -> io::Result<()> {
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn ioctl_ptr<T>(f: &File, request: c_ulong, arg: &mut T) -> io::Result<()> {
+    // SAFETY: the callers pass the argument type of the request.
+    check(unsafe { ioctl(f.as_raw_fd(), request, arg as *mut T) })
 }
 
 /// The size of the block device open as `f`, and its logical sector size.
 pub fn block_device_size(f: &File) -> io::Result<(u64, u32)> {
     #[cfg(target_os = "linux")]
     {
-        const BLKSSZGET: std::ffi::c_ulong = 0x1268;
-        const BLKGETSIZE64: std::ffi::c_ulong = 0x8008_1272;
-        let mut size = 0u64;
-        let mut sector = 0i32;
-        // SAFETY: each request writes one value of the type passed.
-        unsafe {
-            if ioctl(f.as_raw_fd(), BLKGETSIZE64, &mut size as *mut u64) != 0
-                || ioctl(f.as_raw_fd(), BLKSSZGET, &mut sector as *mut i32) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        const BLKSSZGET: c_ulong = 0x1268;
+        const BLKGETSIZE64: c_ulong = 0x8008_1272;
+        let (mut size, mut sector) = (0u64, 0i32);
+        ioctl_ptr(f, BLKGETSIZE64, &mut size)?;
+        ioctl_ptr(f, BLKSSZGET, &mut sector)?;
         Ok((size, sector as u32))
     }
     #[cfg(target_os = "macos")]
     {
-        const DKIOCGETBLOCKSIZE: std::ffi::c_ulong = 0x4004_6418;
-        const DKIOCGETBLOCKCOUNT: std::ffi::c_ulong = 0x4008_6419;
-        let mut sector = 0u32;
-        let mut count = 0u64;
-        // SAFETY: each request writes one value of the type passed.
-        unsafe {
-            if ioctl(f.as_raw_fd(), DKIOCGETBLOCKSIZE, &mut sector as *mut u32) != 0
-                || ioctl(f.as_raw_fd(), DKIOCGETBLOCKCOUNT, &mut count as *mut u64) != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        const DKIOCGETBLOCKSIZE: c_ulong = 0x4004_6418;
+        const DKIOCGETBLOCKCOUNT: c_ulong = 0x4008_6419;
+        let (mut sector, mut count) = (0u32, 0u64);
+        ioctl_ptr(f, DKIOCGETBLOCKSIZE, &mut sector)?;
+        ioctl_ptr(f, DKIOCGETBLOCKCOUNT, &mut count)?;
         Ok((count * sector as u64, sector))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = f;
-        Err(io::Error::new(io::ErrorKind::Unsupported, "block devices as caches work on Linux and macOS only"))
+        Err(unsupported("block devices as caches work on Linux and macOS only".into()))
     }
 }
 
-/// Calls `ioctl` with a pointer argument of the type the request takes.
-fn ioctl_ptr<T>(f: &File, request: std::ffi::c_ulong, arg: *mut T) -> io::Result<()> {
-    // SAFETY: the callers pass the argument type each request expects.
-    if unsafe { ioctl(f.as_raw_fd(), request, arg) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Makes every write that returned on a macOS disk durable: the disk's own
-/// synchronize request, the cache flush that fsync does not send to a
-/// device.
+/// Flushes a macOS disk's cache, which fsync does not do on a device.
 #[cfg(target_os = "macos")]
 pub(crate) fn synchronize(f: &File) -> io::Result<()> {
-    // dk_synchronize_t: offset and length (0 and 0: the whole device),
-    // options (0: a flush, not only a barrier), 4 reserved bytes.
-    const DKIOCSYNCHRONIZE: std::ffi::c_ulong = 0x8018_6416;
-    let mut sync = [0u8; 24];
-    ioctl_ptr(f, DKIOCSYNCHRONIZE, sync.as_mut_ptr())
+    const DKIOCSYNCHRONIZE: c_ulong = 0x8018_6416;
+    // dk_synchronize_t: offset and length (0: the whole device), options (0: a flush, not only a
+    // barrier), reserved.
+    ioctl_ptr(f, DKIOCSYNCHRONIZE, &mut [0u8; 24])
 }
 
-/// Tells a Linux block device that a byte range is no longer used.
 #[cfg(target_os = "linux")]
 pub(crate) fn discard(f: &File, off: u64, len: u64) -> io::Result<()> {
-    const BLKDISCARD: std::ffi::c_ulong = 0x1277;
-    let mut range = [off, len];
-    ioctl_ptr(f, BLKDISCARD, range.as_mut_ptr())
+    const BLKDISCARD: c_ulong = 0x1277;
+    ioctl_ptr(f, BLKDISCARD, &mut [off, len])
 }
 
-/// Tells a macOS disk that a byte range is no longer used.
 #[cfg(target_os = "macos")]
 pub(crate) fn unmap(f: &File, off: u64, len: u64) -> io::Result<()> {
-    // dk_unmap_t: a pointer to the dk_extent_t list (offset, length), their
-    // count, options.
-    const DKIOCUNMAP: std::ffi::c_ulong = 0x8010_641f;
+    const DKIOCUNMAP: c_ulong = 0x8010_641f;
     let mut extent = [off, len];
+    // dk_unmap_t: a pointer to the extents, their count (u32), options (u32).
     let mut req = [0u8; 16];
     req[..8].copy_from_slice(&(extent.as_mut_ptr() as u64).to_ne_bytes());
     req[8..12].copy_from_slice(&1u32.to_ne_bytes());
-    ioctl_ptr(f, DKIOCUNMAP, req.as_mut_ptr())
+    ioctl_ptr(f, DKIOCUNMAP, &mut req)
 }
 
-/// Whether the macOS disk open as `f` is solid state (DKIOCISSOLIDSTATE),
-/// if it says.
 #[cfg(target_os = "macos")]
 pub fn is_solid_state(f: &File) -> Option<bool> {
-    const DKIOCISSOLIDSTATE: std::ffi::c_ulong = 0x4004_644f;
+    const DKIOCISSOLIDSTATE: c_ulong = 0x4004_644f;
     let mut solid = 0u32;
-    ioctl_ptr(f, DKIOCISSOLIDSTATE, &mut solid).ok().map(|()| solid != 0)
+    ioctl_ptr(f, DKIOCISSOLIDSTATE, &mut solid).ok()?;
+    Some(solid != 0)
 }
 
-/// Where the macOS partition open as `f` starts on its disk, in bytes
-/// (DKIOCGETBASE).
+/// Where a macOS partition starts on its disk, in bytes.
 #[cfg(target_os = "macos")]
 pub fn partition_base(f: &File) -> io::Result<u64> {
-    const DKIOCGETBASE: std::ffi::c_ulong = 0x4008_6449;
+    const DKIOCGETBASE: c_ulong = 0x4008_6449;
     let mut base = 0u64;
     ioctl_ptr(f, DKIOCGETBASE, &mut base)?;
     Ok(base)
 }
 
-/// A disk partition opened for the disk backend.
+fn open_rw(path: &Path, flags: i32) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).custom_flags(flags).open(path)
+}
+
+/// Keeps a macOS file's I/O out of the buffer cache; Linux does that with [`O_DIRECT`] at open.
+fn no_cache(f: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        const F_NOCACHE: i32 = 48;
+        // SAFETY: fcntl on an open descriptor with an integer argument.
+        check(unsafe { fcntl(f.as_raw_fd(), F_NOCACHE, 1) })?;
+    }
+    let _ = f;
+    Ok(())
+}
+
 pub struct Partition {
     pub storage: FileStorage,
-    /// Logical sector size.
     pub sector: u32,
-    /// Whether its I/O bypasses the page cache.
     pub direct: bool,
-    /// macOS: where the partition starts on its disk, in bytes, as its
-    /// driver says.
+    /// macOS: where the partition starts on its disk, in bytes.
     pub base: Option<u64>,
 }
 
-/// Opens a disk partition for a drive's data: claimed so that nothing else
-/// can use it while it is open (Linux: an exclusive open, which the kernel
-/// also refuses while the partition is mounted; macOS: an exclusive lock
-/// on the raw node, which keeps out even readers), with direct I/O, the
-/// device's logical sector size, its own cache flush, and trims passed on
-/// as discards when `trim`.
+/// Opens a partition for a drive's data and claims it: with an exclusive open on Linux, which the
+/// kernel also refuses while it is mounted, and an exclusive lock on macOS, which keeps out readers
+/// too. `trim` passes trims on as discards.
 pub fn open_partition(path: &Path, trim: bool) -> io::Result<Partition> {
-    let in_use = |e: io::Error| {
-        if e.raw_os_error() == Some(EBUSY) || e.raw_os_error() == Some(EWOULDBLOCK) {
-            io::Error::new(e.kind(), format!("{} is in use (mounted, or open in another program): {e}", path.display()))
-        } else {
-            e
-        }
-    };
-    #[cfg(target_os = "linux")]
-    let (f, direct) = {
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(O_DIRECT.unwrap_or(0) | O_EXCL)
-            .open(path)
-            .map_err(in_use)?;
-        (f, O_DIRECT.is_some())
-    };
-    #[cfg(target_os = "macos")]
-    let (f, direct) = {
-        const O_EXLOCK: i32 = 0x20;
-        const O_NONBLOCK: i32 = 0x4;
-        const F_NOCACHE: i32 = 48;
-        // Non-blocking, so that the lock is taken at once or not at all.
-        // It stays non-blocking: the disk driver ignores that mode for
-        // reads and writes, and a disk device refuses to leave it
-        // (F_SETFL asks the driver, which answers ENOTTY).
-        let f =
-            OpenOptions::new().read(true).write(true).custom_flags(O_EXLOCK | O_NONBLOCK).open(path).map_err(in_use)?;
-        // A raw node bypasses the buffer cache anyway; a block node needs
-        // telling.
-        // SAFETY: fcntl on an open descriptor with an integer argument.
-        if unsafe { fcntl(f.as_raw_fd(), F_NOCACHE, 1) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        (f, true)
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let (f, direct): (File, bool) = {
-        let _ = in_use;
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "disk partitions work on Linux and macOS here"));
-    };
+    // macOS. Non-blocking, to take the lock at once or not at all, and left so: the disk driver ignores
+    // it for I/O and refuses F_SETFL with ENOTTY.
+    const O_EXLOCK: i32 = 0x20;
+    const O_NONBLOCK: i32 = 0x4;
+    let flags = if LINUX { O_DIRECT.unwrap_or(0) | O_EXCL } else { O_EXLOCK | O_NONBLOCK };
+    if !LINUX && !MACOS {
+        return Err(unsupported("disk partitions work on Linux and macOS here".into()));
+    }
+    let f = open_rw(path, flags).map_err(|e| match e.raw_os_error() {
+        Some(EBUSY | EWOULDBLOCK) => in_use(path, "open in another program", e),
+        _ => e,
+    })?;
+    no_cache(&f)?;
     let (size, sector) = block_device_size(&f)?;
     if !sector.is_power_of_two() || !(512..=SECTOR).contains(&sector) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("{} has {sector}-byte sectors; 512 to {SECTOR} are supported", path.display()),
-        ));
+        let path = path.display();
+        return Err(unsupported(format!("{path} has {sector}-byte sectors; 512 to {SECTOR} are supported")));
     }
-    let size = size / sector as u64 * sector as u64;
     #[cfg(target_os = "macos")]
     let base = Some(partition_base(&f)?);
     #[cfg(not(target_os = "macos"))]
     let base = None;
-    #[cfg(target_os = "linux")]
-    let trim = if trim { TrimMode::Discard } else { TrimMode::Ignore };
-    #[cfg(target_os = "macos")]
-    let trim = if trim { TrimMode::Unmap } else { TrimMode::Ignore };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let trim = {
-        let _ = trim;
-        TrimMode::Ignore
+    let trim = match trim {
+        #[cfg(target_os = "linux")]
+        true => TrimMode::Discard,
+        #[cfg(target_os = "macos")]
+        true => TrimMode::Unmap,
+        _ => TrimMode::Ignore,
     };
-    let storage = FileStorage::from_files(vec![f], size, sector, direct, trim);
+    let storage = FileStorage::from_files(vec![f], size - size % sector as u64, sector, CAN_DIRECT, trim);
     #[cfg(target_os = "macos")]
     let storage = storage.with_flush(FlushMode::Disk);
-    Ok(Partition { storage, sector, direct, base })
+    Ok(Partition { storage, sector, direct: CAN_DIRECT, base })
 }
 
-/// Opens `path` for reading and writing, bypassing the page cache where
-/// the platform can; a block device is claimed exclusively (Linux), so it
-/// cannot be mounted while cachedisk uses it.
-fn open_raw(path: &Path, direct: bool, block: bool) -> io::Result<File> {
-    let _ = direct;
-    let mut flags = 0;
-    #[cfg(target_os = "linux")]
+/// Linux claims a block device, so that it cannot be mounted meanwhile.
+fn open_cache(path: &Path, direct: bool, block: bool) -> io::Result<File> {
+    let claim = if block && LINUX { O_EXCL } else { 0 };
+    let cache = if direct { O_DIRECT.unwrap_or(0) } else { 0 };
+    let f = open_rw(path, claim | cache)?;
     if direct {
-        flags |= O_DIRECT.unwrap_or(0);
-    }
-    if block && cfg!(target_os = "linux") {
-        flags |= O_EXCL;
-    }
-    let f = OpenOptions::new().read(true).write(true).custom_flags(flags).open(path)?;
-    #[cfg(target_os = "macos")]
-    if direct {
-        const F_NOCACHE: i32 = 48;
-        // SAFETY: fcntl on an open descriptor with an integer argument.
-        if unsafe { fcntl(f.as_raw_fd(), F_NOCACHE, 1) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        no_cache(&f)?;
     }
     Ok(f)
 }
 
-/// Opens the cache file or partition. A file system that refuses direct I/O
-/// (at open or at the first read) gets buffered I/O instead, which the
-/// result says.
+/// Opens the cache file or partition, with buffered I/O if the file system refuses direct I/O.
 pub fn open_cache_file(path: &Path) -> io::Result<(FileStorage, CacheIo)> {
     let block = is_disk_device(path);
-    let can_direct = cfg!(target_os = "macos") || (cfg!(target_os = "linux") && O_DIRECT_SUPPORTED);
-    let (f, io) = match open_raw(path, can_direct, block) {
-        Ok(f) if can_direct => match probe(&f) {
-            Ok(()) => (f, CacheIo::Direct),
-            Err(e) if e.raw_os_error() == Some(EINVAL) => {
-                drop(f);
-                (open_raw(path, false, block)?, CacheIo::Buffered(format!("direct reads fail: {e}")))
+    let buffered = |why: &str, e: io::Error| -> io::Result<_> {
+        Ok((open_cache(path, false, block)?, CacheIo::Buffered(format!("{why}: {e}"))))
+    };
+    let refused = |e: &io::Error| CAN_DIRECT && e.raw_os_error() == Some(EINVAL);
+    let (f, io) = match open_cache(path, CAN_DIRECT, block) {
+        Ok(f) if !CAN_DIRECT => (f, CacheIo::Buffered("this platform has no direct I/O here".into())),
+        // Some file systems accept O_DIRECT at open and refuse it at the first I/O.
+        Ok(f) => match f.read_at(&mut AlignedBuf::zeroed(SECTOR as usize), 0) {
+            Ok(_) => (f, CacheIo::Direct),
+            Err(e) if refused(&e) => {
+                drop(f); // its claim would keep the device from being opened again
+                buffered("direct reads fail", e)?
             }
             Err(e) => return Err(e),
         },
-        Ok(f) => (f, CacheIo::Buffered("this platform has no direct I/O here".into())),
-        Err(e) if e.raw_os_error() == Some(EINVAL) && can_direct => {
-            (open_raw(path, false, block)?, CacheIo::Buffered(format!("the file system refuses direct I/O: {e}")))
-        }
-        Err(e) if e.raw_os_error() == Some(EBUSY) && block => {
-            return Err(io::Error::new(
-                e.kind(),
-                format!("{} is in use (mounted, or claimed by another program): {e}", path.display()),
-            ))
+        Err(e) if refused(&e) => buffered("the file system refuses direct I/O", e)?,
+        Err(e) if block && e.raw_os_error() == Some(EBUSY) => {
+            return Err(in_use(path, "claimed by another program", e))
         }
         Err(e) => return Err(e),
     };
     let size = if block {
         let (size, sector) = block_device_size(&f)?;
         if sector > SECTOR {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("{} has {sector}-byte sectors; at most {SECTOR} are supported", path.display()),
-            ));
+            let path = path.display();
+            return Err(unsupported(format!("{path} has {sector}-byte sectors; at most {SECTOR} are supported")));
         }
         size
     } else {
         f.metadata()?.len()
     };
-    let size = size / SECTOR as u64 * SECTOR as u64;
-    let direct = io == CacheIo::Direct;
-    let storage = FileStorage::from_files(vec![f], size, SECTOR, direct, TrimMode::Ignore);
-    // macOS: fsync on a disk node does not reach the disk's cache, and
-    // F_FULLFSYNC fails there.
+    let size = size - size % SECTOR as u64;
+    let storage = FileStorage::from_files(vec![f], size, SECTOR, io == CacheIo::Direct, TrimMode::Ignore);
     #[cfg(target_os = "macos")]
     let storage = if block { storage.with_flush(FlushMode::Disk) } else { storage };
     Ok((storage, io))
 }
 
-#[cfg(target_os = "linux")]
-const O_DIRECT_SUPPORTED: bool = O_DIRECT.is_some();
-#[cfg(not(target_os = "linux"))]
-const O_DIRECT_SUPPORTED: bool = false;
-
-/// One aligned read at the start: some file systems accept O_DIRECT at open
-/// and refuse it at the first I/O.
-fn probe(f: &File) -> io::Result<()> {
-    let mut b = AlignedBuf::zeroed(SECTOR as usize);
-    f.read_at(&mut b, 0).map(|_| ())
-}
-
-/// Creates a cache file of `size` bytes (a multiple of 4 KiB) that only its
-/// owner can read, with its space reserved where the file system can (no
-/// copy-on-write on btrfs, set while the file is empty, as btrfs requires).
+/// Creates a cache file of `size` bytes, whole 4 KiB, that only its owner can read, with its space
+/// reserved where the file system can.
 pub fn create_cache_file(path: &Path, size: u64) -> io::Result<Allocation> {
     if size % SECTOR as u64 != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "the cache file size must be a multiple of 4 KiB"));
     }
     let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(path)?;
-    let result = (|| {
+    let fill = || {
         #[cfg(target_os = "linux")]
         no_cow_on_btrfs(&file);
-        let alloc = preallocate(&file, size)?;
+        let allocation = preallocate(&file, size)?;
         file.set_len(size)?;
         file.sync_all()?;
-        // The new name, too, must survive a power loss.
+        // The new name must survive a power loss too.
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             File::open(dir)?.sync_all()?;
         }
-        Ok(alloc)
-    })();
+        Ok(allocation)
+    };
+    let result = fill();
     if result.is_err() {
-        drop(file);
         let _ = std::fs::remove_file(path);
     }
     result
 }
 
-/// Reserves `size` bytes for the file without writing them.
 fn preallocate(f: &File, size: u64) -> io::Result<Allocation> {
     #[cfg(target_os = "linux")]
     {
-        const EOPNOTSUPP: i32 = 95;
         const ENOSYS: i32 = 38;
+        const EOPNOTSUPP: i32 = 95;
         // SAFETY: fallocate on an open descriptor.
-        if unsafe { fallocate(f.as_raw_fd(), 0, 0, size as i64) } == 0 {
-            return Ok(Allocation::Preallocated);
-        }
-        let e = io::Error::last_os_error();
-        match e.raw_os_error() {
-            Some(EOPNOTSUPP) | Some(ENOSYS) => Ok(Allocation::Sparse),
-            _ => Err(e),
+        match check(unsafe { fallocate(f.as_raw_fd(), 0, 0, size as i64) }) {
+            Err(e) if matches!(e.raw_os_error(), Some(EOPNOTSUPP | ENOSYS)) => Ok(Allocation::Sparse),
+            r => r.map(|()| Allocation::Preallocated),
         }
     }
     #[cfg(target_os = "macos")]
     {
+        /// fstore_t
         #[repr(C)]
         struct FStore {
             flags: u32,
@@ -414,19 +325,15 @@ fn preallocate(f: &File, size: u64) -> io::Result<Allocation> {
         const F_ALLOCATECONTIG: u32 = 0x2;
         const F_ALLOCATEALL: u32 = 0x4;
         const F_PEOFPOSMODE: i32 = 3;
-        for flags in [F_ALLOCATECONTIG | F_ALLOCATEALL, F_ALLOCATEALL] {
+        const ENOTSUP: i32 = 45;
+        let reserve = |flags| {
             let mut st = FStore { flags, posmode: F_PEOFPOSMODE, offset: 0, length: size as i64, bytesalloc: 0 };
             // SAFETY: F_PREALLOCATE reads and writes one fstore_t.
-            if unsafe { fcntl(f.as_raw_fd(), F_PREALLOCATE, &mut st as *mut FStore) } == 0 {
-                return Ok(Allocation::Preallocated);
-            }
-        }
-        let e = io::Error::last_os_error();
-        const ENOTSUP: i32 = 45;
-        if e.raw_os_error() == Some(ENOTSUP) {
-            Ok(Allocation::Sparse)
-        } else {
-            Err(e)
+            check(unsafe { fcntl(f.as_raw_fd(), F_PREALLOCATE, &mut st as *mut FStore) })
+        };
+        match reserve(F_ALLOCATECONTIG | F_ALLOCATEALL).or_else(|_| reserve(F_ALLOCATEALL)) {
+            Err(e) if e.raw_os_error() == Some(ENOTSUP) => Ok(Allocation::Sparse),
+            r => r.map(|()| Allocation::Preallocated),
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -436,28 +343,22 @@ fn preallocate(f: &File, size: u64) -> io::Result<Allocation> {
     }
 }
 
-/// On btrfs, turns copy-on-write off for the (empty) file: rewriting cache
-/// slots in place would otherwise fragment it and checksum every block.
-/// Best effort.
+/// Turns copy-on-write off on btrfs, best effort: rewriting slots in place would fragment the file and
+/// checksum every block. btrfs allows it only while the file is empty.
 #[cfg(target_os = "linux")]
 fn no_cow_on_btrfs(f: &File) {
-    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
-    const FS_IOC_GETFLAGS: std::ffi::c_ulong = 0x8008_6601;
-    const FS_IOC_SETFLAGS: std::ffi::c_ulong = 0x4008_6602;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+    const FS_IOC_GETFLAGS: c_ulong = 0x8008_6601;
+    const FS_IOC_SETFLAGS: c_ulong = 0x4008_6602;
     const FS_NOCOW_FL: i32 = 0x0080_0000;
     // struct statfs starts with f_type, a long on every 64-bit Linux.
     let mut st = [0u64; 32];
     // SAFETY: the buffer is larger than struct statfs on every Linux.
-    if unsafe { fstatfs(f.as_raw_fd(), st.as_mut_ptr() as *mut u8) } != 0 || st[0] as i64 != BTRFS_SUPER_MAGIC {
-        return;
-    }
+    let known = check(unsafe { fstatfs(f.as_raw_fd(), st.as_mut_ptr().cast()) });
     let mut flags = 0i32;
-    // SAFETY: the flags ioctls read and write one int.
-    unsafe {
-        if ioctl(f.as_raw_fd(), FS_IOC_GETFLAGS, &mut flags as *mut i32) == 0 {
-            flags |= FS_NOCOW_FL;
-            let _ = ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS, &flags as *const i32);
-        }
+    if known.is_ok() && st[0] == BTRFS_SUPER_MAGIC && ioctl_ptr(f, FS_IOC_GETFLAGS, &mut flags).is_ok() {
+        flags |= FS_NOCOW_FL;
+        let _ = ioctl_ptr(f, FS_IOC_SETFLAGS, &mut flags);
     }
 }
 

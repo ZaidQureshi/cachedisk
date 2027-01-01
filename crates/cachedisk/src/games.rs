@@ -16,10 +16,13 @@
 //! (as `cachedisk prefetch --plan` does), so it follows game by game.
 
 use crate::config::Config;
-use crate::control::{self, decode, field, num};
-use crate::fsmap::{volume_of, Disk};
-use crate::prefetch::{self, json_str};
+use crate::control::{human, num, Client};
+use crate::fsmap::volume_of;
+use crate::prefetch::{self, Event};
 use crate::value;
+use std::cmp::Reverse;
+use std::collections::VecDeque;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const HELP: &str = "\
@@ -42,19 +45,14 @@ Options:
                       much of it is on the SSD, then a last line
 ";
 
-/// How deep under a mounted file system's root a `steamapps` folder is
-/// looked for (`G:\SteamLibrary\steamapps` is 2).
+/// `G:\SteamLibrary\steamapps` is 2 folders deep.
 const LIBRARY_DEPTH: usize = 3;
-/// At most this many folders are listed looking for libraries on one file
-/// system.
+/// For each file system.
 const MAX_FOLDERS_LISTED: usize = 20_000;
-/// Manifests bigger than this are not Steam's.
+/// In bytes.
 const MAX_MANIFEST: u64 = 1 << 20;
 
-// ------------------------------------------------------------ manifests --
-
-/// A value in Valve's KeyValues text format (`.acf`, `.vdf`): a string or a
-/// block of named values.
+/// A value in Valve's KeyValues text format, which `.acf` files are in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Kv {
     Str(String),
@@ -62,12 +60,10 @@ pub(crate) enum Kv {
 }
 
 impl Kv {
-    /// The value named `key` in a block (names compare without case).
+    /// Names compare without case.
     pub(crate) fn get(&self, key: &str) -> Option<&Kv> {
-        match self {
-            Kv::Block(items) => items.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v),
-            Kv::Str(_) => None,
-        }
+        let Kv::Block(items) = self else { return None };
+        items.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v)
     }
 
     pub(crate) fn str(&self, key: &str) -> Option<&str> {
@@ -82,139 +78,115 @@ impl Kv {
     }
 }
 
-/// Reads KeyValues text: `"key" "value"` and `"key" { ... }`, with `//`
-/// comments, unquoted words, and `\"`, `\\`, `\n` and `\t` in quoted
-/// strings.
+/// Reads `"key" "value"` and `"key" { ... }`, also with unquoted words and `//` comments.
 pub(crate) fn parse_kv(text: &str) -> Result<Kv, String> {
-    let mut tokens = Tokens { chars: text.chars().peekable(), line: 1 };
-    let items = block(&mut tokens, 0)?;
-    Ok(Kv::Block(items))
+    let mut p = Parser { rest: text, line: 1 };
+    p.block(0).map_err(|e| format!("line {}: {e}", p.line))
 }
 
-#[derive(Debug, PartialEq, Eq)]
 enum Token {
     Text(String),
     Open,
     Close,
+    End,
 }
 
-struct Tokens<'a> {
-    chars: std::iter::Peekable<std::str::Chars<'a>>,
+struct Parser<'a> {
+    rest: &'a str,
     line: usize,
 }
 
-impl Tokens<'_> {
-    fn next(&mut self) -> Result<Option<Token>, String> {
+impl Parser<'_> {
+    fn char(&mut self) -> Option<char> {
+        let mut chars = self.rest.chars();
+        let c = chars.next();
+        self.rest = chars.as_str();
+        c
+    }
+
+    fn token(&mut self) -> Result<Token, String> {
         loop {
-            match self.chars.peek().copied() {
-                None => return Ok(None),
+            let from = self.rest;
+            match self.char() {
+                None => return Ok(Token::End),
+                Some('\n') => self.line += 1,
+                Some(c) if c.is_whitespace() || c == '\u{feff}' => {}
+                Some('{') => return Ok(Token::Open),
+                Some('}') => return Ok(Token::Close),
+                Some('"') => return self.quoted().map(Token::Text),
+                Some('/') if self.rest.starts_with('/') => {
+                    self.rest = self.rest.find('\n').map_or("", |end| &self.rest[end..]);
+                }
+                Some(_) => {
+                    let ends = |c: char| c.is_whitespace() || matches!(c, '{' | '}' | '"');
+                    let (word, rest) = from.split_at(from.find(ends).unwrap_or(from.len()));
+                    self.rest = rest;
+                    return Ok(Token::Text(word.into()));
+                }
+            }
+        }
+    }
+
+    /// The rest of a string whose first quote was read.
+    fn quoted(&mut self) -> Result<String, String> {
+        let mut s = String::new();
+        loop {
+            let c = match self.char() {
+                Some('"') => return Ok(s),
+                Some('\\') => self.char().map(|c| match c {
+                    'n' => '\n',
+                    't' => '\t',
+                    c => c,
+                }),
                 Some('\n') => {
                     self.line += 1;
-                    self.chars.next();
+                    Some('\n')
                 }
-                Some(c) if c.is_whitespace() || c == '\u{feff}' => {
-                    self.chars.next();
-                }
-                Some('/') => {
-                    self.chars.next();
-                    if self.chars.peek() == Some(&'/') {
-                        while self.chars.peek().is_some_and(|&c| c != '\n') {
-                            self.chars.next();
-                        }
-                    } else {
-                        return Ok(Some(Token::Text(self.word("/"))));
-                    }
-                }
-                Some('{') => {
-                    self.chars.next();
-                    return Ok(Some(Token::Open));
-                }
-                Some('}') => {
-                    self.chars.next();
-                    return Ok(Some(Token::Close));
-                }
-                Some('"') => {
-                    self.chars.next();
-                    let mut s = String::new();
-                    loop {
-                        match self.chars.next() {
-                            None => return Err(format!("line {}: a quoted string does not end", self.line)),
-                            Some('"') => break,
-                            Some('\\') => match self.chars.next() {
-                                Some('n') => s.push('\n'),
-                                Some('t') => s.push('\t'),
-                                Some(c) => s.push(c),
-                                None => return Err(format!("line {}: a quoted string does not end", self.line)),
-                            },
-                            Some(c) => {
-                                if c == '\n' {
-                                    self.line += 1;
-                                }
-                                s.push(c)
-                            }
-                        }
-                    }
-                    return Ok(Some(Token::Text(s)));
-                }
-                Some(_) => return Ok(Some(Token::Text(self.word("")))),
-            }
+                c => c,
+            };
+            s.push(c.ok_or("a quoted string does not end")?);
         }
     }
 
-    /// An unquoted word, which ends at white space, a brace or a quote.
-    fn word(&mut self, start: &str) -> String {
-        let mut s = start.to_string();
-        while let Some(&c) = self.chars.peek() {
-            if c.is_whitespace() || matches!(c, '{' | '}' | '"') {
-                break;
-            }
-            s.push(c);
-            self.chars.next();
+    fn block(&mut self, depth: usize) -> Result<Kv, String> {
+        if depth > 32 {
+            return Err("blocks nested too deep".into());
         }
-        s
-    }
-}
-
-fn block(t: &mut Tokens, depth: usize) -> Result<Vec<(String, Kv)>, String> {
-    if depth > 32 {
-        return Err(format!("line {}: blocks nested too deep", t.line));
-    }
-    let mut items = Vec::new();
-    loop {
-        let key = match t.next()? {
-            None if depth == 0 => return Ok(items),
-            None => return Err(format!("line {}: a block does not end", t.line)),
-            Some(Token::Close) if depth > 0 => return Ok(items),
-            Some(Token::Close) => return Err(format!("line {}: a block ends that did not start", t.line)),
-            Some(Token::Open) => return Err(format!("line {}: a block without a name", t.line)),
-            Some(Token::Text(k)) => k,
-        };
-        match t.next()? {
-            Some(Token::Text(v)) => items.push((key, Kv::Str(v))),
-            Some(Token::Open) => items.push((key, Kv::Block(block(t, depth + 1)?))),
-            _ => return Err(format!("line {}: {key:?} has no value", t.line)),
+        let mut items = Vec::new();
+        loop {
+            let key = match self.token()? {
+                Token::Text(key) => key,
+                Token::Open => return Err("a block without a name".into()),
+                Token::End if depth > 0 => return Err("a block does not end".into()),
+                Token::Close if depth == 0 => return Err("a block ends that did not start".into()),
+                Token::End | Token::Close => return Ok(Kv::Block(items)),
+            };
+            let value = match self.token()? {
+                Token::Text(v) => Kv::Str(v),
+                Token::Open => self.block(depth + 1)?,
+                Token::Close | Token::End => return Err(format!("{key:?} has no value")),
+            };
+            items.push((key, value));
         }
     }
 }
 
-/// An installed Steam game, from its manifest.
+/// An installed Steam game, as its manifest describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Game {
     pub appid: u64,
     pub name: String,
-    /// Its folder's name under `steamapps/common`.
+    /// Under `steamapps/common`.
     pub installdir: String,
-    /// What Steam says the game takes on the disk.
+    /// In bytes, as Steam says.
     pub size: u64,
-    /// When it was last played (Unix seconds), where Steam says.
+    /// In Unix seconds.
     pub last_played: Option<u64>,
-    /// Steam's state: 4 is installed, 2 an update is due, 1024 one is
-    /// under way.
+    /// Bits: 4 is installed, 2 an update is due, 1024 one is under way.
     pub state_flags: u64,
-    /// The library: the folder holding `steamapps`.
+    /// The folder holding `steamapps`.
     pub library: PathBuf,
-    /// Its folders that exist: the game's, then its workshop items, shader
-    /// cache and Proton prefix.
+    /// The game's own, then those that exist of its workshop items, shader cache and Proton prefix.
     pub folders: Vec<PathBuf>,
 }
 
@@ -224,87 +196,75 @@ impl Game {
     }
 }
 
-/// A game from the text of `appmanifest_<id>.acf` in the library
-/// `library`; None if it is not a game's manifest.
 pub(crate) fn game_from_manifest(text: &str, library: &Path) -> Result<Game, String> {
     let kv = parse_kv(text)?;
     let app = kv.get("AppState").ok_or("it has no AppState")?;
     let appid = app.num("appid").ok_or("it has no appid")?;
     let installdir = app.str("installdir").filter(|d| !d.is_empty()).ok_or("it names no installdir")?;
-    // A name that would leave the library's common folder is not Steam's.
-    if installdir.contains(['/', '\\']) || installdir == ".." || installdir == "." {
+    // Such a name could lead out of the library.
+    if installdir.contains(['/', '\\']) || matches!(installdir, "." | "..") {
         return Err(format!("its installdir {installdir:?} is not a folder name"));
     }
-    let name = app.str("name").filter(|n| !n.trim().is_empty()).unwrap_or(installdir).to_string();
     let steamapps = steamapps_of(library);
+    let extras = ["workshop/content", "shadercache", "compatdata"].map(|kind| {
+        let kind: PathBuf = kind.split('/').collect();
+        steamapps.join(kind).join(appid.to_string())
+    });
     let mut folders = vec![steamapps.join("common").join(installdir)];
-    for extra in [
-        steamapps.join("workshop").join("content").join(appid.to_string()),
-        steamapps.join("shadercache").join(appid.to_string()),
-        steamapps.join("compatdata").join(appid.to_string()),
-    ] {
-        if extra.is_dir() {
-            folders.push(extra);
-        }
-    }
+    folders.extend(extras.into_iter().filter(|dir| dir.is_dir()));
     Ok(Game {
         appid,
-        name,
-        installdir: installdir.to_string(),
+        name: app.str("name").filter(|n| !n.trim().is_empty()).unwrap_or(installdir).into(),
+        installdir: installdir.into(),
         size: app.num("SizeOnDisk").unwrap_or(0),
         last_played: app.num("LastPlayed").filter(|&t| t > 0),
         state_flags: app.num("StateFlags").unwrap_or(0),
-        library: library.to_path_buf(),
+        library: library.into(),
         folders,
     })
 }
 
-/// The `steamapps` folder of a library (`steamapps` on Linux, but any case
-/// is taken).
+fn is_steamapps(name: &str) -> bool {
+    name.eq_ignore_ascii_case("steamapps")
+}
+
+/// The folder's entries with their names; none if it cannot be read.
+fn entries(dir: &Path) -> impl Iterator<Item = (String, fs::DirEntry)> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|e| (e.file_name().to_string_lossy().into_owned(), e))
+}
+
 fn steamapps_of(library: &Path) -> PathBuf {
-    if let Ok(d) = std::fs::read_dir(library) {
-        for e in d.flatten() {
-            if e.file_name().to_string_lossy().eq_ignore_ascii_case("steamapps") {
-                return e.path();
-            }
-        }
-    }
-    library.join("steamapps")
+    let found = entries(library).find(|(name, _)| is_steamapps(name));
+    found.map_or_else(|| library.join("steamapps"), |(_, e)| e.path())
 }
 
-/// Whether `dir` (a `steamapps` folder) holds a game manifest.
-fn holds_manifests(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|d| d.flatten().any(|e| is_manifest(&e.file_name().to_string_lossy())))
+/// The game manifests in a `steamapps` folder.
+fn manifests(steamapps: &Path) -> impl Iterator<Item = PathBuf> {
+    let is_manifest = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        let id = name.strip_prefix("appmanifest_").and_then(|rest| rest.strip_suffix(".acf"));
+        id.is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    };
+    entries(steamapps).filter(move |(name, _)| is_manifest(name)).map(|(_, e)| e.path())
 }
 
-fn is_manifest(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower
-        .strip_prefix("appmanifest_")
-        .and_then(|r| r.strip_suffix(".acf"))
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-}
-
-/// The games of a library (the folder holding `steamapps`), and the
-/// manifests that could not be read.
+/// The games of a library, and what is wrong with the manifests that could not be read.
 pub(crate) fn library_games(library: &Path) -> (Vec<Game>, Vec<String>) {
-    let steamapps = steamapps_of(library);
-    let mut games = Vec::new();
-    let mut errors = Vec::new();
-    let Ok(dir) = std::fs::read_dir(&steamapps) else { return (games, errors) };
-    let mut files: Vec<PathBuf> =
-        dir.flatten().filter(|e| is_manifest(&e.file_name().to_string_lossy())).map(|e| e.path()).collect();
+    let (mut games, mut errors) = (Vec::new(), Vec::new());
+    let mut files: Vec<PathBuf> = manifests(&steamapps_of(library)).collect();
     files.sort();
+    let read = |file: &Path| {
+        if fs::metadata(file).map_err(|e| e.to_string())?.len() > MAX_MANIFEST {
+            return Err("too big for a manifest".into());
+        }
+        let text = fs::read(file).map_err(|e| e.to_string())?;
+        game_from_manifest(&String::from_utf8_lossy(&text), library)
+    };
     for f in files {
-        let text = match std::fs::metadata(&f) {
-            Ok(m) if m.len() > MAX_MANIFEST => Err("too big for a manifest".to_string()),
-            Ok(_) => std::fs::read(&f).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| e.to_string()),
-            Err(e) => Err(e.to_string()),
-        };
-        match text.and_then(|t| game_from_manifest(&t, library)) {
-            // Steam keeps a manifest for a while after the game's folder
-            // has gone; such a game is not on the drive.
+        match read(&f) {
             Ok(g) if g.folders[0].is_dir() => games.push(g),
+            // Steam keeps a manifest for a while after the game's folder has gone.
             Ok(_) => {}
             Err(e) => errors.push(format!("{}: {e}", f.display())),
         }
@@ -312,334 +272,253 @@ pub(crate) fn library_games(library: &Path) -> (Vec<Game>, Vec<String>) {
     (games, errors)
 }
 
-/// Steam libraries on the file system mounted at `root`: folders holding a
-/// `steamapps` folder with game manifests, up to [`LIBRARY_DEPTH`] folders
-/// deep, not following links.
+/// The Steam libraries that have games on the file system mounted at `root`. Does not follow links.
 pub(crate) fn find_libraries(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let mut listed = 0;
-    // (folder, its depth): each folder listed is a possible library.
-    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
-    while let Some((dir, depth)) = queue.pop_front() {
-        if listed >= MAX_FOLDERS_LISTED {
-            break;
-        }
-        listed += 1;
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        let mut subdirs = Vec::new();
-        let mut library = false;
-        for e in entries.flatten() {
-            let Ok(t) = e.file_type() else { continue };
-            if !t.is_dir() || t.is_symlink() {
-                continue;
-            }
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.eq_ignore_ascii_case("steamapps") {
-                library |= holds_manifests(&e.path());
-            } else if !skipped(&name) {
-                subdirs.push(e.path());
-            }
-        }
-        if library {
+    let mut queue = VecDeque::from([(root.to_path_buf(), 1)]);
+    for _ in 0..MAX_FOLDERS_LISTED {
+        let Some((dir, depth)) = queue.pop_front() else { break };
+        let folders = entries(&dir).filter(|(_, e)| e.file_type().is_ok_and(|t| t.is_dir()));
+        let (steamapps, mut others): (Vec<_>, Vec<_>) =
+            folders.map(|(name, e)| (name, e.path())).partition(|(name, _)| is_steamapps(name));
+        if steamapps.iter().any(|(_, path)| manifests(path).next().is_some()) {
             // A library holds no other library.
             found.push(dir);
-            continue;
-        }
-        if depth + 1 < LIBRARY_DEPTH {
-            subdirs.sort();
-            queue.extend(subdirs.into_iter().map(|d| (d, depth + 1)));
+        } else if depth < LIBRARY_DEPTH {
+            others.retain(|(name, _)| !is_system_folder(name));
+            others.sort();
+            queue.extend(others.into_iter().map(|(_, path)| (path, depth + 1)));
         }
     }
     found.sort();
     found
 }
 
-/// Folders of the system that hold no libraries.
-fn skipped(name: &str) -> bool {
+fn is_system_folder(name: &str) -> bool {
     name.starts_with('$')
-        || name.eq_ignore_ascii_case("System Volume Information")
-        || name == "lost+found"
         || name.starts_with(".Trash")
-        || name == ".Spotlight-V100"
-        || name == ".fseventsd"
+        || name.eq_ignore_ascii_case("System Volume Information")
+        || ["lost+found", ".Spotlight-V100", ".fseventsd"].contains(&name)
 }
 
-/// A folder named on the command line as a library: the folder holding
-/// `steamapps`, or `steamapps` itself.
+/// The library that `dir` is, or is the `steamapps` folder of.
 fn library_arg(dir: &Path) -> Result<PathBuf, String> {
-    // Absolute, but as written (no \\?\ prefix on Windows, links kept).
-    let dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Unlike a canonical path it has no \\?\ prefix on Windows, and keeps links.
+    let mut dir = std::path::absolute(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !dir.is_dir() {
         return Err(format!("{} is not a folder", dir.display()));
     }
-    let lib = if dir.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("steamapps")) {
-        dir.parent().map(Path::to_path_buf).unwrap_or(dir)
-    } else {
-        dir
-    };
-    if !holds_manifests(&steamapps_of(&lib)) {
-        return Err(format!("{} is not a Steam library: it has no steamapps folder with games", lib.display()));
+    if dir.file_name().is_some_and(|n| is_steamapps(&n.to_string_lossy())) {
+        dir.pop();
     }
-    Ok(lib)
+    if manifests(&steamapps_of(&dir)).next().is_none() {
+        return Err(format!("{} is not a Steam library: it has no steamapps folder with games", dir.display()));
+    }
+    Ok(dir)
 }
 
-// --------------------------------------------------------------- drives --
-
-/// A drive being served and the Steam libraries on it.
+/// The Steam libraries on a drive being served.
 pub(crate) struct DriveLibraries {
-    /// The drive's name.
+    /// "" for libraries that are on none of the drives.
     pub drive: String,
-    /// Where its file systems are mounted.
+    /// Its mount points.
     pub mounted: Vec<String>,
     pub libraries: Vec<PathBuf>,
 }
 
-/// The drives to look at, with their libraries: the configuration's drive,
-/// the installed drive named `drive`, or every installed drive being
-/// served; plus `extra` libraries.
+/// Of the configuration's drive, or else the installed drive called `drive`, or else every installed drive
+/// being served; and the `extra` libraries.
 pub(crate) fn drive_libraries(
     cfg: Option<&Config>,
     drive: Option<&str>,
     extra: &[PathBuf],
 ) -> Result<Vec<DriveLibraries>, String> {
-    let served = match cfg {
-        Some(c) => vec![crate::drives::served_with(c)?],
-        None => {
-            let all = crate::drives::served()?;
-            match drive {
-                Some(name) => {
-                    let d = all.into_iter().find(|d| d.name == name);
-                    vec![d.ok_or_else(|| format!("no drive called {name} is being served"))?]
-                }
-                None if all.is_empty() && extra.is_empty() => {
-                    return Err("no drive is being served (name one served from a console with -c FILE)".into())
-                }
-                None => all,
-            }
-        }
+    let mut served = match cfg {
+        Some(cfg) => vec![crate::drives::served_with(cfg)?],
+        None => crate::drives::served()?,
     };
-    let mut out: Vec<DriveLibraries> = served
-        .into_iter()
-        .map(|d| {
-            let mounted: Vec<String> = d.volumes.into_iter().map(|v| v.at).collect();
-            let libraries = mounted.iter().flat_map(|at| find_libraries(Path::new(at))).collect();
-            DriveLibraries { drive: d.name, mounted, libraries }
-        })
-        .collect();
+    if cfg.is_none() {
+        if let Some(name) = drive {
+            served.retain(|d| d.name == name);
+            served.truncate(1);
+            if served.is_empty() {
+                return Err(format!("no drive called {name} is being served"));
+            }
+        } else if served.is_empty() && extra.is_empty() {
+            return Err("no drive is being served (name one served from a console with -c FILE)".into());
+        }
+    }
+    let libraries = |d: crate::drives::Served| {
+        let mounted: Vec<String> = d.volumes.into_iter().map(|v| v.at).collect();
+        let libraries = mounted.iter().flat_map(|at| find_libraries(Path::new(at))).collect();
+        DriveLibraries { drive: d.name, mounted, libraries }
+    };
+    let mut out: Vec<_> = served.into_iter().map(libraries).collect();
     for dir in extra {
-        let lib = library_arg(dir)?;
-        if out.iter().any(|d| d.libraries.contains(&lib)) {
+        let library = library_arg(dir)?;
+        if out.iter().any(|d| d.libraries.contains(&library)) {
             continue;
         }
-        // On the drive whose mount point holds it, if one does.
-        let owner = out
-            .iter_mut()
-            .filter(|d| d.mounted.iter().any(|m| lib.starts_with(m)))
-            .max_by_key(|d| d.mounted.iter().filter(|m| lib.starts_with(m)).map(|m| m.len()).max().unwrap_or(0));
-        match owner {
-            Some(d) => d.libraries.push(lib),
-            None => out.push(DriveLibraries { drive: String::new(), mounted: Vec::new(), libraries: vec![lib] }),
+        // The length of the longest mount point that holds it: that drive has it.
+        let holds = |d: &DriveLibraries| d.mounted.iter().filter(|m| library.starts_with(m)).map(String::len).max();
+        match out.iter_mut().max_by_key(|d| holds(d)).filter(|d| holds(d).is_some()) {
+            Some(d) => d.libraries.push(library),
+            None => out.push(DriveLibraries { drive: String::new(), mounted: Vec::new(), libraries: vec![library] }),
         }
     }
     Ok(out)
 }
 
-/// Each drive's games, sorted: last played first, then by name.
+/// The games with the indexes of their drives, by drive, last played first; and [`library_games`]' errors.
 fn games_of(drives: &[DriveLibraries]) -> (Vec<(usize, Game)>, Vec<String>) {
-    let mut games = Vec::new();
-    let mut errors = Vec::new();
+    let (mut games, mut errors) = (Vec::new(), Vec::new());
     for (i, d) in drives.iter().enumerate() {
-        for lib in &d.libraries {
-            let (g, e) = library_games(lib);
-            games.extend(g.into_iter().map(|g| (i, g)));
-            errors.extend(e);
+        for library in &d.libraries {
+            let (found, bad) = library_games(library);
+            games.extend(found.into_iter().map(|g| (i, g)));
+            errors.extend(bad);
         }
     }
-    games.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then(b.1.last_played.unwrap_or(0).cmp(&a.1.last_played.unwrap_or(0)))
-            .then(a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
-    });
+    games.sort_by_cached_key(|(i, g)| (*i, Reverse(g.last_played), g.name.to_lowercase()));
     (games, errors)
 }
 
-/// A name as people would type it: lower case, without ® and ™.
+/// A name as people would type it.
 fn simple(s: &str) -> String {
-    s.chars().filter(|c| !matches!(c, '®' | '™' | '©')).collect::<String>().trim().to_lowercase()
+    s.replace(['®', '™', '©'], "").trim().to_lowercase()
 }
 
-/// The game `which` names: its Steam app id, its name or its folder's name
-/// (without case, and ® or ™), or a part of one of those names that only
-/// one game has.
+/// The game with this Steam app id, or this name or folder, or else the only one with it as a part of those.
 pub(crate) fn pick<'a>(games: &'a [Game], which: &str) -> Result<&'a Game, String> {
-    let w = which.trim();
-    if let Ok(id) = w.parse::<u64>() {
-        if let Some(g) = games.iter().find(|g| g.appid == id) {
-            return Ok(g);
-        }
+    let id = which.trim().parse().ok();
+    if let Some(g) = games.iter().find(|g| Some(g.appid) == id) {
+        return Ok(g);
     }
-    let s = simple(w);
-    let exact: Vec<&Game> = games.iter().filter(|g| simple(&g.name) == s || simple(&g.installdir) == s).collect();
-    let found = if exact.is_empty() {
-        games.iter().filter(|g| simple(&g.name).contains(&s) || simple(&g.installdir).contains(&s)).collect()
-    } else {
-        exact
+    let want = simple(which);
+    let matching = |is: fn(&str, &str) -> bool| -> Vec<&Game> {
+        games.iter().filter(|g| is(&simple(&g.name), &want) || is(&simple(&g.installdir), &want)).collect()
     };
-    match found.as_slice() {
-        [one] => Ok(one),
-        [] => {
-            let mut names: Vec<&str> = games.iter().map(|g| g.name.as_str()).collect();
-            names.sort_by_key(|n| n.to_lowercase());
-            Err(if names.is_empty() {
-                format!("no Steam game called {which:?}: no Steam games were found on the drives")
-            } else {
-                let more = names.len().saturating_sub(12);
-                names.truncate(12);
-                format!(
-                    "no Steam game called {which:?} on the drives (they hold {}{})",
-                    names.join(", "),
-                    if more > 0 { format!(" and {more} more") } else { String::new() }
-                )
-            })
-        }
-        many => Err(format!(
-            "{which:?} could be {}: name one, or give its Steam app id",
-            many.iter().map(|g| format!("{} ({})", g.name, g.appid)).collect::<Vec<_>>().join(", ")
-        )),
+    let mut found = matching(|name, want| name == want);
+    if found.is_empty() {
+        found = matching(|name, want| name.contains(want));
     }
+    if let [one] = found[..] {
+        return Ok(one);
+    }
+    if !found.is_empty() {
+        let found: Vec<_> = found.iter().map(|g| format!("{} ({})", g.name, g.appid)).collect();
+        return Err(format!("{which:?} could be {}: name one, or give its Steam app id", found.join(", ")));
+    }
+    if games.is_empty() {
+        return Err(format!("no Steam game called {which:?}: no Steam games were found on the drives"));
+    }
+    let mut names: Vec<&str> = games.iter().map(|g| g.name.as_str()).collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    let (shown, more) = names.split_at(names.len().min(12));
+    let more = if more.is_empty() { String::new() } else { format!(" and {} more", more.len()) };
+    Err(format!("no Steam game called {which:?} on the drives (they hold {}{more})", shown.join(", ")))
 }
 
-/// The games `which` names, for `cachedisk prefetch --game`.
 pub(crate) fn find_games(cfg: Option<&Config>, drive: Option<&str>, which: &[String]) -> Result<Vec<Game>, String> {
-    let drives = drive_libraries(cfg, drive, &[])?;
-    let (games, _) = games_of(&drives);
+    let (games, _) = games_of(&drive_libraries(cfg, drive, &[])?);
     let games: Vec<Game> = games.into_iter().map(|(_, g)| g).collect();
     let mut out: Vec<Game> = Vec::new();
     for w in which {
         let g = pick(&games, w)?;
-        if !out.iter().any(|o| o.appid == g.appid && o.library == g.library) {
+        if !out.iter().any(|o| (o.appid, &o.library) == (g.appid, &g.library)) {
             out.push(g.clone());
         }
     }
     Ok(out)
 }
 
-// -------------------------------------------------------------- command --
-
+/// How much of a game is on the SSD, in bytes but for the counts of files, folders and errors.
 struct Share {
     files: u64,
     folders: u64,
     bytes: u64,
     on_disk: u64,
     on_ssd: u64,
+    /// Files whose blocks cannot be found on the disk.
     read_files: u64,
     read_bytes: u64,
     errors: u64,
 }
 
-/// A drive's channel and what it said, to count with.
-struct Counter {
-    client: control::Client,
-    unit: u64,
-    size: u64,
-}
-
-/// `cachedisk games`.
 pub fn games(args: &[String]) -> Result<(), String> {
-    let mut config = None;
-    let mut drive = None;
-    let mut extra = Vec::new();
-    let mut quick = false;
-    let mut json = false;
+    let (mut config, mut drive, mut extra) = (None, None, Vec::new());
+    let (mut quick, mut json) = (false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "-c" | "--config" => config = Some(PathBuf::from(value(&mut it, a)?)),
-            "--drive" => drive = Some(value(&mut it, a)?.to_string()),
-            "--library" => extra.push(PathBuf::from(value(&mut it, a)?)),
+            "-c" | "--config" => config = Some(Path::new(value(&mut it, a)?)),
+            "--drive" => drive = Some(value(&mut it, a)?),
+            "--library" => extra.push(value(&mut it, a)?.into()),
             "--quick" => quick = true,
             "--json" => json = true,
             "-h" | "--help" => {
                 print!("{HELP}");
                 return Ok(());
             }
-            s => return Err(format!("unknown option {s:?}\n\n{HELP}")),
+            _ => return Err(format!("unknown option {a:?}\n\n{HELP}")),
         }
     }
-    let cfg = match &config {
-        Some(p) => Some(Config::load(p)?),
-        None => None,
-    };
-    let drives = drive_libraries(cfg.as_ref(), drive.as_deref(), &extra)?;
+    let cfg = config.map(Config::load).transpose()?;
+    let drives = drive_libraries(cfg.as_ref(), drive, &extra)?;
     let (games, errors) = games_of(&drives);
+    // `event` and `text` go to programs, `line` to people.
+    let note = |event: Event, text: &str, line: &str| {
+        if json {
+            println!("{}", event.text("text", text).end());
+        } else {
+            eprintln!("note: {line}");
+        }
+    };
 
-    // Sizes at once.
+    // The sizes at once: the shares take a walk of each game's files.
     if json {
         for (i, g) in &games {
             println!("{}", game_json(&drives[*i].drive, g));
         }
-        for e in &errors {
-            println!("{{\"event\":\"note\",\"text\":{}}}", json_str(&format!("a manifest could not be read: {e}")));
-        }
-    } else {
-        for e in &errors {
-            eprintln!("note: a manifest could not be read: {e}");
-        }
     }
-    let name_width = games.iter().map(|(_, g)| g.name.chars().count()).max().unwrap_or(0).min(40);
-    let mut shown_drive = None;
-    // The channel of the drive being looked at, and why it cannot count.
-    let mut counter: Option<(PathBuf, Result<Counter, String>)> = None;
+    for e in &errors {
+        let text = format!("a manifest could not be read: {e}");
+        note(Event::new("note"), &text, &text);
+    }
+    let width = games.iter().map(|(_, g)| g.name.chars().count()).max().unwrap_or(0).min(40);
+    let mut shown = None;
+    // The library being looked at, and the channel of its drive, if that can count.
+    let mut counter: Option<(&Path, Option<Client>)> = None;
     for (i, g) in &games {
         let d = &drives[*i];
-        if !json && shown_drive != Some(*i) {
-            shown_drive = Some(*i);
+        if !json && shown != Some(i) {
+            shown = Some(i);
             println!("{}", drive_heading(d, games.iter().filter(|(j, _)| j == i).count()));
         }
-        let share = if quick {
-            None
-        } else {
-            if counter.as_ref().map(|c| &c.0) != Some(&g.library) {
-                counter = Some((g.library.clone(), open_counter(cfg.as_ref(), d, &g.library)));
-                if let Some((_, Err(e))) = &counter {
-                    if json {
-                        println!(
-                            "{{\"event\":\"note\",\"drive\":{},\"library\":{},\"text\":{}}}",
-                            json_str(&d.drive),
-                            json_str(&g.library.display().to_string()),
-                            json_str(e)
-                        );
-                    } else {
-                        eprintln!("note: {}: {e}", g.library.display());
-                    }
-                }
-            }
-            match counter.as_mut() {
-                Some((_, Ok(c))) => match share_of(c, g) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        let msg = format!("{}: {e}", g.name);
-                        if json {
-                            println!("{{\"event\":\"note\",\"appid\":{},\"text\":{}}}", g.appid, json_str(&msg));
-                        } else {
-                            eprintln!("note: {msg}");
-                        }
-                        None
-                    }
-                },
-                _ => None,
-            }
-        };
-        if json {
-            if let Some(s) = &share {
-                println!("{}", share_json(g, s));
-            }
-        } else {
-            println!("{}", game_line(g, share.as_ref(), name_width));
+        if !quick && counter.as_ref().map(|c| c.0) != Some(g.library.as_path()) {
+            let client = open_counter(cfg.as_ref(), d, &g.library).map_err(|e| {
+                let library = g.library.display().to_string();
+                let event = Event::new("note").text("drive", &d.drive).text("library", &library);
+                note(event, &e, &format!("{library}: {e}"));
+            });
+            counter = Some((&g.library, client.ok()));
+        }
+        let client = counter.as_mut().and_then(|c| c.1.as_mut());
+        let share = client.and_then(|c| {
+            let failed = |e| {
+                let text = format!("{}: {e}", g.name);
+                note(Event::new("note").add("appid", g.appid), &text, &text);
+            };
+            share_of(c, g).map_err(failed).ok()
+        });
+        match &share {
+            _ if !json => println!("{}", game_line(g, share.as_ref(), width)),
+            Some(s) => println!("{}", share_json(g, s)),
+            None => {}
         }
     }
     if json {
-        println!("{{\"event\":\"done\",\"games\":{}}}", games.len());
+        println!("{}", Event::new("done").add("games", games.len()).end());
     } else if games.is_empty() {
         for d in &drives {
             println!("{}", drive_heading(d, 0));
@@ -648,121 +527,82 @@ pub fn games(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Goes above the drive's `n` games.
 fn drive_heading(d: &DriveLibraries, n: usize) -> String {
-    let on = if d.drive.is_empty() { String::new() } else { format!(" on {}", d.drive) };
-    let at = if d.mounted.is_empty() { String::new() } else { format!(" ({})", d.mounted.join(", ")) };
-    match (n, d.libraries.len()) {
-        (_, 0) => {
-            format!("No Steam library{on}{at}: none up to {LIBRARY_DEPTH} folders deep (name one with --library DIR)")
-        }
-        (0, _) => format!(
-            "No Steam games{on}{at}, in {}",
-            d.libraries.iter().map(|l| l.display().to_string()).collect::<Vec<_>>().join(", ")
-        ),
-        _ => format!(
-            "Steam games{on}{at}, in {}:",
-            d.libraries.iter().map(|l| l.display().to_string()).collect::<Vec<_>>().join(", ")
-        ),
+    let mut place = String::new();
+    if !d.drive.is_empty() {
+        place += &format!(" on {}", d.drive);
     }
+    if !d.mounted.is_empty() {
+        place += &format!(" ({})", d.mounted.join(", "));
+    }
+    if d.libraries.is_empty() {
+        let none = format!("none up to {LIBRARY_DEPTH} folders deep (name one with --library DIR)");
+        return format!("No Steam library{place}: {none}");
+    }
+    let libraries: Vec<_> = d.libraries.iter().map(|l| l.display().to_string()).collect();
+    let (what, end) = if n == 0 { ("No Steam", "") } else { ("Steam", ":") };
+    format!("{what} games{place}, in {}{end}", libraries.join(", "))
 }
 
+/// `width`: of the name, in characters.
 fn game_line(g: &Game, share: Option<&Share>, width: usize) -> String {
-    let mut name: String = g.name.chars().take(width).collect();
-    if g.name.chars().count() > width {
-        name.pop();
-        name.push('\u{2026}');
+    let mut name = g.name.clone();
+    if name.chars().count() > width {
+        name = name.chars().take(width.saturating_sub(1)).chain(['\u{2026}']).collect();
     }
-    let pad = width.saturating_sub(name.chars().count());
-    let size = share.map_or(g.size, |s| s.bytes.max(g.size));
-    let mut line = format!("  {name}{}  {:>10}", " ".repeat(pad), control::human(size));
-    if let Some(s) = share {
-        match percent(s) {
-            Some(p) => line += &format!("  {p:>3}% on the SSD"),
-            None => line += "  (its blocks cannot be found on the disk)",
-        }
-    }
-    if !g.installed() {
-        line += "  (update pending)";
-    }
-    line
+    let size = share.map_or(0, |s| s.bytes).max(g.size);
+    let on_ssd = match share.map(percent) {
+        None => String::new(),
+        Some(Some(p)) => format!("  {p:>3}% on the SSD"),
+        Some(None) => "  (its blocks cannot be found on the disk)".into(),
+    };
+    let pending = if g.installed() { "" } else { "  (update pending)" };
+    format!("  {name:<width$}  {:>10}{on_ssd}{pending}", human(size))
 }
 
-/// The share of a game's blocks on the SSD, in whole percent (99 until
-/// every block is there).
+/// Rounded down: 100 only when every block is there. `None`: the blocks cannot be found.
 fn percent(s: &Share) -> Option<u64> {
-    if s.on_disk == 0 {
-        return (s.read_files == 0).then_some(100);
-    }
-    let p = s.on_ssd * 100 / s.on_disk;
-    Some(if p == 100 && s.on_ssd < s.on_disk { 99 } else { p })
+    let nothing = if s.read_files == 0 { Some(100) } else { None };
+    (s.on_ssd * 100).checked_div(s.on_disk).or(nothing)
 }
 
 fn game_json(drive: &str, g: &Game) -> String {
-    format!(
-        "{{\"event\":\"game\",\"drive\":{},\"library\":{},\"appid\":{},\"name\":{},\"installdir\":{},\"size\":{},\
-         \"last_played\":{},\"installed\":{},\"state_flags\":{},\"folders\":[{}]}}",
-        json_str(drive),
-        json_str(&g.library.display().to_string()),
-        g.appid,
-        json_str(&g.name),
-        json_str(&g.installdir),
-        g.size,
-        g.last_played.map_or("null".to_string(), |t| t.to_string()),
-        g.installed(),
-        g.state_flags,
-        g.folders.iter().map(|f| json_str(&f.display().to_string())).collect::<Vec<_>>().join(",")
-    )
+    let folders: Vec<_> = g.folders.iter().map(|f| prefetch::json_str(&f.display().to_string())).collect();
+    let e = Event::new("game").text("drive", drive).text("library", &g.library.display().to_string());
+    let e = e.add("appid", g.appid).text("name", &g.name).text("installdir", &g.installdir).add("size", g.size);
+    let e = e.add("last_played", g.last_played.map_or("null".into(), |t| t.to_string()));
+    let e = e.add("installed", g.installed()).add("state_flags", g.state_flags);
+    e.add("folders", format!("[{}]", folders.join(","))).end()
 }
 
 fn share_json(g: &Game, s: &Share) -> String {
-    format!(
-        "{{\"event\":\"share\",\"library\":{},\"appid\":{},\"files\":{},\"folders\":{},\"bytes\":{},\"on_disk\":{},\
-         \"on_ssd\":{},\"read_files\":{},\"read_bytes\":{},\"errors\":{}}}",
-        json_str(&g.library.display().to_string()),
-        g.appid,
-        s.files,
-        s.folders,
-        s.bytes,
-        s.on_disk,
-        s.on_ssd,
-        s.read_files,
-        s.read_bytes,
-        s.errors
-    )
+    let e = Event::new("share").text("library", &g.library.display().to_string()).add("appid", g.appid);
+    let e = e.add("files", s.files).add("folders", s.folders).add("bytes", s.bytes);
+    let e = e.add("on_disk", s.on_disk).add("on_ssd", s.on_ssd);
+    e.add("read_files", s.read_files).add("read_bytes", s.read_bytes).add("errors", s.errors).end()
 }
 
-/// The channel of the drive holding `library`, to count with.
-fn open_counter(cfg: Option<&Config>, d: &DriveLibraries, library: &Path) -> Result<Counter, String> {
+fn open_counter(cfg: Option<&Config>, d: &DriveLibraries, library: &Path) -> Result<Client, String> {
     let vol = volume_of(library)?;
     if let Some(why) = &vol.unmappable {
         return Err(format!("how much is on the SSD cannot be found: {why}"));
     }
-    let serial = match &vol.disk {
-        Disk::Serial(s) => Some(s.as_str()),
-        Disk::Other(what) => return Err(format!("it is on {what}, not on a drive cachedisk serves")),
-        Disk::Unknown => None,
-    };
-    let name = (!d.drive.is_empty()).then_some(d.drive.as_str());
-    let (_, client) = prefetch::connect(cfg, name, serial)?;
-    let unit = num(&client.hello, "unit").unwrap_or(64 << 10);
-    let size = num(&client.hello, "size").unwrap_or(u64::MAX);
-    let _ = field(&client.hello, "name").map(decode);
-    Ok(Counter { client, unit, size })
+    let serial = vol.serial().map_err(|e| format!("it is {e}"))?;
+    let drive = Some(d.drive.as_str()).filter(|name| !name.is_empty());
+    Ok(prefetch::connect(cfg, drive, serial)?.1)
 }
 
-/// How much of the game is on the SSD: its files walked and mapped, and the
-/// ranges counted by the drive.
-fn share_of(c: &mut Counter, g: &Game) -> Result<Share, String> {
-    let vol = volume_of(&g.library)?;
-    let w = prefetch::walk(&vol, &g.folders, &mut |_| {});
-    let ranges = prefetch::prepare(w.ranges.clone(), c.unit, c.size);
-    let count = c.client.ask_ranges("count", &ranges)?;
+fn share_of(c: &mut Client, g: &Game) -> Result<Share, String> {
+    let w = prefetch::walk(&volume_of(&g.library)?, &g.folders, &mut |_| {});
+    let (_, counted) = prefetch::count(c, w.ranges)?;
+    let bytes = |key| num(&counted, key).unwrap_or(0);
     Ok(Share {
         files: w.files,
         folders: w.folders,
         bytes: w.bytes,
-        on_disk: num(&count, "bytes").unwrap_or(0),
-        on_ssd: num(&count, "on_ssd").unwrap_or(0),
+        on_disk: bytes("bytes"),
+        on_ssd: bytes("on_ssd"),
         read_files: w.read.len() as u64,
         read_bytes: w.read.iter().map(|r| r.1).sum(),
         errors: w.errors,

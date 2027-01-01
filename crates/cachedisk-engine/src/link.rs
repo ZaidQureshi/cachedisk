@@ -16,32 +16,31 @@
 //! and nothing is written to it again. See `docs/hardening.md`, section 1.
 
 use crate::align::{AlignedBuf, BufPool};
-use crate::engine::Names;
-use crate::format::{self, ImageHeader, ImageState, HEADER_SIZE, IMAGE_HEADER_OFFSETS};
+use crate::engine::{warn_now, Names};
+use crate::format::{next_image, parse_image, ImageHeader, ImageState, HEADER_SIZE, IMAGE_HEADER_OFFSETS};
 use crate::storage::Storage;
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
-use std::thread::JoinHandle;
+use std::thread::{Builder, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// The NAS volume, which can go away and come back.
 pub trait NasDevice: Send + Sync {
-    /// Opens the volume: at start, and again when the open handle fails
-    /// (the disk may come back under another number).
+    /// Called at start, and again when the open handle fails: the disk may come back under another
+    /// number.
     fn open(&self) -> io::Result<Arc<dyn Storage>>;
 
-    /// Names the network connection that carries the volume. It changes
-    /// when the connection is made again, as after a NAS reboot. `None`
-    /// when it cannot be told.
+    /// Names the network connection that carries the volume, and changes when that is made again, as
+    /// after a NAS reboot. `None` when it cannot be told.
     fn connection(&self) -> Option<String> {
         None
     }
 }
 
-/// A NAS device that is always the same storage.
 pub struct FixedNas(pub Arc<dyn Storage>);
 
 impl NasDevice for FixedNas {
@@ -50,16 +49,13 @@ impl NasDevice for FixedNas {
     }
 }
 
-/// What a failed request means for the initiator, when it is not an error
-/// a device returned.
+/// What a failed request means for the initiator, when no device returned the error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
-    /// The NAS did not answer in time and may come back: retry later.
+    /// The NAS may come back: retry later.
     NasWaiting,
-    /// The NAS has not answered for a long time, or must not be used:
-    /// retrying soon will not help.
+    /// The NAS has been away for long, or must not be used: retrying soon will not help.
     NasDown,
-    /// The cache device failed.
     CacheDevice,
 }
 
@@ -77,7 +73,6 @@ impl fmt::Display for FaultError {
 
 impl std::error::Error for FaultError {}
 
-/// An error that carries a [`Fault`].
 pub fn fault_error(fault: Fault, msg: impl Into<String>) -> io::Error {
     let kind = match fault {
         Fault::NasWaiting => io::ErrorKind::TimedOut,
@@ -87,74 +82,71 @@ pub fn fault_error(fault: Fault, msg: impl Into<String>) -> io::Error {
     io::Error::new(kind, FaultError { fault, msg: msg.into() })
 }
 
-/// The [`Fault`] an error carries, if any.
 pub fn fault_of(e: &io::Error) -> Option<Fault> {
-    e.get_ref().and_then(|x| x.downcast_ref::<FaultError>()).map(|f| f.fault)
+    Some(e.get_ref()?.downcast_ref::<FaultError>()?.fault)
 }
 
-/// Runs `f` on a thread of its own and waits up to `wait` for it (inline
-/// when `wait` is zero); `None` if it did not finish in time.
+fn spawn_nas(f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+    Builder::new().name("cachedisk-nas".into()).spawn(f)
+}
+
+/// Runs `f` on a thread of its own, or inline when `wait` is zero; `None` if it did not finish in time.
 pub(crate) fn with_deadline<R: Send + 'static>(wait: Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
     if wait.is_zero() {
         return Some(f());
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("cachedisk-nas".into())
-        .spawn(move || {
-            let _ = tx.send(f());
-        })
-        .ok()?;
+    let run = move || {
+        let _ = tx.send(f());
+    };
+    spawn_nas(run).ok()?;
     rx.recv_timeout(wait).ok()
 }
 
-/// The link's timing.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct LinkOptions {
-    /// Deadline of a foreground request (one Windows waits for). Zero runs
-    /// requests on the caller's thread, without deadlines (tests).
+    /// Deadline of the requests that are not writeback's. Zero runs every request on the caller's
+    /// thread, without deadlines (tests).
     pub wait: Duration,
-    /// Deadline of a writeback request.
     pub writeback_wait: Duration,
-    /// After the link has been down this long, foreground requests fail at
-    /// once instead of waiting.
+    /// Once the link has been down this long, foreground requests fail at once.
     pub fail_fast: Duration,
-    /// Least time between two probes while the link is down.
+    /// Least time between two probes.
     pub probe_interval: Duration,
-    /// Time between two header checks while it is up (background thread).
+    /// Time between two header checks while the link is up; zero starts no monitor.
     pub check_interval: Duration,
     pub write_back: bool,
-    /// What messages call the volume and its place.
     pub names: Names,
 }
 
-/// What a request is for, which sets how long it may take and whether it
-/// waits for the link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
-    /// A request Windows waits for: it waits for the link up to its
-    /// deadline, unless the link has been down for `fail_fast`.
+    /// Windows waits for it: waits for the link up to its deadline, and is tried again once if the NAS
+    /// came back through a new handle or connection.
     Foreground,
-    /// Writeback: never waits for the link.
+    /// Never waits for the link.
     Writeback,
-    /// May be skipped (TRIMs): fails at once when the link is not up, and
-    /// its errors do not take the link down.
+    /// May be skipped (TRIMs): fails at once when the link is not up, never probes it, and its errors do
+    /// not take it down.
     Advisory,
-    /// Reads ahead of use (prefetch): like `Advisory`, it fails at once
-    /// when the link is not up, never probes it, and its errors do not take
-    /// it down (the monitor's header checks notice a dead connection).
+    /// Reads ahead of use (prefetch): like `Advisory`, it fails at once when the link is not up, never probes
+    /// it, and its errors do not take it down (the monitor's header checks notice a dead connection).
     Prefetch,
 }
 
-/// A class and the time by which the request must be answered. One
-/// operation that makes several NAS requests shares one.
+impl Class {
+    fn skippable(self) -> bool {
+        matches!(self, Class::Advisory | Class::Prefetch)
+    }
+}
+
+/// When a request must be answered. The requests of one operation share one.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Due {
     pub class: Class,
     pub deadline: Instant,
-    /// Fail unless the link's up epoch is still this one: writeback must
-    /// not send after the link went down and came back until it has
-    /// started again from the verified point.
+    /// Fail unless this is still the link's up epoch: after an outage writeback must start again from
+    /// the verified point before it sends more.
     pub epoch: Option<u64>,
 }
 
@@ -164,124 +156,122 @@ impl Due {
     }
 }
 
-/// The link's state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LinkState {
+    #[default]
     Up,
-    /// A request failed or timed out; probes look for the NAS.
     Down,
-    /// The volume is not the one this process attached: nothing is written
-    /// to it again.
+    /// The volume is not the one this process attached: nothing is written to it again.
     Fenced,
 }
 
-/// The link's state, for statistics and alerts.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct LinkStatus {
     pub state: LinkState,
-    /// Time in this state.
     pub duration: Duration,
-    /// Why the link went down or was fenced.
+    /// Why the link last went down or was fenced.
     pub reason: String,
-    /// Times it went down.
     pub outages: u64,
-    /// Requests that outlived their deadline and are still running.
+    /// Requests past their deadline that are still running.
     pub abandoned: u64,
     /// Requests that outlived their deadline, in all.
     pub timeouts: u64,
-    /// Times the connection identity was read, and the time that took.
+    /// Times the connection was asked for, and the time that took.
     pub connection_checks: u64,
     pub connection_check_time: Duration,
 }
 
 struct State {
-    state: LinkState,
+    /// Without `duration`, which `since` gives.
+    status: LinkStatus,
     since: Instant,
-    reason: String,
-    outages: u64,
-    /// Counts the times the link came up again.
     up_epoch: u64,
-    /// Counts new handles and connection changes the probes found. A
-    /// request that failed is tried again only if it changed.
+    /// Counts the new handles and connections that probes found.
     incarnation: u64,
     dev: Arc<dyn Storage>,
-    abandoned: u64,
     abandoned_writes: u64,
     probing: bool,
     next_probe: Instant,
-    /// The connection as the background thread saw it last.
     conn: Option<String>,
     stop: bool,
 }
 
+impl State {
+    fn enter(&mut self, state: LinkState) {
+        self.status.state = state;
+        self.since = Instant::now();
+    }
+
+    fn can_probe(&self) -> bool {
+        self.status.state == LinkState::Down && !self.probing && self.abandoned_writes == 0
+    }
+
+    fn probe_due(&self) -> bool {
+        self.can_probe() && Instant::now() >= self.next_probe
+    }
+}
+
 /// The volume header as this process wrote it.
 struct HeaderTrack {
-    /// The newest header written successfully, and its copy.
+    /// The newest one written successfully, and its copy.
     current: ImageHeader,
     copy: usize,
-    /// The newest header a write was started for (it may have landed).
+    /// The newest one a write was started for, which may have landed.
     attempt: ImageHeader,
-    /// Sequence of the newest header known to be durable on the NAS.
+    /// Sequence of the newest one known to be durable on the NAS.
     durable_seq: u64,
-    /// A header write failed: find out which copy is newest before the
-    /// next one.
+    /// A write failed: find out which copy is newest before the next one.
     resync: bool,
-    /// Size and sector size the volume must keep.
+    /// What the volume must keep, in bytes.
     min_size: u64,
     sector: u32,
 }
 
-/// Header checks a verdict can fail. `noun` is what messages call the
-/// volume.
+/// Whether `found` can be what this process left on the volume, which messages call `noun`.
 fn verdict(found: &ImageHeader, t: &HeaderTrack, noun: &str) -> Result<(), String> {
-    let cur = &t.current;
-    if found.image_uuid != cur.image_uuid {
-        return Err(format!("the {noun} now holds another cachedisk volume ({})", found.image_uuid));
-    }
-    if found.generation > cur.generation || (found.generation == cur.generation && found.cache_uuid != cur.cache_uuid) {
-        return Err(format!(
+    let (cur, seq) = (&t.current, found.sequence);
+    let rolled_back = "(was the zvol rolled back to a snapshot, or restored?)";
+    let changed = |ours: &ImageHeader| seq == ours.sequence && found != ours;
+    let why = if found.image_uuid != cur.image_uuid {
+        format!("the {noun} now holds another cachedisk volume ({})", found.image_uuid)
+    } else if found.generation < cur.generation {
+        format!(
+            "the volume went back in time: its generation is {}, but this cache attached generation {} {rolled_back}",
+            found.generation, cur.generation
+        )
+    } else if (found.generation, found.cache_uuid) != (cur.generation, cur.cache_uuid) {
+        format!(
             "the volume was attached by cache {} since (generation {}, this cache attached {})",
             found.cache_uuid, found.generation, cur.generation
-        ));
-    }
-    if found.generation < cur.generation {
-        return Err(format!(
-            "the volume went back in time: its generation is {}, but this cache attached generation {} \
-             (was the zvol rolled back to a snapshot, or restored?)",
-            found.generation, cur.generation
-        ));
-    }
-    if found.sequence < t.durable_seq {
-        return Err(format!(
-            "the volume went back in time: its header is write {} of this attach, but write {} was flushed \
-             (was the zvol rolled back to a snapshot, or restored?)",
-            found.sequence, t.durable_seq
-        ));
-    }
-    if found.sequence > t.attempt.sequence {
-        return Err(format!(
-            "the volume header was written by something else (write {}, this process wrote up to {})",
-            found.sequence, t.attempt.sequence
-        ));
-    }
-    let same_as = |h: &ImageHeader| found.sequence != h.sequence || found == h;
-    if !same_as(cur) || !same_as(&t.attempt) {
-        return Err(format!("the volume header (write {}) was changed by something else", found.sequence));
-    }
-    Ok(())
+        )
+    } else if seq < t.durable_seq {
+        format!(
+            "the volume went back in time: its header is write {seq} of this attach, but write {} was flushed \
+             {rolled_back}",
+            t.durable_seq
+        )
+    } else if seq > t.attempt.sequence {
+        format!(
+            "the volume header was written by something else (write {seq}, this process wrote up to {})",
+            t.attempt.sequence
+        )
+    } else if changed(cur) || changed(&t.attempt) {
+        format!("the volume header (write {seq}) was changed by something else")
+    } else {
+        return Ok(());
+    };
+    Err(why)
 }
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Threads that run NAS requests. A thread stuck in a request that will
-/// never finish only costs a thread; more are started as needed, up to a
-/// limit, and idle ones exit.
+/// Threads that run NAS requests. One stuck in a request that never finishes only costs a thread.
 struct Pool {
     q: Mutex<PoolQ>,
     work: Condvar,
-    max: usize,
 }
 
+#[derive(Default)]
 struct PoolQ {
     jobs: VecDeque<Job>,
     idle: usize,
@@ -290,114 +280,82 @@ struct PoolQ {
 }
 
 const POOL_MAX: usize = 96;
+/// Idle threads beyond these exit after `POOL_IDLE`.
 const POOL_KEEP: usize = 4;
 const POOL_IDLE: Duration = Duration::from_secs(30);
 
 impl Pool {
-    fn new(max: usize) -> Arc<Pool> {
-        Arc::new(Pool {
-            q: Mutex::new(PoolQ { jobs: VecDeque::new(), idle: 0, threads: 0, stop: false }),
-            work: Condvar::new(),
-            max,
-        })
-    }
-
-    fn lock(&self) -> MutexGuard<'_, PoolQ> {
-        self.q.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn submit(self: &Arc<Self>, job: Job) {
-        let mut q = self.lock();
+        let mut q = lock(&self.q);
         q.jobs.push_back(job);
-        if q.idle < q.jobs.len() && q.threads < self.max {
+        if q.idle < q.jobs.len() && q.threads < POOL_MAX {
             let me = self.clone();
-            let spawned = std::thread::Builder::new().name("cachedisk-nas".into()).spawn(move || me.worker());
-            if spawned.is_ok() {
-                q.threads += 1;
-            }
+            q.threads += spawn_nas(move || me.work()).is_ok() as usize;
         }
         drop(q);
         self.work.notify_one();
     }
 
-    fn worker(&self) {
-        let mut q = self.lock();
+    fn work(&self) {
+        let mut q = lock(&self.q);
         loop {
             if let Some(job) = q.jobs.pop_front() {
                 drop(q);
                 job();
-                q = self.lock();
+                q = lock(&self.q);
                 continue;
             }
             if q.stop {
                 break;
             }
             q.idle += 1;
-            let (g, t) = self.work.wait_timeout(q, POOL_IDLE).unwrap_or_else(|e| e.into_inner());
-            q = g;
+            let (guard, waited) = self.work.wait_timeout(q, POOL_IDLE).unwrap_or_else(|e| e.into_inner());
+            q = guard;
             q.idle -= 1;
-            if t.timed_out() && q.jobs.is_empty() && q.threads > POOL_KEEP {
+            if waited.timed_out() && q.jobs.is_empty() && q.threads > POOL_KEEP {
                 break;
             }
         }
         q.threads -= 1;
     }
-
-    fn stop(&self) {
-        self.lock().stop = true;
-        self.work.notify_all();
-    }
 }
 
-/// Where a request's result goes.
-struct Slot<R> {
-    m: Mutex<SlotState<R>>,
-    done: Condvar,
-}
-
-enum SlotState<R> {
+/// A job on the pool, shared with the caller that waits for it.
+enum Call<R> {
     Queued,
     Running,
-    Done(io::Result<R>),
-    /// The caller gave up before the request started: it never runs.
-    Cancelled,
-    /// The caller gave up while it ran.
-    Abandoned,
+    Done(R),
+    /// The caller has the result or gave up.
+    Left,
 }
 
-enum Outcome<R> {
-    Done(io::Result<R>),
-    TimedOut,
+/// The NAS link of one engine; its requests are methods of [`Inner`].
+pub(crate) struct NasLink {
+    inner: Arc<Inner>,
+    monitor: Mutex<Option<JoinHandle<()>>>,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     device: Arc<dyn NasDevice>,
     opts: LinkOptions,
     st: Mutex<State>,
+    /// The state changed, or an abandoned request finished.
     changed: Condvar,
     header: Mutex<HeaderTrack>,
-    /// Serializes header writes and checks.
     header_io: Mutex<()>,
+    /// `None` runs requests inline.
     pool: Option<Arc<Pool>>,
     bufs: BufPool,
-    timeouts: AtomicU64,
     probes: AtomicU64,
-    conn_checks: AtomicU64,
-    conn_ns: AtomicU64,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         if let Some(p) = &self.pool {
-            p.stop();
+            lock(&p.q).stop = true;
+            p.work.notify_all();
         }
     }
-}
-
-/// The NAS link of one engine.
-pub(crate) struct NasLink {
-    inner: Arc<Inner>,
-    monitor: Mutex<Option<JoinHandle<()>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -409,8 +367,7 @@ fn secs(d: Duration) -> String {
 }
 
 impl NasLink {
-    /// A link over `dev`, the volume as `device` opened it. `header` is the
-    /// volume's newest header and `copy` the copy that holds it.
+    /// `dev` is the volume as `device` opened it, `header` its newest header and `copy` where that is.
     pub(crate) fn new(
         device: Arc<dyn NasDevice>,
         dev: Arc<dyn Storage>,
@@ -419,183 +376,66 @@ impl NasLink {
         opts: LinkOptions,
     ) -> NasLink {
         let now = Instant::now();
-        let min_size = header.data_offset + header.virtual_size;
-        let sector = dev.sector_size();
+        let track = HeaderTrack {
+            min_size: header.data_offset + header.virtual_size,
+            sector: dev.sector_size(),
+            current: header.clone(),
+            copy,
+            attempt: header,
+            durable_seq: 0,
+            resync: false,
+        };
+        let state = State {
+            status: LinkStatus::default(),
+            since: now,
+            up_epoch: 0,
+            incarnation: 0,
+            dev,
+            abandoned_writes: 0,
+            probing: false,
+            next_probe: now,
+            conn: None,
+            stop: false,
+        };
         let inner = Inner {
             device,
             opts,
-            st: Mutex::new(State {
-                state: LinkState::Up,
-                since: now,
-                reason: String::new(),
-                outages: 0,
-                up_epoch: 0,
-                incarnation: 0,
-                dev,
-                abandoned: 0,
-                abandoned_writes: 0,
-                probing: false,
-                next_probe: now,
-                conn: None,
-                stop: false,
-            }),
+            st: Mutex::new(state),
             changed: Condvar::new(),
-            header: Mutex::new(HeaderTrack {
-                current: header.clone(),
-                copy,
-                attempt: header,
-                durable_seq: 0,
-                resync: false,
-                min_size,
-                sector,
-            }),
+            header: Mutex::new(track),
             header_io: Mutex::new(()),
-            pool: (!opts.wait.is_zero()).then(|| Pool::new(POOL_MAX)),
+            pool: (!opts.wait.is_zero()).then(|| Arc::new(Pool { q: Mutex::default(), work: Condvar::new() })),
             bufs: BufPool::new(32, 16 << 20),
-            timeouts: AtomicU64::new(0),
             probes: AtomicU64::new(0),
-            conn_checks: AtomicU64::new(0),
-            conn_ns: AtomicU64::new(0),
         };
         let conn = inner.connection();
-        lock(&inner.st).conn = conn;
+        inner.lock().conn = conn;
         NasLink { inner: Arc::new(inner), monitor: Mutex::new(None) }
     }
 
-    pub(crate) fn due(&self, class: Class) -> Due {
-        let o = &self.inner.opts;
-        let wait = match class {
-            Class::Foreground | Class::Advisory | Class::Prefetch => o.wait,
-            Class::Writeback => o.writeback_wait,
-        };
-        Due { class, deadline: Instant::now() + wait, epoch: None }
-    }
-
-    /// A deadline a third longer than [`NasLink::due`], for operations that
-    /// flush the NAS: a flush waits for everything the NAS holds unflushed.
-    pub(crate) fn due_flush(&self, class: Class) -> Due {
-        let d = self.due(class);
-        let extra = match class {
-            Class::Writeback => self.inner.opts.writeback_wait,
-            _ => self.inner.opts.wait,
-        } / 3;
-        Due { deadline: d.deadline + extra, ..d }
-    }
-
-    pub(crate) fn state(&self) -> LinkState {
-        lock(&self.inner.st).state
-    }
-
-    /// Counts the times the link came up again; writeback starts again from
-    /// the verified point when it changes.
-    pub(crate) fn up_epoch(&self) -> u64 {
-        lock(&self.inner.st).up_epoch
-    }
-
-    pub(crate) fn status(&self) -> LinkStatus {
-        let st = lock(&self.inner.st);
-        LinkStatus {
-            state: st.state,
-            duration: st.since.elapsed(),
-            reason: st.reason.clone(),
-            outages: st.outages,
-            abandoned: st.abandoned,
-            timeouts: self.inner.timeouts.load(Relaxed),
-            connection_checks: self.inner.conn_checks.load(Relaxed),
-            connection_check_time: Duration::from_nanos(self.inner.conn_ns.load(Relaxed)),
-        }
-    }
-
-    pub(crate) fn read(&self, off: u64, buf: &mut [u8], due: Due) -> io::Result<()> {
-        let len = buf.len();
-        let inner = self.inner.clone();
-        let b = self.inner.request(due, false, || {
-            let inner = inner.clone();
-            move |dev: &dyn Storage| {
-                let mut b = inner.bufs.take(len);
-                match dev.read_at(off, &mut b) {
-                    Ok(()) => Ok(b),
-                    Err(e) => {
-                        inner.bufs.put(b);
-                        Err(e)
-                    }
-                }
-            }
-        })?;
-        buf.copy_from_slice(&b);
-        self.inner.bufs.put(b);
-        Ok(())
-    }
-
-    pub(crate) fn write(&self, off: u64, data: &[u8], due: Due) -> io::Result<()> {
-        self.inner.write(off, data, due)
-    }
-
-    /// Flushes the NAS. A header written before is durable afterwards only
-    /// if the connection did not change meanwhile: the caller then calls
-    /// [`NasLink::header_durable`].
-    pub(crate) fn flush(&self, due: Due) -> io::Result<()> {
-        self.inner.request(due, false, || |dev: &dyn Storage| dev.flush())
-    }
-
-    pub(crate) fn trim(&self, off: u64, len: u64, due: Due) -> io::Result<()> {
-        self.inner.request(due, true, || move |dev: &dyn Storage| dev.trim(off, len))
-    }
-
-    /// The connection that carries the volume now (`None` if it cannot be
-    /// told within a few seconds).
-    pub(crate) fn connection(&self) -> Option<String> {
-        self.inner.connection()
-    }
-
-    /// Records that the header with sequence `seq` is durable on the NAS.
-    pub(crate) fn header_durable(&self, seq: u64) {
-        let mut t = lock(&self.inner.header);
-        t.durable_seq = t.durable_seq.max(seq);
-    }
-
-    /// Writes the header that follows the newest one after `change`, into
-    /// the other copy. It is durable after the next NAS flush.
-    pub(crate) fn write_header(&self, change: impl FnOnce(&mut ImageHeader), due: Due) -> io::Result<ImageHeader> {
-        self.inner.write_header(change, due)
-    }
-
-    /// Reads the volume header back and compares it with the one this
-    /// process wrote. One that differs fences the link.
-    pub(crate) fn check_header(&self, due: Due) -> io::Result<()> {
-        self.inner.check_header(due)
-    }
-
-    /// Probes the NAS if the link is down and a probe is due; returns the
-    /// state afterwards.
-    pub(crate) fn probe_if_due(&self) -> LinkState {
-        self.inner.probe_if_due()
-    }
-
-    /// Fences the link: nothing is written to the volume again.
-    #[cfg(test)]
-    pub(crate) fn fence(&self, why: &str) {
-        self.inner.fence(why.to_string());
-    }
-
-    /// Starts the thread that probes while the link is down and checks the
-    /// header while it is up.
+    /// Starts the thread that probes while the link is down and checks the header while it is up.
     pub(crate) fn start_monitor(&self) -> io::Result<()> {
-        let mut slot = lock(&self.monitor);
-        if slot.is_none() && !self.inner.opts.check_interval.is_zero() {
-            let weak = Arc::downgrade(&self.inner);
-            *slot = Some(std::thread::Builder::new().name("cachedisk-link".into()).spawn(move || monitor(weak))?);
+        let mut thread = lock(&self.monitor);
+        if thread.is_none() && !self.opts.check_interval.is_zero() {
+            let link = Arc::downgrade(&self.inner);
+            *thread = Some(Builder::new().name("cachedisk-link".into()).spawn(move || monitor(link))?);
         }
         Ok(())
     }
 
-    /// Stops the background thread. Requests still work.
     pub(crate) fn stop_monitor(&self) {
-        lock(&self.inner.st).stop = true;
-        self.inner.changed.notify_all();
-        if let Some(h) = lock(&self.monitor).take() {
-            let _ = h.join();
+        self.inner.lock().stop = true;
+        self.changed.notify_all();
+        if let Some(thread) = lock(&self.monitor).take() {
+            let _ = thread.join();
         }
+    }
+}
+
+impl Deref for NasLink {
+    type Target = Arc<Inner>;
+    fn deref(&self) -> &Arc<Inner> {
+        &self.inner
     }
 }
 
@@ -610,114 +450,6 @@ impl Inner {
         lock(&self.st)
     }
 
-    fn write(self: &Arc<Self>, off: u64, data: &[u8], due: Due) -> io::Result<()> {
-        let mut b = self.bufs.take(data.len());
-        b.copy_from_slice(data);
-        let b = Arc::new(b);
-        self.request(due, true, || {
-            let b = b.clone();
-            move |dev: &dyn Storage| dev.write_at(off, &b)
-        })?;
-        if let Ok(b) = Arc::try_unwrap(b) {
-            self.bufs.put(b);
-        }
-        Ok(())
-    }
-
-    fn write_header(self: &Arc<Self>, change: impl FnOnce(&mut ImageHeader), due: Due) -> io::Result<ImageHeader> {
-        let _io = lock(&self.header_io);
-        if lock(&self.header).resync {
-            // A header write failed and may or may not have landed: find
-            // the newest copy, and check that it is ours.
-            let (found, copy) = self.read_header(due)?;
-            let mut t = lock(&self.header);
-            if let Err(why) = verdict(&found, &t, self.opts.names.noun) {
-                drop(t);
-                self.fence(why.clone());
-                return Err(fault_error(Fault::NasDown, why));
-            }
-            t.current = found;
-            t.copy = copy;
-            t.resync = false;
-        }
-        let (cur, copy, attempt_seq) = {
-            let t = lock(&self.header);
-            (t.current.clone(), t.copy, t.attempt.sequence)
-        };
-        let mut next = format::next_image(&cur, change);
-        next.sequence = next.sequence.max(attempt_seq + 1);
-        let other = 1 - copy.min(1);
-        lock(&self.header).attempt = next.clone();
-        let r = self.write(IMAGE_HEADER_OFFSETS[other], &next.encode(), due);
-        let mut t = lock(&self.header);
-        match r {
-            Ok(()) => {
-                t.current = next.clone();
-                t.copy = other;
-                Ok(next)
-            }
-            Err(e) => {
-                t.resync = true;
-                Err(e)
-            }
-        }
-    }
-
-    fn check_header(self: &Arc<Self>, due: Due) -> io::Result<()> {
-        let _io = lock(&self.header_io);
-        let (found, _) = self.read_header(due)?;
-        let t = lock(&self.header);
-        if let Err(why) = verdict(&found, &t, self.opts.names.noun) {
-            drop(t);
-            self.fence(why.clone());
-            return Err(fault_error(Fault::NasDown, why));
-        }
-        Ok(())
-    }
-
-    /// Runs one request: waits for the link as its class allows, runs it
-    /// with the deadline, and takes the link down if it fails or times out.
-    /// A foreground request that failed waits for the probes' verdict: if
-    /// the link comes back through a new handle or connection the request
-    /// is tried once more; if it comes back as it was, the error was the
-    /// request's own and is returned.
-    fn request<R, F>(self: &Arc<Self>, due: Due, changes: bool, make: impl Fn() -> F) -> io::Result<R>
-    where
-        R: Send + 'static,
-        F: FnOnce(&dyn Storage) -> io::Result<R> + Send + 'static,
-    {
-        let mut retried = false;
-        loop {
-            let (dev, incarnation) = self.admit(due)?;
-            match self.run(make(), dev, due.deadline, changes) {
-                Outcome::Done(Ok(r)) => return Ok(r),
-                Outcome::Done(Err(e)) => {
-                    if matches!(due.class, Class::Advisory | Class::Prefetch) {
-                        return Err(e);
-                    }
-                    self.go_down(format!("a {} request failed: {e}", self.opts.names.place));
-                    if due.class != Class::Foreground || retried {
-                        return Err(e);
-                    }
-                    match self.verdict_after_failure(due, incarnation) {
-                        Verdict::Same => return Err(e),
-                        Verdict::Changed => retried = true,
-                        Verdict::Down(f) => return Err(f),
-                    }
-                }
-                Outcome::TimedOut => {
-                    let msg = format!(
-                        "the {} did not answer within {}",
-                        self.opts.names.place,
-                        secs(self.wait_of(due.class))
-                    );
-                    self.go_down(msg.clone());
-                    return Err(fault_error(Fault::NasWaiting, msg));
-                }
-            }
-        }
-    }
-
     fn wait_of(&self, class: Class) -> Duration {
         match class {
             Class::Writeback => self.opts.writeback_wait,
@@ -725,418 +457,434 @@ impl Inner {
         }
     }
 
-    /// Waits until the link is up (as the class allows) and returns its
-    /// handle and incarnation.
-    fn admit(&self, due: Due) -> io::Result<(Arc<dyn Storage>, u64)> {
+    pub(crate) fn due(&self, class: Class) -> Due {
+        Due { class, deadline: Instant::now() + self.wait_of(class), epoch: None }
+    }
+
+    /// A third longer than [`Inner::due`], for a flush, which waits for everything the NAS holds
+    /// unflushed.
+    pub(crate) fn due_flush(&self, class: Class) -> Due {
+        let due = self.due(class);
+        Due { deadline: due.deadline + self.wait_of(class) / 3, ..due }
+    }
+
+    pub(crate) fn state(&self) -> LinkState {
+        self.lock().status.state
+    }
+
+    /// Counts the times the link came up again; see [`Due::epoch`].
+    pub(crate) fn up_epoch(&self) -> u64 {
+        self.lock().up_epoch
+    }
+
+    pub(crate) fn status(&self) -> LinkStatus {
+        let st = self.lock();
+        LinkStatus { duration: st.since.elapsed(), ..st.status.clone() }
+    }
+
+    pub(crate) fn read(self: &Arc<Self>, off: u64, buf: &mut [u8], due: Due) -> io::Result<()> {
+        let b = self.read_buf(off, buf.len(), due)?;
+        buf.copy_from_slice(&b);
+        self.bufs.put(b);
+        Ok(())
+    }
+
+    // Requests have buffers of their own, since an abandoned one outlives its caller's.
+    fn read_buf(self: &Arc<Self>, off: u64, len: usize, due: Due) -> io::Result<AlignedBuf> {
+        let me = self.clone();
+        self.request(due, false, move |dev| {
+            let mut b = me.bufs.take(len);
+            dev.read_at(off, &mut b).map(|()| b)
+        })
+    }
+
+    pub(crate) fn write(self: &Arc<Self>, off: u64, data: &[u8], due: Due) -> io::Result<()> {
+        let mut b = self.bufs.take(data.len());
+        b.copy_from_slice(data);
+        let b = Arc::new(b);
+        let sent = b.clone();
+        self.request(due, true, move |dev| dev.write_at(off, &sent))?;
+        if let Ok(b) = Arc::try_unwrap(b) {
+            self.bufs.put(b);
+        }
+        Ok(())
+    }
+
+    /// A header written before is durable afterwards only if the connection did not change meanwhile;
+    /// the caller then calls [`Inner::header_durable`].
+    pub(crate) fn flush(self: &Arc<Self>, due: Due) -> io::Result<()> {
+        self.request(due, false, |dev| dev.flush())
+    }
+
+    pub(crate) fn trim(self: &Arc<Self>, off: u64, len: u64, due: Due) -> io::Result<()> {
+        self.request(due, true, move |dev| dev.trim(off, len))
+    }
+
+    /// The connection that carries the volume now, if it can be told within a few seconds.
+    pub(crate) fn connection(&self) -> Option<String> {
+        let t = Instant::now();
+        let device = self.device.clone();
+        let conn = self.run(self.probe_deadline(), None, move || device.connection()).flatten();
         let mut st = self.lock();
-        let mut probed = false;
+        st.status.connection_checks += 1;
+        st.status.connection_check_time += t.elapsed();
+        conn
+    }
+
+    pub(crate) fn header_durable(&self, seq: u64) {
+        let mut t = lock(&self.header);
+        t.durable_seq = t.durable_seq.max(seq);
+    }
+
+    /// Writes the header that follows the newest one after `change`, into the other copy. It is durable
+    /// after the next flush.
+    pub(crate) fn write_header(
+        self: &Arc<Self>,
+        change: impl FnOnce(&mut ImageHeader),
+        due: Due,
+    ) -> io::Result<ImageHeader> {
+        let _io = lock(&self.header_io);
+        if lock(&self.header).resync {
+            let (current, copy) = self.checked_header(due)?;
+            let mut t = lock(&self.header);
+            t.current = current;
+            t.copy = copy;
+            t.resync = false;
+        }
+        let t = lock(&self.header);
+        let (current, other, attempted) = (t.current.clone(), 1 - t.copy.min(1), t.attempt.sequence);
+        drop(t);
+        let mut next = next_image(&current, change);
+        next.sequence = next.sequence.max(attempted + 1);
+        lock(&self.header).attempt = next.clone();
+        let written = self.write(IMAGE_HEADER_OFFSETS[other], &next.encode(), due);
+        let mut t = lock(&self.header);
+        t.resync = written.is_err(); // it may have landed all the same
+        written?;
+        t.current = next.clone();
+        t.copy = other;
+        Ok(next)
+    }
+
+    /// Fences the link if the header on the volume is not the one this process wrote.
+    pub(crate) fn check_header(self: &Arc<Self>, due: Due) -> io::Result<()> {
+        let _io = lock(&self.header_io);
+        self.checked_header(due).map(|_| ())
+    }
+
+    /// The newest header on the volume, which is ours, and its copy.
+    fn checked_header(self: &Arc<Self>, due: Due) -> io::Result<(ImageHeader, usize)> {
+        let found = newest_header(|off| self.read_buf(off, HEADER_SIZE, due))?;
+        let ours = verdict(&found.0, &lock(&self.header), self.opts.names.noun);
+        ours.map_err(|why| fault_error(Fault::NasDown, self.fence(&why)))?;
+        Ok(found)
+    }
+
+    /// Runs `op` when the link admits its class, and takes the link down if it fails or times out.
+    /// `changes` says that it writes. A foreground request that failed waits for a probe: if that finds
+    /// the link as it was, the error was the request's own.
+    fn request<R: Send + 'static>(
+        self: &Arc<Self>,
+        due: Due,
+        changes: bool,
+        op: impl Fn(&dyn Storage) -> io::Result<R> + Send + Sync + 'static,
+    ) -> io::Result<R> {
+        let place = self.opts.names.place;
+        let op = Arc::new(op);
+        let mut retried = false;
         loop {
-            match st.state {
+            let (dev, incarnation) = self.admit(due)?;
+            let op = op.clone();
+            let Some(result) = self.run(due.deadline, Some((self, changes)), move || op(&*dev)) else {
+                self.lock().status.timeouts += 1;
+                let msg = format!("the {place} did not answer within {}", secs(self.wait_of(due.class)));
+                self.go_down(msg.clone());
+                return Err(fault_error(Fault::NasWaiting, msg));
+            };
+            let e = match result {
+                Err(e) if !due.class.skippable() => e,
+                result => return result,
+            };
+            self.go_down(format!("a {place} request failed: {e}"));
+            if due.class != Class::Foreground || retried || self.admit(due)?.1 == incarnation {
+                return Err(e);
+            }
+            retried = true;
+        }
+    }
+
+    /// Waits until the link is up, as the class allows; returns its handle and incarnation.
+    fn admit(&self, due: Due) -> io::Result<(Arc<dyn Storage>, u64)> {
+        let names = &self.opts.names;
+        let waiting = |msg| Err(fault_error(Fault::NasWaiting, msg));
+        let down = |msg| Err(fault_error(Fault::NasDown, msg));
+        let foreground = due.class == Class::Foreground;
+        let mut probed = false;
+        let mut st = self.lock();
+        loop {
+            match st.status.state {
                 LinkState::Up if due.epoch.is_some_and(|e| e != st.up_epoch) => {
-                    return Err(fault_error(
-                        Fault::NasWaiting,
-                        format!(
-                            "the {} was unreachable since writeback last started from its verified point",
-                            self.opts.names.place
-                        ),
+                    return waiting(format!(
+                        "the {} was unreachable since writeback last started from its verified point",
+                        names.place
                     ))
                 }
                 LinkState::Up => return Ok((st.dev.clone(), st.incarnation)),
-                LinkState::Fenced => {
-                    return Err(fault_error(
-                        Fault::NasDown,
-                        format!("the {} is not used: {}", self.opts.names.noun, st.reason),
-                    ))
-                }
+                LinkState::Fenced => return down(format!("the {} is not used: {}", names.noun, st.status.reason)),
                 LinkState::Down => {}
             }
             let down_for = st.since.elapsed();
-            let fail_fast = due.class == Class::Foreground && down_for >= self.opts.fail_fast;
-            if fail_fast {
-                return Err(fault_error(
-                    Fault::NasDown,
-                    format!("the {} has not answered for {}: {}", self.opts.names.place, secs(down_for), st.reason),
-                ));
+            if foreground && down_for >= self.opts.fail_fast {
+                let down_for = secs(down_for);
+                return down(format!("the {} has not answered for {down_for}: {}", names.place, st.status.reason));
             }
-            let now = Instant::now();
-            let may_probe = !matches!(due.class, Class::Advisory | Class::Prefetch) && (self.pool.is_some() || !probed);
-            if may_probe && !st.probing && st.abandoned_writes == 0 && now >= st.next_probe {
+            // Without a pool nothing waits, so one probe has to do.
+            if !due.class.skippable() && (self.pool.is_some() || !probed) && st.probe_due() {
                 drop(st);
                 self.probe();
                 probed = true;
                 st = self.lock();
                 continue;
             }
-            let not_up = || {
-                fault_error(
-                    Fault::NasWaiting,
-                    format!("the {} is not reachable: {}", self.opts.names.place, self.lock().reason),
-                )
-            };
-            if due.class != Class::Foreground || self.pool.is_none() || now >= due.deadline {
-                drop(st);
-                return Err(not_up());
+            let now = Instant::now();
+            if !foreground || self.pool.is_none() || now >= due.deadline {
+                return waiting(format!("the {} is not reachable: {}", names.place, st.status.reason));
             }
-            let until = if st.probing || st.abandoned_writes > 0 { due.deadline } else { st.next_probe };
-            let wait = until.min(due.deadline).saturating_duration_since(now).max(Duration::from_millis(1));
+            let until = if st.can_probe() { st.next_probe.min(due.deadline) } else { due.deadline };
+            let wait = until.saturating_duration_since(now).max(Duration::from_millis(1));
             st = self.changed.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
-    /// After a foreground request failed and took the link down: waits for
-    /// the probes' verdict until the deadline.
-    fn verdict_after_failure(&self, due: Due, incarnation: u64) -> Verdict {
-        match self.admit(due) {
-            Ok((_, now)) if now == incarnation => Verdict::Same,
-            Ok(_) => Verdict::Changed,
-            Err(e) => Verdict::Down(e),
-        }
-    }
-
-    /// Runs a request with a deadline: on the pool, or inline without one.
-    fn run<R, F>(self: &Arc<Self>, f: F, dev: Arc<dyn Storage>, deadline: Instant, changes: bool) -> Outcome<R>
-    where
-        R: Send + 'static,
-        F: FnOnce(&dyn Storage) -> io::Result<R> + Send + 'static,
-    {
-        let Some(pool) = &self.pool else { return Outcome::Done(f(&*dev)) };
-        let slot = Arc::new(Slot { m: Mutex::new(SlotState::Queued), done: Condvar::new() });
-        let (s, me) = (slot.clone(), self.clone());
+    /// Runs `f` on the pool, or inline without one; `None` if it did not finish by `deadline`. It then
+    /// never starts if it had not yet; if it had, it counts as abandoned until it finishes when `track`
+    /// gives the link and whether `f` writes.
+    fn run<R: Send + 'static>(
+        &self,
+        deadline: Instant,
+        track: Option<(&Arc<Inner>, bool)>,
+        f: impl FnOnce() -> R + Send + 'static,
+    ) -> Option<R> {
+        let Some(pool) = &self.pool else { return Some(f()) };
+        let call = Arc::new((Mutex::new(Call::Queued), Condvar::new()));
+        let (shared, tracked) = (call.clone(), track.map(|(link, writes)| (link.clone(), writes)));
         pool.submit(Box::new(move || {
+            let (call, done) = &*shared;
             {
-                let mut g = lock(&s.m);
-                if matches!(*g, SlotState::Cancelled) {
+                let mut c = lock(call);
+                if matches!(*c, Call::Left) {
                     return;
                 }
-                *g = SlotState::Running;
+                *c = Call::Running;
             }
-            let r = f(&*dev);
-            drop(dev);
-            let mut g = lock(&s.m);
-            if matches!(*g, SlotState::Abandoned) {
-                drop(g);
-                me.abandoned_done(changes);
+            let r = f();
+            let mut c = lock(call);
+            if !matches!(*c, Call::Left) {
+                *c = Call::Done(r);
+                drop(c);
+                done.notify_all();
                 return;
             }
-            *g = SlotState::Done(r);
-            drop(g);
-            s.done.notify_all();
+            drop(c);
+            if let Some((link, writes)) = tracked {
+                let mut st = link.lock();
+                st.status.abandoned -= 1;
+                st.abandoned_writes -= writes as u64;
+                drop(st);
+                link.changed.notify_all();
+            }
         }));
-        let mut g = lock(&slot.m);
-        loop {
-            if let SlotState::Done(_) = &*g {
-                let SlotState::Done(r) = std::mem::replace(&mut *g, SlotState::Cancelled) else { unreachable!() };
-                return Outcome::Done(r);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                if matches!(*g, SlotState::Running) {
-                    *g = SlotState::Abandoned;
-                    // Counted before the slot lock is released, so the
-                    // thread cannot report it finished first.
+        let (call, done) = &*call;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let waited = done.wait_timeout_while(lock(call), left, |c| !matches!(c, Call::Done(_)));
+        let mut c = waited.unwrap_or_else(|e| e.into_inner()).0;
+        match std::mem::replace(&mut *c, Call::Left) {
+            Call::Done(r) => return Some(r),
+            // Counted under the call's lock, so that its thread cannot report it finished first.
+            Call::Running => {
+                if let Some((_, writes)) = track {
                     let mut st = self.lock();
-                    st.abandoned += 1;
-                    st.abandoned_writes += changes as u64;
-                } else {
-                    *g = SlotState::Cancelled;
+                    st.status.abandoned += 1;
+                    st.abandoned_writes += writes as u64;
                 }
-                self.timeouts.fetch_add(1, Relaxed);
-                return Outcome::TimedOut;
             }
-            g = slot.done.wait_timeout(g, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+            _ => {}
         }
-    }
-
-    fn abandoned_done(&self, changes: bool) {
-        let mut st = self.lock();
-        st.abandoned -= 1;
-        st.abandoned_writes -= changes as u64;
-        drop(st);
-        self.changed.notify_all();
+        None
     }
 
     fn go_down(&self, reason: String) {
         let mut st = self.lock();
-        if st.state == LinkState::Up {
-            st.state = LinkState::Down;
-            st.since = Instant::now();
-            st.outages += 1;
+        if st.status.state == LinkState::Up {
+            st.enter(LinkState::Down);
+            st.status.outages += 1;
             st.next_probe = st.since;
-            crate::engine::warn_now(&format!("{} link down: {reason}", self.opts.names.place));
-            st.reason = reason;
+            warn_now(&format!("{} link down: {reason}", self.opts.names.place));
+            st.status.reason = reason;
         }
         drop(st);
         self.changed.notify_all();
     }
 
-    fn fence(&self, why: String) {
+    /// Nothing is written to the volume again. Returns `why`.
+    pub(crate) fn fence(&self, why: &str) -> String {
         let mut st = self.lock();
-        if st.state != LinkState::Fenced {
-            st.state = LinkState::Fenced;
-            st.since = Instant::now();
-            crate::engine::warn_now(&format!(
+        if st.status.state != LinkState::Fenced {
+            st.enter(LinkState::Fenced);
+            warn_now(&format!(
                 "the NAS volume is no longer used (fenced): {why}. Writes stay in the cache's write log until \
                  cachedisk is restarted"
             ));
-            st.reason = why;
+            st.status.reason = why.into();
         }
         drop(st);
         self.changed.notify_all();
+        why.into()
     }
 
-    fn probe_if_due(&self) -> LinkState {
+    pub(crate) fn probe_if_due(&self) -> LinkState {
         let st = self.lock();
-        if st.state == LinkState::Down && !st.probing && st.abandoned_writes == 0 && Instant::now() >= st.next_probe {
-            drop(st);
-            return self.probe();
+        if !st.probe_due() {
+            return st.status.state;
         }
-        st.state
+        drop(st);
+        self.probe()
     }
 
-    /// One attempt to bring the link up: reads the header (through a new
-    /// handle if the old one fails) and checks it. A new handle or a new
-    /// connection makes a new incarnation.
+    fn probe_deadline(&self) -> Instant {
+        Instant::now() + self.opts.wait.min(Duration::from_secs(5))
+    }
+
+    /// One attempt to bring the link up; returns the state afterwards.
     fn probe(&self) -> LinkState {
-        let dev = {
-            let mut st = self.lock();
-            if st.state != LinkState::Down || st.probing || st.abandoned_writes > 0 {
-                return st.state;
-            }
-            st.probing = true;
-            st.dev.clone()
-        };
+        let mut st = self.lock();
+        if !st.can_probe() {
+            return st.status.state;
+        }
+        st.probing = true;
+        let dev = st.dev.clone();
+        drop(st);
         self.probes.fetch_add(1, Relaxed);
-        let deadline = Instant::now() + self.opts.wait.min(Duration::from_secs(5));
-        let result = self.probe_with(dev, deadline);
-        let conn = match &result {
-            Ok(_) => Some(self.connection()),
-            Err(_) => None,
-        };
+        let result = self.probe_with(dev).map(|(dev, reopened)| (dev, reopened, self.connection()));
         let mut st = self.lock();
         st.probing = false;
         st.next_probe = Instant::now() + self.opts.probe_interval;
         match result {
-            Err(why) => {
-                if st.state == LinkState::Down {
-                    st.reason = why;
-                }
-            }
-            Ok((dev, new_handle)) if st.state == LinkState::Down => {
-                let down_for = st.since.elapsed();
-                let new_conn = self.note_connection(&mut st, conn.flatten());
-                st.incarnation += (new_handle || new_conn) as u64;
+            _ if st.status.state != LinkState::Down => {}
+            Err(why) => st.status.reason = why,
+            Ok((dev, reopened, conn)) => {
+                let reconnected = self.note_connection(&mut st, conn);
+                st.incarnation += (reopened || reconnected) as u64;
                 st.dev = dev;
-                st.state = LinkState::Up;
-                st.since = Instant::now();
                 st.up_epoch += 1;
-                crate::engine::warn_now(&format!(
-                    "{} link up again after {}{}",
-                    self.opts.names.place,
-                    secs(down_for),
-                    if new_handle {
-                        format!(" (the {} was opened again)", self.opts.names.noun)
-                    } else {
-                        String::new()
-                    }
-                ));
+                let names = &self.opts.names;
+                let how = if reopened { format!(" (the {} was opened again)", names.noun) } else { String::new() };
+                warn_now(&format!("{} link up again after {}{how}", names.place, secs(st.since.elapsed())));
+                st.enter(LinkState::Up);
             }
-            Ok(_) => {}
         }
-        let state = st.state;
+        let state = st.status.state;
         drop(st);
         self.changed.notify_all();
         state
     }
 
-    /// Reads and checks the header; returns the handle to use and whether
-    /// it is a new one, or why the link stays down. The current handle is
-    /// tried first; the disk is opened again only if it fails (a dead
-    /// handle), not if it times out (the NAS is not answering, and a new
-    /// handle would reach it the same way). Fences the link if the header
-    /// is not ours.
-    fn probe_with(&self, dev: Arc<dyn Storage>, deadline: Instant) -> Result<(Arc<dyn Storage>, bool), String> {
-        let mut found = self.read_header_on(&dev, deadline);
-        let mut handle = (dev, false);
-        if let Err(e) = &found {
-            if e.kind() == io::ErrorKind::TimedOut {
-                return Err(format!("the {} did not answer a read of the volume header", self.opts.names.place));
+    /// Reads and checks the header; returns the handle to use and whether it is a new one, or why the
+    /// link stays down. The disk is opened again only if the handle fails: if it times out the NAS is
+    /// not answering, and a new handle would reach it the same way.
+    fn probe_with(&self, dev: Arc<dyn Storage>) -> Result<(Arc<dyn Storage>, bool), String> {
+        let names = &self.opts.names;
+        let deadline = self.probe_deadline();
+        let read = |dev: &Arc<dyn Storage>| {
+            newest_header(|off| {
+                let dev = dev.clone();
+                let read = move || {
+                    let mut b = AlignedBuf::zeroed(HEADER_SIZE);
+                    dev.read_at(off, &mut b).map(|()| b)
+                };
+                self.run(deadline, None, read).unwrap_or_else(|| {
+                    self.lock().status.timeouts += 1;
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "the NAS did not answer"))
+                })
+            })
+        };
+        let (found, dev, reopened) = match read(&dev) {
+            Ok(found) => (Ok(found), dev, false),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                return Err(format!("the {} did not answer a read of the volume header", names.place))
             }
-            let device = self.device.clone();
-            let opened = match &self.pool {
-                None => device.open(),
-                Some(_) => match self.run_plain(move || device.open(), deadline) {
-                    Some(r) => r,
-                    None => return Err(format!("opening the {} again did not finish in time", self.opts.names.noun)),
-                },
-            };
-            let new = opened.map_err(|e| format!("cannot open the {} again: {e}", self.opts.names.noun))?;
-            found = self.read_header_on(&new, deadline);
-            handle = (new, true);
-        }
-        let (h, _) = found.map_err(|e| format!("cannot read the volume header: {e}"))?;
+            Err(_) => {
+                let device = self.device.clone();
+                let new = self
+                    .run(deadline, None, move || device.open())
+                    .ok_or_else(|| format!("opening the {} again did not finish in time", names.noun))?
+                    .map_err(|e| format!("cannot open the {} again: {e}", names.noun))?;
+                (read(&new), new, true)
+            }
+        };
+        let (found, _) = found.map_err(|e| format!("cannot read the volume header: {e}"))?;
+        let (size, sector) = (dev.size(), dev.sector_size());
         let t = lock(&self.header);
-        if handle.0.sector_size() != t.sector || handle.0.size() < t.min_size {
-            let why = format!(
-                "the NAS disk came back with {} bytes of {}-byte sectors; the volume needs {} bytes of {}-byte sectors",
-                handle.0.size(),
-                handle.0.sector_size(),
-                t.min_size,
-                t.sector
-            );
-            drop(t);
-            self.fence(why.clone());
-            return Err(why);
-        }
-        if let Err(why) = verdict(&h, &t, self.opts.names.noun) {
-            drop(t);
-            self.fence(why.clone());
-            return Err(why);
-        }
-        Ok(handle)
+        let ours = if sector != t.sector || size < t.min_size {
+            Err(format!(
+                "the NAS disk came back with {size} bytes of {sector}-byte sectors; the volume needs {} bytes of \
+                 {}-byte sectors",
+                t.min_size, t.sector
+            ))
+        } else {
+            verdict(&found, &t, names.noun)
+        };
+        drop(t);
+        ours.map_err(|why| self.fence(&why))?;
+        Ok((dev, reopened))
     }
 
-    /// Runs a closure on the pool with a deadline; `None` if it did not
-    /// finish in time.
-    fn run_plain<R: Send + 'static>(&self, f: impl FnOnce() -> R + Send + 'static, deadline: Instant) -> Option<R> {
-        let Some(pool) = &self.pool else { return Some(f()) };
-        let slot = Arc::new((Mutex::new(None), Condvar::new()));
-        let s = slot.clone();
-        pool.submit(Box::new(move || {
-            let r = f();
-            *lock(&s.0) = Some(r);
-            s.1.notify_all();
-        }));
-        let mut g = lock(&slot.0);
-        loop {
-            if let Some(r) = g.take() {
-                return Some(r);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            g = slot.1.wait_timeout(g, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
-        }
-    }
-
-    /// Records the connection the NAS disk is reached through; true if it
-    /// changed. In write-through mode a change is worth a warning, since
-    /// nothing else notices it there.
-    /// A connection that cannot be found out keeps the one seen last and
-    /// counts as changed, so a failed request is tried once more.
+    /// Records the connection; true if it changed. One that cannot be told keeps the last one and counts
+    /// as changed, so that a failed request is tried once more.
     fn note_connection(&self, st: &mut State, now: Option<String>) -> bool {
         let Some(now) = now else { return st.conn.is_some() };
-        let before = st.conn.replace(now.clone());
-        let changed = before.as_ref().is_some_and(|b| *b != now);
-        if changed && !self.opts.write_back {
-            crate::engine::warn_now(&format!(
-                "the NAS connection was made again ({} -> {now}): writes the NAS had not yet flushed may be lost if \
-                 the NAS restarted",
-                before.as_deref().unwrap_or("?"),
+        let Some(before) = st.conn.replace(now.clone()).filter(|b| *b != now) else { return false };
+        // With write-back, the header check notices what a restart of the NAS lost.
+        if !self.opts.write_back {
+            warn_now(&format!(
+                "the NAS connection was made again ({before} -> {now}): writes the NAS had not yet flushed may be \
+                 lost if the NAS restarted"
             ));
         }
-        changed
-    }
-
-    fn connection(&self) -> Option<String> {
-        let device = self.device.clone();
-        let t = Instant::now();
-        let deadline = t + self.opts.wait.min(Duration::from_secs(5));
-        let c = self.run_plain(move || device.connection(), deadline).flatten();
-        self.conn_checks.fetch_add(1, Relaxed);
-        self.conn_ns.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
-        c
-    }
-
-    /// Reads both header copies through the link and picks the newest.
-    fn read_header(self: &Arc<Self>, due: Due) -> io::Result<(ImageHeader, usize)> {
-        let mut blocks = Vec::with_capacity(2);
-        for off in IMAGE_HEADER_OFFSETS {
-            let me = self.clone();
-            let b = self.request(due, false, || {
-                let me = me.clone();
-                move |dev: &dyn Storage| {
-                    let mut b = me.bufs.take(HEADER_SIZE);
-                    dev.read_at(off, &mut b).map(|()| b)
-                }
-            })?;
-            blocks.push(b);
-        }
-        pick(&blocks)
-    }
-
-    /// Reads both header copies through `dev`, bypassing the link's state
-    /// (probes).
-    fn read_header_on(&self, dev: &Arc<dyn Storage>, deadline: Instant) -> io::Result<(ImageHeader, usize)> {
-        let mut blocks = Vec::with_capacity(2);
-        for off in IMAGE_HEADER_OFFSETS {
-            let d = dev.clone();
-            let read = move || {
-                let mut b = AlignedBuf::zeroed(HEADER_SIZE);
-                d.read_at(off, &mut b).map(|()| b)
-            };
-            match &self.pool {
-                None => blocks.push(read()?),
-                Some(_) => match self.run_plain(read, deadline) {
-                    Some(r) => blocks.push(r?),
-                    None => {
-                        self.timeouts.fetch_add(1, Relaxed);
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "the NAS did not answer"));
-                    }
-                },
-            }
-        }
-        pick(&blocks)
+        true
     }
 }
 
-enum Verdict {
-    /// The link came back as it was: the error was the request's own.
-    Same,
-    /// It came back through a new handle or connection.
-    Changed,
-    Down(io::Error),
-}
-
-fn pick(blocks: &[AlignedBuf]) -> io::Result<(ImageHeader, usize)> {
-    if blocks.iter().all(|b| b.iter().all(|&x| x == 0)) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "the volume header is blank"));
-    }
-    match format::pick_image([ImageHeader::decode(&blocks[0]), ImageHeader::decode(&blocks[1])])? {
+/// The newest of the two header copies that `read` gets by offset, and which it is.
+fn newest_header(mut read: impl FnMut(u64) -> io::Result<AlignedBuf>) -> io::Result<(ImageHeader, usize)> {
+    let (a, b) = (read(IMAGE_HEADER_OFFSETS[0])?, read(IMAGE_HEADER_OFFSETS[1])?);
+    match parse_image([&a, &b])? {
         ImageState::Formatted { header, copy } => Ok((header, copy)),
         ImageState::Blank => Err(io::Error::new(io::ErrorKind::InvalidData, "the volume header is blank")),
     }
 }
 
-/// The background thread: probes while the link is down, checks the
-/// header and watches the connection while it is up. It holds the link
-/// only while working, so dropping the link ends it.
-fn monitor(weak: Weak<Inner>) {
+/// Holds the link only while it works, so that dropping the link ends it.
+fn monitor(link: Weak<Inner>) {
     let mut last_check = Instant::now();
-    loop {
-        let Some(inner) = weak.upgrade() else { return };
-        let (state, stop) = {
-            let st = inner.lock();
-            (st.state, st.stop)
-        };
+    while let Some(link) = link.upgrade() {
+        let st = link.lock();
+        let (state, stop) = (st.status.state, st.stop);
+        drop(st);
         if stop {
             return;
         }
-        match state {
-            LinkState::Down => {
-                inner.probe_if_due();
-            }
-            LinkState::Up if last_check.elapsed() >= inner.opts.check_interval => {
-                last_check = Instant::now();
-                let due = Due { class: Class::Writeback, deadline: Instant::now() + inner.opts.wait, epoch: None };
-                let _ = inner.check_header(due);
-                let now = inner.connection();
-                let mut st = inner.lock();
-                inner.note_connection(&mut st, now);
-            }
-            _ => {}
+        if state == LinkState::Down {
+            link.probe_if_due();
         }
-        drop(inner);
+        if state == LinkState::Up && last_check.elapsed() >= link.opts.check_interval {
+            last_check = Instant::now();
+            let due = Due { deadline: last_check + link.opts.wait, ..link.due(Class::Writeback) };
+            let _ = link.check_header(due);
+            let conn = link.connection();
+            link.note_connection(&mut link.lock(), conn);
+        }
+        drop(link);
         std::thread::sleep(Duration::from_millis(100));
     }
 }
